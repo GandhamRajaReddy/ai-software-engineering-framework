@@ -1,0 +1,136 @@
+/**
+ * Capability-Scoped Tool Registry
+ * Governs all filesystem, sandbox command, security scan, Docker, and signing calls.
+ * Rejects unauthorized agent-tool combinations and emits provenance events.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { executeInSandbox } = require('../../cli/execution-sandbox');
+const { writeArtifactSafely, validatePathContainment } = require('../../cli/artifact-integrity-manager');
+const { scanDirectory } = require('../../cli/skillspector-scanner');
+
+class ToolRegistry {
+  constructor(projectDir = process.cwd(), options = {}) {
+    this.projectDir = path.resolve(projectDir);
+    this.agentRegistry = options.agentRegistry || null;
+    this.eventStore = options.eventStore || null;
+    this.governanceEngine = options.governanceEngine || null;
+  }
+
+  /**
+   * Authorizes whether a specific agent is allowed to invoke a named tool
+   */
+  authorize(agentId, toolName, operationContext = {}) {
+    if (this.agentRegistry && agentId) {
+      const agent = this.agentRegistry.getAgent(agentId);
+      if (agent && Array.isArray(agent.allowed_tools) && !agent.allowed_tools.includes(toolName)) {
+        throw new Error(`[ToolRegistry BLOCKED] Agent "${agent.agent_id}" is not authorized to invoke tool "${toolName}". Allowed: [${agent.allowed_tools.join(', ')}]`);
+      }
+    }
+
+    if (this.governanceEngine) {
+      const check = this.governanceEngine.evaluateToolPermission(toolName, agentId, operationContext);
+      if (!check.allowed) {
+        const err = new Error(`[Governance BLOCKED] Tool "${toolName}" denied by policy: ${check.reason}`);
+        err.requiresApproval = Boolean(check.requiresApproval);
+        throw err;
+      }
+    }
+
+    return true;
+  }
+
+  _recordToolEvent(agentId, toolName, summary, pipelineState = 'EXECUTING', stageIndex = null) {
+    if (!this.eventStore) return;
+    try {
+      this.eventStore.append({
+        type: 'TOOL_INVOKED',
+        pipelineState,
+        stageIndex,
+        actor: agentId || 'system',
+        payload: { tool: toolName, ...summary }
+      });
+    } catch (e) {
+      // Non-fatal logging fallback
+    }
+  }
+
+  readFile(agentId, relPath, meta = {}) {
+    this.authorize(agentId, 'read_file', { relPath });
+    const { absolutePath, relativePath } = validatePathContainment(relPath, this.projectDir);
+    if (!fs.existsSync(absolutePath)) {
+      throw new Error(`File not found: ${relativePath}`);
+    }
+    const content = fs.readFileSync(absolutePath, 'utf8');
+    this._recordToolEvent(agentId, 'read_file', { relativePath, bytes: content.length }, meta.pipelineState, meta.stageIndex);
+    return content;
+  }
+
+  listFiles(agentId, relDir = '.', meta = {}) {
+    this.authorize(agentId, 'list_files', { relDir });
+    const targetDir = path.resolve(this.projectDir, relDir);
+    const rel = path.relative(this.projectDir, targetDir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Path traversal blocked listing directory: ${relDir}`);
+    }
+
+    const files = [];
+    const ignored = new Set(['.git', 'node_modules', '.asef', '__pycache__', '.venv']);
+    const walk = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ignored.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else {
+          files.push(path.relative(this.projectDir, full).replace(/\\/g, '/'));
+        }
+      }
+    };
+    walk(targetDir);
+    this._recordToolEvent(agentId, 'list_files', { count: files.length }, meta.pipelineState, meta.stageIndex);
+    return files;
+  }
+
+  writeArtifact(agentId, relPath, content, meta = {}) {
+    this.authorize(agentId, 'write_artifact', { relPath, ...meta });
+    const record = writeArtifactSafely(relPath, content, this.projectDir, {
+      stageIndex: meta.stageIndex,
+      author: agentId || 'asef-agent',
+      expectedBaseHashes: meta.expectedBaseHashes
+    });
+    this._recordToolEvent(agentId, 'write_artifact', { relativePath: record.relativePath, sha256: record.sha256, bytes: record.bytes }, meta.pipelineState, meta.stageIndex);
+    return record;
+  }
+
+  async runTests(agentId, command, options = {}) {
+    this.authorize(agentId, 'run_tests', { command, ...options });
+    const res = await executeInSandbox(command, {
+      projectDir: this.projectDir,
+      cwd: options.cwd || this.projectDir,
+      timeoutMs: options.timeoutMs || 120000
+    });
+    this._recordToolEvent(agentId, 'run_tests', { command, exitCode: res.exitCode, passed: res.passed, durationMs: res.durationMs }, options.pipelineState, options.stageIndex);
+    return res;
+  }
+
+  scanSecurity(agentId, targetSubdir = '.', meta = {}) {
+    this.authorize(agentId, 'scan_security', { targetSubdir });
+    const fullTarget = path.resolve(this.projectDir, targetSubdir);
+    const res = scanDirectory(fullTarget, ['.js', '.ts', '.jsx', '.tsx', '.py', '.go', '.sh', '.md']);
+    this._recordToolEvent(agentId, 'scan_security', {
+      targetSubdir,
+      scannedFiles: res.scannedFiles,
+      critical: res.summary.critical,
+      high: res.summary.high,
+      passed: res.passed
+    }, meta.pipelineState, meta.stageIndex);
+    return res;
+  }
+}
+
+module.exports = {
+  ToolRegistry
+};

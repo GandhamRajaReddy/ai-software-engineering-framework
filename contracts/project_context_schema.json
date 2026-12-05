@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ASEF Project Context Schema",
+  "type": "object",
+  "required": [
+    "project_id",
+    "project_dir",
+    "problem_statement",
+    "autonomy_mode",
+    "approval_policy",
+    "verification_mode",
+    "deployment_target",
+    "created_at"
+  ],
+  "properties": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._-]+$"
+    },
+    "project_dir": {
+      "type": "string"
+    },
+    "problem_statement": {
+      "type": "string"
+    },
+    "proposed_stack": {
+      "type": "string"
+    },
+    "selected_stack": {
+      "type": ["string", "null"]
+    },
+    "autonomy_mode": {
+      "type": "string",
+      "enum": ["assisted", "supervised", "autonomous", "full"]
+    },
+    "approval_policy": {
+      "type": "string",
+      "enum": ["strict", "risk-based", "auto-staging"]
+    },
+    "verification_mode": {
+      "type": "string",
+      "enum": ["strict", "standard"]
+    },
+    "deployment_target": {
+      "type": "string",
+      "enum": ["none", "local", "docker", "staging", "production"]
+    },
+    "token_budget": {
+      "type": "integer",
+      "minimum": 1000
+    },
+    "cost_budget_usd": {
+      "type": "number",
+      "minimum": 0
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": true
+}

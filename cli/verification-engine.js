@@ -8,7 +8,7 @@
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { parseCommandString, validateExecutable, sanitizeEnvironment } = require('./execution-sandbox');
+const { parseCommandString, validateExecutable, sanitizeEnvironment, resolveExecutableForSpawn } = require('./execution-sandbox');
 const { recordEvidence } = require('./evidence-registry');
 
 /**
@@ -28,7 +28,8 @@ function runVerificationCommand(command, cwd = process.cwd(), options = {}) {
     validateExecutable(parsed.executable);
 
     const cleanEnv = sanitizeEnvironment(options.env || process.env, options.allowedEnvKeys || []);
-    const res = spawnSync(parsed.executable, parsed.args, {
+    const resolved = resolveExecutableForSpawn(parsed.executable, parsed.args);
+    const res = spawnSync(resolved.executable, resolved.args, {
       cwd: resolvedCwd,
       env: cleanEnv,
       encoding: 'utf8',

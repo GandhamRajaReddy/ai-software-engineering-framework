@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ASEF Deployment Record Schema",
+  "type": "object",
+  "required": [
+    "deployment_id",
+    "target",
+    "mode",
+    "status",
+    "source_tree_hash",
+    "health_check",
+    "timestamp"
+  ],
+  "properties": {
+    "deployment_id": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string",
+      "enum": ["none", "local", "docker", "staging", "production"]
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["docker-container", "local-process-sandbox", "dry-run"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["PACKAGING", "DEPLOYED", "HEALTHY", "FAILED", "ROLLED_BACK", "BLOCKED"]
+    },
+    "source_tree_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "image_digest": {
+      "type": ["string", "null"]
+    },
+    "container_id": {
+      "type": ["string", "null"]
+    },
+    "url": {
+      "type": ["string", "null"]
+    },
+    "health_check": {
+      "type": "object",
+      "required": ["passed"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "endpoints": { "type": "array" }
+      }
+    },
+    "rollback_version": {
+      "type": ["string", "null"]
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": true
+}

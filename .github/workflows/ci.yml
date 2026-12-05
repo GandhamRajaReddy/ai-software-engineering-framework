@@ -150,7 +150,10 @@ jobs:
         run: npm ci
 
       - name: Run SkillSpector Static Scan
-        run: node bin/asef.js scan-skill skills/
+        run: |
+          node bin/asef.js scan-skill skills/
+          node bin/asef.js scan-skill engine/
+          node bin/asef.js scan-skill benchmarks/
 
       - name: Run Production Release Gate Check (SwiftLink SaaS Application)
         run: node bin/asef.js gate-check examples/saas-url-shortener

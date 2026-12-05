@@ -1,6 +1,7 @@
 /**
- * Unified Failover Free-Tier LLM Client
- * Routes requests across official free allowances (Groq, Gemini, OpenRouter) with auto-failover.
+ * Unified Failover LLM Client
+ * Supports Groq, Google Gemini, OpenRouter, OpenAI, and Anthropic with auto-failover,
+ * configurable timeouts, and normalized token usage telemetry.
  */
 
 class UnifiedLLMClient {
@@ -8,6 +9,9 @@ class UnifiedLLMClient {
     this.geminiKey = config.geminiKey || process.env.GEMINI_API_KEY || '';
     this.groqKey = config.groqKey || process.env.GROQ_API_KEY || '';
     this.openrouterKey = config.openrouterKey || process.env.OPENROUTER_API_KEY || '';
+    this.openaiKey = config.openaiKey || process.env.OPENAI_API_KEY || '';
+    this.anthropicKey = config.anthropicKey || process.env.ANTHROPIC_API_KEY || '';
+    this.defaultTimeoutMs = config.timeoutMs || 120000;
   }
 
   async complete(messages, options = {}) {
@@ -16,35 +20,125 @@ class UnifiedLLMClient {
 
   async chatCompletion(messages, options = {}) {
     const errors = [];
+    const preferred = options.provider || process.env.ASEF_LLM_PROVIDER || null;
 
-    // 1. Try Groq (Fastest inference)
-    if (this.groqKey) {
+    const chains = [
+      { id: 'anthropic', key: this.anthropicKey, fn: () => this._callAnthropic(messages, options) },
+      { id: 'openai', key: this.openaiKey, fn: () => this._callOpenAI(messages, options) },
+      { id: 'groq', key: this.groqKey, fn: () => this._callGroq(messages, options) },
+      { id: 'gemini', key: this.geminiKey, fn: () => this._callGemini(messages, options) },
+      { id: 'openrouter', key: this.openrouterKey, fn: () => this._callOpenRouter(messages, options) }
+    ];
+
+    if (preferred) {
+      chains.sort((a, b) => (a.id === preferred ? -1 : b.id === preferred ? 1 : 0));
+    }
+
+    for (const p of chains) {
+      if (!p.key) continue;
+      const startTime = Date.now();
       try {
-        return await this._callGroq(messages, options);
+        const res = await p.fn();
+        res.latencyMs = Date.now() - startTime;
+        return res;
       } catch (err) {
-        errors.push({ provider: 'groq', error: err.message });
+        errors.push({ provider: p.id, error: err.message });
       }
     }
 
-    // 2. Failover to Google Gemini (Largest context)
-    if (this.geminiKey) {
-      try {
-        return await this._callGemini(messages, options);
-      } catch (err) {
-        errors.push({ provider: 'gemini', error: err.message });
-      }
+    throw new Error(`All configured LLM providers failed or lacked credentials. Errors: ${JSON.stringify(errors)}`);
+  }
+
+  _getSignal(options) {
+    const timeoutMs = options.timeoutMs || this.defaultTimeoutMs;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return AbortSignal.timeout(timeoutMs);
+    }
+    return undefined;
+  }
+
+  async _callAnthropic(messages, options) {
+    const systemMsg = messages.find(m => m.role === 'system');
+    const nonSystem = messages.filter(m => m.role !== 'system').map(m => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content
+    }));
+
+    const body = {
+      model: options.model || process.env.ANTHROPIC_MODEL || 'claude-3-7-sonnet-latest',
+      max_tokens: options.maxTokens || 8192,
+      temperature: options.temperature !== undefined ? options.temperature : 0.2,
+      messages: nonSystem.length > 0 ? nonSystem : [{ role: 'user', content: systemMsg ? systemMsg.content : '' }]
+    };
+    if (systemMsg && nonSystem.length > 0) {
+      body.system = systemMsg.content;
     }
 
-    // 3. Failover to OpenRouter Free tier
-    if (this.openrouterKey) {
-      try {
-        return await this._callOpenRouter(messages, options);
-      } catch (err) {
-        errors.push({ provider: 'openrouter', error: err.message });
-      }
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': this.anthropicKey,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify(body),
+      signal: this._getSignal(options)
+    });
+
+    if (!res.ok) {
+      throw new Error(`Anthropic HTTP ${res.status}: ${await res.text()}`);
     }
 
-    throw new Error(`All free LLM providers failed. Errors: ${JSON.stringify(errors)}`);
+    const data = await res.json();
+    const text = (data.content || []).map(c => c.text || '').join('');
+    const promptTokens = data.usage ? (data.usage.input_tokens || 0) : 0;
+    const completionTokens = data.usage ? (data.usage.output_tokens || 0) : 0;
+
+    return {
+      provider: 'anthropic',
+      model: data.model || body.model,
+      content: text,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: promptTokens + completionTokens
+      }
+    };
+  }
+
+  async _callOpenAI(messages, options) {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${this.openaiKey}`
+      },
+      body: JSON.stringify({
+        model: options.model || process.env.OPENAI_MODEL || 'gpt-4o',
+        messages,
+        temperature: options.temperature !== undefined ? options.temperature : 0.2
+      }),
+      signal: this._getSignal(options)
+    });
+
+    if (!res.ok) {
+      throw new Error(`OpenAI HTTP ${res.status}: ${await res.text()}`);
+    }
+
+    const data = await res.json();
+    const promptTokens = data.usage ? (data.usage.prompt_tokens || 0) : 0;
+    const completionTokens = data.usage ? (data.usage.completion_tokens || 0) : 0;
+
+    return {
+      provider: 'openai',
+      model: data.model,
+      content: data.choices[0].message.content,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: data.usage ? (data.usage.total_tokens || promptTokens + completionTokens) : 0
+      }
+    };
   }
 
   async _callGroq(messages, options) {
@@ -58,7 +152,8 @@ class UnifiedLLMClient {
         model: options.model || 'llama-3.3-70b-versatile',
         messages,
         temperature: options.temperature !== undefined ? options.temperature : 0.2
-      })
+      }),
+      signal: this._getSignal(options)
     });
 
     if (!res.ok) {
@@ -67,25 +162,44 @@ class UnifiedLLMClient {
     }
 
     const data = await res.json();
+    const promptTokens = data.usage ? (data.usage.prompt_tokens || 0) : 0;
+    const completionTokens = data.usage ? (data.usage.completion_tokens || 0) : 0;
+
     return {
       provider: 'groq',
       model: data.model,
-      content: data.choices[0].message.content
+      content: data.choices[0].message.content,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: data.usage ? (data.usage.total_tokens || promptTokens + completionTokens) : 0
+      }
     };
   }
 
   async _callGemini(messages, options) {
-    // Format messages for Gemini API
-    const contents = messages.map(m => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }]
-    }));
+    const systemMsg = messages.find(m => m.role === 'system');
+    const contents = messages
+      .filter(m => m.role !== 'system')
+      .map(m => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }]
+      }));
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${this.geminiKey}`;
+    const modelName = options.model || process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+    const body = {
+      contents: contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: systemMsg ? systemMsg.content : '' }] }]
+    };
+    if (systemMsg && contents.length > 0) {
+      body.systemInstruction = { parts: [{ text: systemMsg.content }] };
+    }
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.geminiKey}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents })
+      body: JSON.stringify(body),
+      signal: this._getSignal(options)
     });
 
     if (!res.ok) {
@@ -95,10 +209,19 @@ class UnifiedLLMClient {
 
     const data = await res.json();
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const meta = data.usageMetadata || {};
+    const promptTokens = meta.promptTokenCount || 0;
+    const completionTokens = meta.candidatesTokenCount || 0;
+
     return {
       provider: 'gemini',
-      model: 'gemini-2.0-flash',
-      content: text
+      model: modelName,
+      content: text,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: meta.totalTokenCount || promptTokens + completionTokens
+      }
     };
   }
 
@@ -113,7 +236,8 @@ class UnifiedLLMClient {
         model: options.model || 'meta-llama/llama-3.3-70b-instruct:free',
         messages,
         temperature: options.temperature !== undefined ? options.temperature : 0.2
-      })
+      }),
+      signal: this._getSignal(options)
     });
 
     if (!res.ok) {
@@ -122,10 +246,18 @@ class UnifiedLLMClient {
     }
 
     const data = await res.json();
+    const promptTokens = data.usage ? (data.usage.prompt_tokens || 0) : 0;
+    const completionTokens = data.usage ? (data.usage.completion_tokens || 0) : 0;
+
     return {
       provider: 'openrouter',
       model: data.model,
-      content: data.choices[0].message.content
+      content: data.choices[0].message.content,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: data.usage ? (data.usage.total_tokens || promptTokens + completionTokens) : 0
+      }
     };
   }
 }

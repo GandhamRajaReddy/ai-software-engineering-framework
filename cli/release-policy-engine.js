@@ -167,7 +167,7 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
 
   if (foundReview) {
     const reviewContent = fs.readFileSync(path.join(resolvedDir, foundReview), 'utf8');
-    const hasApproval = /(status:\s*approved|verdict:\s*approved|reviewed by)/i.test(reviewContent);
+    const hasApproval = /(status:\s*\*?\*?\s*approved|verdict:\s*\*?\*?\s*approved|reviewed by|\*\*status:\*\*\s*approved)/i.test(reviewContent);
     const hasScopeAudit = /(surgical scope|lines changed|patch audit)/i.test(reviewContent);
 
     if (hasApproval) {

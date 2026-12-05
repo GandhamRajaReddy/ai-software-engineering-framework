@@ -18,6 +18,9 @@ const { TaskDagScheduler } = require('./task-dag-scheduler');
 const { AntiHallucinationEnforcer } = require('../anti_hallucination/runtime_enforcement');
 const { SchemaValidator } = require('./schema-validator');
 const { computeSourceTreeHash } = require('./evidence-registry');
+const { RequirementsPlanner } = require('../engine/planning/requirements-planner');
+const { TemplateRegistry } = require('../engine/registries/template-registry');
+const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 
 class OrchestrationEngine {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -171,8 +174,9 @@ class OrchestrationEngine {
                        fs.existsSync(path.join(this.projectDir, '02_architecture_spec.md'));
         gateReport.checks.push({ name: 'Tech Decision Record exists', passed: hasADR });
         
-        // Run stack evaluator verification
-        const stackEval = evaluateStack({ needsAcid: true, needsSeo: true }, state.proposedStack || 'mern');
+        // Run stack evaluator verification dynamically from problem profile
+        const reqProfile = RequirementsPlanner.analyzeProblemProfile(state.problemStatement || '');
+        const stackEval = evaluateStack(reqProfile, state.proposedStack || 'mern');
         gateReport.checks.push({ name: 'Evidence-based stack evaluated', passed: Boolean(stackEval.decisionSummary) });
         
         gateReport.passed = hasADR;
@@ -457,10 +461,19 @@ class OrchestrationEngine {
     if (!stage.template || !stage.targetArtifact) return;
 
     const targetPath = path.join(this.projectDir, stage.targetArtifact);
-    const templatePath = path.join(this.projectDir, stage.template);
+    if (fs.existsSync(targetPath)) return;
 
-    if (!fs.existsSync(targetPath) && fs.existsSync(templatePath)) {
-      const templateContent = fs.readFileSync(templatePath, 'utf8');
+    const templatePath = path.join(this.projectDir, stage.template);
+    let templateContent = null;
+    if (fs.existsSync(templatePath)) {
+      templateContent = fs.readFileSync(templatePath, 'utf8');
+    } else {
+      const reg = new TemplateRegistry();
+      const loaded = reg.getContractTemplate(stage.template);
+      if (loaded) templateContent = loaded.content;
+    }
+
+    if (templateContent) {
       fs.writeFileSync(targetPath, templateContent, 'utf8');
       state.stages[stageIndex].artifacts.push(stage.targetArtifact);
     }
@@ -647,6 +660,14 @@ class OrchestrationEngine {
       options.description || state.problemStatement || 'Enterprise production verified application',
       options
     );
+  }
+
+  /**
+   * Executes the full autonomous software factory lifecycle using the modular AutonomousOrchestrator
+   */
+  async runAutonomous(config = {}) {
+    const orchestrator = new AutonomousOrchestrator(this.projectDir, { ...this.options, ...config });
+    return orchestrator.run(config);
   }
 
   /**

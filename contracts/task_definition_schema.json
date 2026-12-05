@@ -50,6 +50,23 @@
       "type": "integer",
       "minimum": 500,
       "maximum": 16000
+    },
+    "skills": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "requires_approval": {
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "type": "string"
+    },
+    "verification_command": {
+      "type": "string"
+    },
+    "lease_ttl_ms": {
+      "type": "integer",
+      "minimum": 1000
     }
   },
   "additionalProperties": false

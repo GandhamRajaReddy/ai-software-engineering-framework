@@ -1,0 +1,308 @@
+/**
+ * Atomic Pipeline Repository & Explicit Lifecycle State Machine
+ * Manages durable pipeline snapshots, enforces strict state transitions matching
+ * the ASEF control-plane specification, and supports crash recovery.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { STAGES } = require('../../cli/stages-config');
+const { SchemaValidator } = require('../../cli/schema-validator');
+
+const PIPELINE_STATES = {
+  CREATED: 'CREATED',
+  ANALYZING: 'ANALYZING',
+  REQUIREMENTS_READY: 'REQUIREMENTS_READY',
+  ARCHITECTURE_READY: 'ARCHITECTURE_READY',
+  PLANNED: 'PLANNED',
+  EXECUTING: 'EXECUTING',
+  OUTPUT_GENERATED: 'OUTPUT_GENERATED',
+  VERIFYING: 'VERIFYING',
+  REWORK_REQUIRED: 'REWORK_REQUIRED',
+  PAUSED: 'PAUSED',
+  VERIFIED: 'VERIFIED',
+  PACKAGING: 'PACKAGING',
+  STAGING_DEPLOYMENT: 'STAGING_DEPLOYMENT',
+  SMOKE_TESTING: 'SMOKE_TESTING',
+  RELEASE_APPROVAL: 'RELEASE_APPROVAL',
+  BLOCKED: 'BLOCKED',
+  FAILED: 'FAILED',
+  COMPLETED: 'COMPLETED'
+};
+
+const PIPELINE_TRANSITIONS = {
+  [PIPELINE_STATES.CREATED]: [PIPELINE_STATES.ANALYZING, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.ANALYZING]: [PIPELINE_STATES.REQUIREMENTS_READY, PIPELINE_STATES.ARCHITECTURE_READY, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.REQUIREMENTS_READY]: [PIPELINE_STATES.ARCHITECTURE_READY, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.ARCHITECTURE_READY]: [PIPELINE_STATES.PLANNED, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.PLANNED]: [PIPELINE_STATES.EXECUTING, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.EXECUTING]: [PIPELINE_STATES.OUTPUT_GENERATED, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.OUTPUT_GENERATED]: [PIPELINE_STATES.VERIFYING, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.VERIFYING]: [PIPELINE_STATES.VERIFIED, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.REWORK_REQUIRED]: [PIPELINE_STATES.PLANNED, PIPELINE_STATES.EXECUTING, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.PAUSED]: [
+    PIPELINE_STATES.ANALYZING,
+    PIPELINE_STATES.REQUIREMENTS_READY,
+    PIPELINE_STATES.ARCHITECTURE_READY,
+    PIPELINE_STATES.PLANNED,
+    PIPELINE_STATES.EXECUTING,
+    PIPELINE_STATES.VERIFYING,
+    PIPELINE_STATES.PACKAGING,
+    PIPELINE_STATES.FAILED
+  ],
+  [PIPELINE_STATES.VERIFIED]: [PIPELINE_STATES.PACKAGING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.PACKAGING]: [PIPELINE_STATES.STAGING_DEPLOYMENT, PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.STAGING_DEPLOYMENT]: [PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.SMOKE_TESTING]: [PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.RELEASE_APPROVAL]: [PIPELINE_STATES.COMPLETED, PIPELINE_STATES.PACKAGING, PIPELINE_STATES.BLOCKED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.BLOCKED]: [PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.PACKAGING, PIPELINE_STATES.PLANNED, PIPELINE_STATES.EXECUTING, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
+  [PIPELINE_STATES.FAILED]: [PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.PLANNED],
+  [PIPELINE_STATES.COMPLETED]: []
+};
+
+class PipelineRepository {
+  constructor(projectDir = process.cwd(), options = {}) {
+    this.projectDir = path.resolve(projectDir);
+    this.stateDir = path.join(this.projectDir, '.asef');
+    this.stateFile = path.join(this.stateDir, 'pipeline-state.json');
+    this.activePipelineMd = path.join(this.projectDir, 'ACTIVE_PIPELINE.md');
+    this.schemaValidator = options.schemaValidator || new SchemaValidator();
+  }
+
+  ensureDir() {
+    if (!fs.existsSync(this.stateDir)) {
+      fs.mkdirSync(this.stateDir, { recursive: true });
+    }
+  }
+
+  createInitialState(options = {}) {
+    const now = new Date().toISOString();
+    const projectName = options.projectName || path.basename(this.projectDir);
+    const projectId = options.projectId || projectName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+
+    const initialState = {
+      version: '2.0.0',
+      projectId,
+      projectName,
+      lifecycleState: PIPELINE_STATES.CREATED,
+      status: 'INITIALIZED',
+      currentStageIndex: 0,
+      reworkCount: 0,
+      problemStatement: options.problemStatement || '',
+      proposedStack: options.proposedStack || 'modern-ts-fullstack',
+      selectedStack: null,
+      autonomyMode: options.autonomyMode || 'autonomous',
+      approvalPolicy: options.approvalPolicy || 'risk-based',
+      verificationMode: options.verificationMode || 'strict',
+      deploymentTarget: options.deploymentTarget || 'staging',
+      createdAt: now,
+      updatedAt: now,
+      pausedFromState: null,
+      stages: STAGES.map(s => ({
+        index: s.index,
+        id: s.id,
+        name: s.name,
+        status: s.index === 0 ? 'IN_PROGRESS' : 'PENDING',
+        startedAt: s.index === 0 ? now : null,
+        completedAt: null,
+        artifacts: [],
+        gateResults: null,
+        errors: []
+      })),
+      history: [
+        {
+          timestamp: now,
+          event: 'PIPELINE_INITIALIZED',
+          stageIndex: 0,
+          lifecycleState: PIPELINE_STATES.CREATED
+        }
+      ],
+      stateTransitions: [
+        {
+          from: null,
+          to: PIPELINE_STATES.CREATED,
+          timestamp: now,
+          reason: 'Pipeline initialized'
+        }
+      ]
+    };
+
+    return this.save(initialState);
+  }
+
+  load(options = {}) {
+    if (!fs.existsSync(this.stateFile)) {
+      return this.createInitialState(options);
+    }
+
+    try {
+      const raw = fs.readFileSync(this.stateFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      // Upgrade legacy state format seamlessly
+      if (!parsed.lifecycleState) {
+        parsed.lifecycleState = parsed.status === 'COMPLETED'
+          ? PIPELINE_STATES.COMPLETED
+          : (parsed.status === 'BLOCKED' ? PIPELINE_STATES.BLOCKED : PIPELINE_STATES.CREATED);
+      }
+      if (!parsed.projectId) {
+        parsed.projectId = (parsed.projectName || path.basename(this.projectDir)).toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+      }
+      if (!parsed.createdAt) parsed.createdAt = new Date().toISOString();
+      if (!parsed.updatedAt) parsed.updatedAt = new Date().toISOString();
+      return parsed;
+    } catch (e) {
+      return this.createInitialState(options);
+    }
+  }
+
+  /**
+   * Atomically persists snapshot via temp file + rename
+   */
+  save(state) {
+    this.ensureDir();
+    state.updatedAt = new Date().toISOString();
+
+    const validation = this.schemaValidator.validate(state, 'pipeline_state_schema.json');
+    if (!validation.valid) {
+      throw new Error(`[PipelineRepository] Invalid pipeline state: ${validation.errors.join('; ')}`);
+    }
+
+    const tmpFile = `${this.stateFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpFile, this.stateFile);
+
+    this.renderActivePipelineMarkdown(state);
+    return state;
+  }
+
+  /**
+   * Enforces explicit state machine transitions and records audit history
+   */
+  transitionState(targetState, meta = {}) {
+    const state = this.load();
+    const current = state.lifecycleState || PIPELINE_STATES.CREATED;
+
+    if (current === targetState) {
+      return state;
+    }
+
+    const allowed = PIPELINE_TRANSITIONS[current] || [];
+    if (!allowed.includes(targetState)) {
+      throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
+    }
+
+    if (targetState === PIPELINE_STATES.PAUSED) {
+      state.pausedFromState = current;
+    }
+
+    const now = new Date().toISOString();
+    state.lifecycleState = targetState;
+    state.status = this._mapLegacyStatus(targetState);
+
+    if (!Array.isArray(state.stateTransitions)) {
+      state.stateTransitions = [];
+    }
+    state.stateTransitions.push({
+      from: current,
+      to: targetState,
+      timestamp: now,
+      reason: meta.reason || null
+    });
+
+    if (targetState === PIPELINE_STATES.REWORK_REQUIRED) {
+      state.reworkCount = (state.reworkCount || 0) + 1;
+    }
+
+    return this.save(state);
+  }
+
+  /**
+   * Crash-recovery handler: reconciles mid-flight states after unexpected process exit
+   */
+  recoverInterrupted() {
+    if (!fs.existsSync(this.stateFile)) {
+      return { recovered: false, reason: 'No existing state snapshot found' };
+    }
+
+    const state = this.load();
+    const interruptedStates = [
+      PIPELINE_STATES.ANALYZING,
+      PIPELINE_STATES.EXECUTING,
+      PIPELINE_STATES.VERIFYING,
+      PIPELINE_STATES.PACKAGING,
+      PIPELINE_STATES.STAGING_DEPLOYMENT,
+      PIPELINE_STATES.SMOKE_TESTING
+    ];
+
+    if (interruptedStates.includes(state.lifecycleState)) {
+      const prior = state.lifecycleState;
+      state.lifecycleState = PIPELINE_STATES.PAUSED;
+      state.pausedFromState = prior;
+      state.status = 'PAUSED';
+      state.history.push({
+        timestamp: new Date().toISOString(),
+        event: 'CRASH_RECOVERY_PAUSED',
+        recoveredFrom: prior
+      });
+      this.save(state);
+      return { recovered: true, recoveredFrom: prior, state };
+    }
+
+    return { recovered: false, state };
+  }
+
+  _mapLegacyStatus(lifecycleState) {
+    if (lifecycleState === PIPELINE_STATES.COMPLETED) return 'COMPLETED';
+    if (lifecycleState === PIPELINE_STATES.BLOCKED || lifecycleState === PIPELINE_STATES.FAILED) return 'BLOCKED';
+    if (lifecycleState === PIPELINE_STATES.CREATED) return 'INITIALIZED';
+    if (lifecycleState === PIPELINE_STATES.PAUSED) return 'PAUSED';
+    return 'IN_PROGRESS';
+  }
+
+  renderActivePipelineMarkdown(state) {
+    const idx = Math.min(state.currentStageIndex || 0, STAGES.length - 1);
+    let md = `# Active Development Pipeline: ${state.projectName}\n\n`;
+    md += `> **Lifecycle State:** \`${state.lifecycleState}\`\n`;
+    md += `> **Overall Pipeline Status:** \`${state.status}\`\n`;
+    md += `> **Current Active Stage:** **Stage ${idx} (${STAGES[idx].name})**\n`;
+    md += `> **Active Agent Persona:** \`${STAGES[idx].agent}\`\n`;
+    md += `> **Last Updated:** ${state.updatedAt}\n\n`;
+
+    md += `## Stage Lifecycle Progression\n\n`;
+    md += `| Index | Stage Name | Assigned Agent | Status | Target Artifact |\n`;
+    md += `|:-----:|:-----------|:---------------|:------:|:----------------|\n`;
+    for (const s of state.stages) {
+      const icon = s.status === 'COMPLETED' ? '✅ COMPLETED' :
+                   s.status === 'IN_PROGRESS' ? '🔵 IN_PROGRESS' :
+                   s.status === 'REWORK_REQUIRED' ? '🟠 REWORK' :
+                   s.status === 'PAUSED' ? '⏸️ PAUSED' :
+                   s.status === 'FAILED' || s.status === 'BLOCKED' ? '🔴 BLOCKED' : '⚪ PENDING';
+      const target = STAGES[s.index].targetArtifact || 'N/A';
+      md += `| ${s.index} | **${s.name}** | ${STAGES[s.index].agent} | ${icon} | \`${target}\` |\n`;
+    }
+
+    md += `\n## Visual Pipeline Progression (Mermaid)\n\n`;
+    md += `\`\`\`mermaid\ngraph LR\n`;
+    for (let i = 0; i < STAGES.length; i++) {
+      const s = state.stages[i];
+      const fill = s.status === 'COMPLETED' ? '#2ecc71' :
+                   s.status === 'IN_PROGRESS' ? '#3498db' :
+                   s.status === 'REWORK_REQUIRED' ? '#e67e22' :
+                   s.status === 'FAILED' || s.status === 'BLOCKED' ? '#e74c3c' : '#bdc3c7';
+      md += `    S${i}["Stage ${i}: ${s.name}"]\n`;
+      md += `    style S${i} fill:${fill},stroke:#333,stroke-width:1px,color:#fff\n`;
+      if (i > 0) {
+        md += `    S${i - 1} --> S${i}\n`;
+      }
+    }
+    md += `\`\`\`\n`;
+
+    fs.writeFileSync(this.activePipelineMd, md, 'utf8');
+  }
+}
+
+module.exports = {
+  PIPELINE_STATES,
+  PIPELINE_TRANSITIONS,
+  PipelineRepository
+};

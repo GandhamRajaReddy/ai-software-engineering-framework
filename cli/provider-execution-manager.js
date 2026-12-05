@@ -70,6 +70,9 @@ class ProviderExecutionManager {
         content: result.content,
         requestedBackend: targetBackend,
         actualBackend: targetBackend,
+        provider: result.provider || targetBackend,
+        model: result.model || null,
+        usage: result.usage || null,
         isMock: targetBackend === 'mock',
         fallbackChain
       };
@@ -105,6 +108,9 @@ class ProviderExecutionManager {
             content: fallbackResult.content,
             requestedBackend: targetBackend,
             actualBackend: 'direct-llm',
+            provider: fallbackResult.provider || 'direct-llm',
+            model: fallbackResult.model || null,
+            usage: fallbackResult.usage || null,
             isMock: false,
             fallbackChain
           };
@@ -273,18 +279,26 @@ class ProviderExecutionManager {
     }
 
     try {
-      // Check if UnifiedLLMClient is present
-      const clientPath = path.join(this.projectDir, 'resources', 'free_llm_apis', 'unified_llm_client.js');
+      // Resolve UnifiedLLMClient from ASEF framework root first, then projectDir fallback
+      const frameworkClientPath = path.resolve(__dirname, '..', 'resources', 'free_llm_apis', 'unified_llm_client.js');
+      const localClientPath = path.join(this.projectDir, 'resources', 'free_llm_apis', 'unified_llm_client.js');
+      const clientPath = fs.existsSync(frameworkClientPath) ? frameworkClientPath : localClientPath;
       if (fs.existsSync(clientPath)) {
         const { UnifiedLLMClient } = require(clientPath);
-        const client = new UnifiedLLMClient();
+        const client = new UnifiedLLMClient({ timeoutMs: options.timeoutMs || 120000 });
         const messages = [
-          { role: 'system', content: `You are specialist persona "${stage.agent}". Output clean file blocks.` },
+          { role: 'system', content: `You are specialist persona "${stage.agent}". Output clean complete files formatted with \`\`\`filepath:relative/path.ext.` },
           { role: 'user', content: prompt }
         ];
         const response = await (client.chatCompletion ? client.chatCompletion(messages, options) : client.complete(messages, options));
         const content = response.content || (response.choices && response.choices[0] && response.choices[0].message ? response.choices[0].message.content : '');
-        return { success: true, content };
+        return {
+          success: true,
+          content,
+          provider: response.provider || 'direct-llm',
+          model: response.model || null,
+          usage: response.usage || null
+        };
       }
     } catch (e) {
       return { success: false, error: `Direct LLM client error: ${e.message}` };

@@ -13,13 +13,34 @@ const {
   handleDriftDetect,
   handleGateCheck,
   handlePipeline,
-  handleSignManifest
+  handleSignManifest,
+  handleCreate,
+  handleBenchmark
 } = require('../cli/index');
 
 const args = process.argv.slice(2);
 const command = args[0] ? args[0].toLowerCase() : 'help';
 
 switch (command) {
+  case 'create':
+  case 'build':
+    handleCreate(args.slice(1)).catch(err => {
+      console.error(err.message || err);
+      process.exit(1);
+    });
+    break;
+
+  case 'benchmark':
+    handleBenchmark(args.slice(1)).then(rep => {
+      if (!rep || !rep.externalEvaluation || !rep.externalEvaluation.passed) {
+        process.exit(1);
+      }
+    }).catch(err => {
+      console.error(err.message || err);
+      process.exit(1);
+    });
+    break;
+
   case 'pipeline':
   case 'orchestrate':
     handlePipeline(args.slice(1));
@@ -34,14 +55,22 @@ switch (command) {
     handleEvaluateStack(args.slice(1));
     break;
 
-  case 'verify':
-    handleVerify(args[1] || 'npm test');
+  case 'verify': {
+    const verifyRes = handleVerify(args[1] || 'npm test');
+    if (!verifyRes || !verifyRes.passed) {
+      process.exit(1);
+    }
     break;
+  }
 
   case 'scan-skill':
-  case 'scan':
-    handleScanSkill(args[1]);
+  case 'scan': {
+    const scanRes = handleScanSkill(args[1]);
+    if (!scanRes || !scanRes.passed) {
+      process.exit(1);
+    }
     break;
+  }
 
   case 'drift-detect':
   case 'drift':

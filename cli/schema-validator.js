@@ -78,12 +78,19 @@ class SchemaValidator {
     // Type check
     if (schema.type) {
       const actualType = this._getType(data);
+      const matchesType = (expectedType) => {
+        if (expectedType === 'integer') {
+          return typeof data === 'number' && Number.isInteger(data);
+        }
+        return actualType === expectedType;
+      };
+
       if (Array.isArray(schema.type)) {
-        if (!schema.type.includes(actualType)) {
+        if (!schema.type.some(matchesType)) {
           errors.push(`At '${currentPath || 'root'}': expected type ${schema.type.join('|')}, got ${actualType}`);
           return;
         }
-      } else if (actualType !== schema.type) {
+      } else if (!matchesType(schema.type)) {
         errors.push(`At '${currentPath || 'root'}': expected type '${schema.type}', got '${actualType}'`);
         return;
       }

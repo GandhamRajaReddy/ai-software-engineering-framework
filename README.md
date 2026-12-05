@@ -120,21 +120,24 @@ Paste this prompt into **Claude Code**, **Cursor**, **Antigravity**, or **Windsu
 
 ---
 
-## 🎛️ The Orchestration Engine (Workflow Controller)
+## 🎛️ The Orchestration Engine (Autonomous Control Plane)
 
-The **Orchestration Engine** (`cli/orchestration-engine.js`) binds skills, specialist agents, contract templates, and verification gates into an automated state machine:
+The **Autonomous Orchestration Engine** (`engine/` & `cli/orchestration-engine.js`) binds skills, specialist agents, JSON contract schemas, durable `.asef/` event sourcing, governance approval policies, and independent dual-control verification gates into an automated state machine:
 
 ```bash
-# Start a new structured development pipeline
+# Autonomous end-to-end build, verification, and staging deployment
+node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging
+
+# Run clean-room benchmark suite with external evaluation
+node bin/asef.js benchmark --suite webhook-dispatch
+
+# Start, inspect, pause, approve, resume, or rollback a structured development pipeline
 node bin/asef.js pipeline start --problem "Build a privacy-first URL shortener" --stack "modern-ts-fullstack"
-
-# Check live pipeline status and living Mermaid diagram
 node bin/asef.js pipeline status
-
-# Validate current stage gates and advance to the next stage
 node bin/asef.js pipeline advance
-
-# Rollback safely to an earlier stage if requirements change
+node bin/asef.js pipeline pause
+node bin/asef.js pipeline approve <approvalId>
+node bin/asef.js pipeline resume
 node bin/asef.js pipeline rollback 2
 ```
 
@@ -295,17 +298,19 @@ node bin/asef.js gate-check .
 
 ```
 ai-software-engineering-framework/
-├── .github/workflows/         # CI/CD, SkillSpector scans, and release gates
+├── .github/workflows/         # CI/CD, SkillSpector scans, PostgreSQL RLS, and release gates
 ├── bin/asef.js                # Executable CLI entrypoint
-├── cli/                       # Framework engines (stack evaluator, verification, scanner, drift, gate)
-├── lifecycle/                 # The 6-Stage Core (00 through 07)
-├── contracts/                 # Formal Markdown contracts & templates
+├── engine/                    # Modular Autonomous Control Plane (orchestrator, persistence, planning, registries, governance, runtime, verification, deployment, observability)
+├── benchmarks/                # Clean-room generation benchmarks & external evaluation harness
+├── cli/                       # CLI adapters, sandbox, integrity guards, release policy & facade
+├── lifecycle/                 # The 8-Stage Core (00 through 07)
+├── contracts/                 # Canonical JSON schemas and Markdown templates
 ├── anti_hallucination/        # Iron laws, token budget heuristics, grounding rules
 ├── agents/                    # Multi-agent specialist personas (Orchestrator, Architect, Builder...)
 ├── skills/                    # Reusable agent skills with YAML frontmatter
 ├── resources/                 # Free LLM APIs, Public APIs, and Tool Setup Guides
-├── examples/                  # Complete walkthrough: SaaS URL Shortener
-├── tests/                     # Automated test suite for all framework tools
+├── examples/                  # Reference projects (SaaS URL Shortener & Backend Service)
+├── tests/                     # Automated test suite for all framework & engine modules
 ├── AI_ENTRYPOINT.md           # Universal smart entrypoint with selective context loading
 └── package.json               # NPM package manifest
 ```

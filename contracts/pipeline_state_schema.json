@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ASEF Pipeline State Schema",
+  "type": "object",
+  "required": [
+    "version",
+    "projectId",
+    "projectName",
+    "lifecycleState",
+    "status",
+    "currentStageIndex",
+    "stages",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "version": {
+      "type": "string"
+    },
+    "projectId": {
+      "type": "string"
+    },
+    "projectName": {
+      "type": "string"
+    },
+    "lifecycleState": {
+      "type": "string",
+      "enum": [
+        "CREATED",
+        "ANALYZING",
+        "REQUIREMENTS_READY",
+        "ARCHITECTURE_READY",
+        "PLANNED",
+        "EXECUTING",
+        "OUTPUT_GENERATED",
+        "VERIFYING",
+        "REWORK_REQUIRED",
+        "PAUSED",
+        "VERIFIED",
+        "PACKAGING",
+        "STAGING_DEPLOYMENT",
+        "SMOKE_TESTING",
+        "RELEASE_APPROVAL",
+        "BLOCKED",
+        "FAILED",
+        "COMPLETED"
+      ]
+    },
+    "status": {
+      "type": "string"
+    },
+    "currentStageIndex": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 7
+    },
+    "reworkCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["index", "id", "name", "status"],
+        "properties": {
+          "index": { "type": "integer" },
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["PENDING", "IN_PROGRESS", "COMPLETED", "FAILED", "REWORK_REQUIRED", "PAUSED", "BLOCKED"]
+          }
+        }
+      }
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": true
+}

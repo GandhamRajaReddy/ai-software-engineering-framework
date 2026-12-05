@@ -9,10 +9,22 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+const ALLOWED_EXTENSIONLESS_FILES = new Set([
+  'dockerfile',
+  'makefile',
+  'license',
+  'procfile',
+  'readme',
+  '.gitignore',
+  '.dockerignore',
+  '.gitattributes',
+  '.npmrc'
+]);
+
 const PROTECTED_PATHS = [
   /^\.git(\/|\\|$)/,
   /^node_modules(\/|\\|$)/,
-  /^\.env(\.|$)/,
+  /^\.env(\.(?!example$).*|$)/,
   /^bin[/\\]asef\.js$/,
   /^\.asef[/\\]evidence-registry\.json$/ // Evidence registry is append-only via evidence manager
 ];
@@ -97,6 +109,19 @@ function validatePathContainment(relPath, projectDir) {
 function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metadata = {}) {
   const { relativePath, absolutePath } = validatePathContainment(relPath, projectDir);
 
+  // Optimistic concurrency guard: if expectedBaseHashes is provided, verify disk state didn't diverge
+  if (metadata.expectedBaseHashes && Object.prototype.hasOwnProperty.call(metadata.expectedBaseHashes, relativePath)) {
+    const expectedHash = metadata.expectedBaseHashes[relativePath];
+    const currentExists = fs.existsSync(absolutePath) && fs.statSync(absolutePath).isFile();
+    const currentHash = currentExists ? computeSha256(fs.readFileSync(absolutePath)) : null;
+    if (currentHash !== expectedHash) {
+      throw new Error(
+        `Artifact Conflict Detected on "${relativePath}": file mutated externally ` +
+        `(expected ${expectedHash ? expectedHash.slice(0, 8) : 'null'}, found ${currentHash ? currentHash.slice(0, 8) : 'null'}).`
+      );
+    }
+  }
+
   const fileBuffer = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
   const sha256 = computeSha256(fileBuffer);
   const bytes = fileBuffer.length;
@@ -121,16 +146,18 @@ function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metad
  */
 function collectArtifactsSafely(content, defaultTargetArtifact, projectDir = process.cwd(), metadata = {}) {
   const collected = [];
-  const fileBlockRegex = /```(?:filepath:)?([a-zA-Z0-9_\-\.\/]+)\n([\s\S]*?)```/g;
+  const fileBlockRegex = /```(?:filepath:\s*)?([a-zA-Z0-9_\-\.\/\\]+)\r?\n([\s\S]*?)```/g;
   let match;
 
   while ((match = fileBlockRegex.exec(content)) !== null) {
-    let relPath = match[1].trim();
+    let relPath = match[1].trim().replace(/\\/g, '/');
     // Strip language prefixes like "typescript:" or "python:"
-    relPath = relPath.replace(/^(bash|sh|javascript|typescript|json|python|markdown|md|sql|html|css):/, '');
+    relPath = relPath.replace(/^(bash|sh|javascript|typescript|json|python|markdown|md|sql|html|css|dockerfile|yaml|yml):/i, '');
+    const baseName = path.basename(relPath).toLowerCase();
     const fileContent = match[2];
 
-    if (relPath && !relPath.startsWith('http') && relPath.includes('.')) {
+    const isFilePath = relPath && !relPath.startsWith('http') && (relPath.includes('.') || ALLOWED_EXTENSIONLESS_FILES.has(baseName));
+    if (isFilePath) {
       try {
         const record = writeArtifactSafely(relPath, fileContent, projectDir, metadata);
         collected.push(record);

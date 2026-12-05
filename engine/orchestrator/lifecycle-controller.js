@@ -1,0 +1,132 @@
+/**
+ * Lifecycle Controller
+ * Owns canonical pipeline state transitions, crash recovery, stage handoff validation,
+ * and schema-bound event emission via PipelineRepository & EventStore.
+ */
+
+const { PIPELINE_STATES, PipelineRepository } = require('../persistence/pipeline-repository');
+const { EventStore } = require('../persistence/event-store');
+const { STAGES } = require('../../cli/stages-config');
+const { SchemaValidator } = require('../../cli/schema-validator');
+const { computeSourceTreeHash } = require('../../cli/evidence-registry');
+
+class LifecycleController {
+  constructor(projectDir, options = {}) {
+    this.projectDir = projectDir;
+    this.schemaValidator = options.schemaValidator || new SchemaValidator();
+    this.pipelineRepo = options.pipelineRepo || new PipelineRepository(projectDir, { schemaValidator: this.schemaValidator });
+    this.eventStore = options.eventStore || new EventStore(projectDir, { schemaValidator: this.schemaValidator });
+  }
+
+  initializePipeline(options = {}) {
+    const state = this.pipelineRepo.createInitialState(options);
+    this.eventStore.append({
+      type: 'PIPELINE_CREATED',
+      pipelineState: state.lifecycleState,
+      stageIndex: 0,
+      actor: 'orchestrator',
+      payload: {
+        projectId: state.projectId,
+        autonomyMode: state.autonomyMode,
+        approvalPolicy: state.approvalPolicy,
+        deploymentTarget: state.deploymentTarget
+      }
+    });
+    return state;
+  }
+
+  getState() {
+    return this.pipelineRepo.load();
+  }
+
+  saveState(state) {
+    return this.pipelineRepo.save(state);
+  }
+
+  transition(targetState, reason = null, stageIndex = null, extra = {}) {
+    const updated = this.pipelineRepo.transitionState(targetState, { reason });
+    this.eventStore.append({
+      type: `STATE_${targetState}`,
+      pipelineState: updated.lifecycleState,
+      stageIndex: stageIndex !== null ? stageIndex : updated.currentStageIndex,
+      actor: extra.actor || 'orchestrator',
+      idempotencyKey: extra.idempotencyKey || null,
+      payload: { reason, ...extra }
+    });
+    return updated;
+  }
+
+  markStageCompleted(stageIndex, artifacts = []) {
+    const state = this.getState();
+    const stage = state.stages[stageIndex];
+    if (stage) {
+      stage.status = 'COMPLETED';
+      stage.completedAt = new Date().toISOString();
+      for (const art of artifacts) {
+        if (!stage.artifacts.includes(art)) stage.artifacts.push(art);
+      }
+    }
+    if (stageIndex + 1 < STAGES.length) {
+      state.currentStageIndex = stageIndex + 1;
+      state.stages[stageIndex + 1].status = 'IN_PROGRESS';
+      if (!state.stages[stageIndex + 1].startedAt) {
+        state.stages[stageIndex + 1].startedAt = new Date().toISOString();
+      }
+    }
+
+    const handoffPayload = {
+      handoff_id: `HO-${Date.now()}-${stageIndex}`,
+      timestamp: new Date().toISOString(),
+      from_stage: String(stageIndex).padStart(2, '0'),
+      to_stage: String(Math.min(stageIndex + 1, STAGES.length - 1)).padStart(2, '0'),
+      from_agent: STAGES[stageIndex].agent,
+      to_agent: STAGES[Math.min(stageIndex + 1, STAGES.length - 1)].agent,
+      artifacts_produced: artifacts.length > 0 ? artifacts : [STAGES[stageIndex].targetArtifact || 'artifact'],
+      source_tree_hash: computeSourceTreeHash(this.projectDir),
+      gate_status: 'PASSED',
+      context_summary: `Stage ${stageIndex} (${STAGES[stageIndex].name}) verified cleanly.`
+    };
+
+    const validation = this.schemaValidator.validate(handoffPayload, 'agent_handoff_schema.json');
+    if (!validation.valid) {
+      throw new Error(`[LifecycleController] Handoff contract invalid: ${validation.errors.join('; ')}`);
+    }
+
+    state.history.push({
+      timestamp: new Date().toISOString(),
+      event: 'STAGE_COMPLETED',
+      stageIndex,
+      handoff: handoffPayload
+    });
+
+    this.saveState(state);
+    this.eventStore.append({
+      type: 'STAGE_HANDOFF',
+      pipelineState: state.lifecycleState,
+      stageIndex,
+      actor: STAGES[stageIndex].agent,
+      payload: handoffPayload
+    });
+
+    return { state, handoffPayload };
+  }
+
+  recoverIfInterrupted() {
+    const recovery = this.pipelineRepo.recoverInterrupted();
+    if (recovery.recovered) {
+      this.eventStore.append({
+        type: 'CRASH_RECOVERY',
+        pipelineState: PIPELINE_STATES.PAUSED,
+        stageIndex: recovery.state.currentStageIndex,
+        actor: 'orchestrator',
+        payload: { recoveredFrom: recovery.recoveredFrom }
+      });
+    }
+    return recovery;
+  }
+}
+
+module.exports = {
+  LifecycleController,
+  PIPELINE_STATES
+};

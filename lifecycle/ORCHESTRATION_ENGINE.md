@@ -1,8 +1,8 @@
 # The ASEF Orchestration Engine
 
-> **Runtime:** `cli/orchestration-engine.js`  
-> **CLI Interface:** `asef pipeline <command>`  
-> **Status:** Active & Production Hardened (38+ Automated Runtime Tests Passing)
+> **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
+> **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
+> **Status:** Active & Production Hardened (64 Automated Framework Tests Passing)
 
 The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into one coherent, automated, and tamper-proof development lifecycle.
 
@@ -109,6 +109,21 @@ node bin/asef.js pipeline rollback 2
 ```
 - Reverts to Stage 2 (`02_ARCHITECTURE`) if tests fail or assumptions require architectural re-evaluation.
 - Resets downstream stages to `PENDING` to prevent stale contract execution.
+
+### 5. Autonomous End-to-End Factory Run & Clean-Room Benchmarks
+```bash
+node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging --backend direct-llm
+node bin/asef.js benchmark --suite webhook-dispatch
+```
+- Runs the modular `engine/` control plane (`persistence/`, `planning/`, `registries/`, `governance/`, `runtime/`, `verification/`, `deployment/`, `observability/`) with hash-chained event logs (`.asef/events.jsonl`), bounded DAG workers, dual-control verification (`author !== verifier`), and real HTTP health probes.
+
+### 6. Checkpoint Pause, Approval & Resume
+```bash
+node bin/asef.js pipeline pause
+node bin/asef.js pipeline approve <approvalId>
+node bin/asef.js pipeline resume
+```
+- Safely checkpoints in-flight state at `PAUSED` or `BLOCKED` (such as risk-gated production deployments or schema migrations), records operator sign-off in `.asef/approvals.json`, and resumes cleanly with idempotent task replay.
 
 ---
 

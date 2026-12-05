@@ -5,6 +5,7 @@
  */
 
 const { spawn } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 
 const ALLOWED_EXECUTABLES = new Set([
@@ -110,6 +111,9 @@ function sanitizeEnvironment(baseEnv = process.env, allowedEnvKeys = []) {
   // Ensure baseline path and temp variables exist
   sanitized.PATH = baseEnv.PATH || process.env.PATH || '';
   sanitized.NODE_ENV = baseEnv.NODE_ENV || 'test';
+  // Prevent nested test-runner suppression when spawning `node --test` inside ExecutionSandbox
+  delete sanitized.NODE_TEST_CONTEXT;
+  delete sanitized.NODE_CHANNEL_FD;
   return sanitized;
 }
 
@@ -121,6 +125,33 @@ function validateExecutable(executable) {
   if (!ALLOWED_EXECUTABLES.has(baseName)) {
     throw new Error(`Execution Sandbox blocked unauthorized executable: "${executable}". Allowed: ${Array.from(ALLOWED_EXECUTABLES).join(', ')}`);
   }
+}
+
+/**
+ * Resolves allowlisted Node toolchain shims shell-free (cross-platform Windows & POSIX).
+ * On Windows Node >= 18.20/20.12+, spawning .cmd directly with shell:false throws EINVAL/ENOENT,
+ * so npm/npx are invoked directly through process.execPath + npm-cli.js/npx-cli.js.
+ */
+function resolveExecutableForSpawn(executable, args = []) {
+  const baseName = path.basename(executable).toLowerCase();
+  if (baseName === 'node' || baseName === 'node.exe') {
+    return { executable: process.execPath, args };
+  }
+  if (process.platform === 'win32') {
+    if (baseName === 'npm' || baseName === 'npm.cmd') {
+      const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      if (fs.existsSync(npmCli)) {
+        return { executable: process.execPath, args: [npmCli, ...args] };
+      }
+    }
+    if (baseName === 'npx' || baseName === 'npx.cmd') {
+      const npxCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
+      if (fs.existsSync(npxCli)) {
+        return { executable: process.execPath, args: [npxCli, ...args] };
+      }
+    }
+  }
+  return { executable, args };
 }
 
 /**
@@ -173,6 +204,7 @@ function executeInSandbox(command, options = {}) {
     const timeoutMs = options.timeoutMs || 60000; // 60s default
     const maxOutputBytes = options.maxOutputBytes || 1024 * 1024; // 1MB buffer limit
     const cleanEnv = sanitizeEnvironment(options.env || process.env, options.allowedEnvKeys || []);
+    const resolved = resolveExecutableForSpawn(parsed.executable, parsed.args);
 
     let stdout = '';
     let stderr = '';
@@ -180,13 +212,30 @@ function executeInSandbox(command, options = {}) {
     let outputExceeded = false;
 
     // Launch subprocess shell-free
-    const child = spawn(parsed.executable, parsed.args, {
-      cwd,
-      env: cleanEnv,
-      shell: false, // SHELL-FREE INVOCATION
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
-    });
+    let child;
+    try {
+      child = spawn(resolved.executable, resolved.args, {
+        cwd,
+        env: cleanEnv,
+        shell: false, // SHELL-FREE INVOCATION
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+    } catch (spawnErr) {
+      resolve({
+        command,
+        executable: parsed.executable,
+        args: parsed.args,
+        cwd,
+        exitCode: 1,
+        passed: false,
+        durationMs: Date.now() - startTime,
+        error: `Subprocess spawn error: ${spawnErr.message}`,
+        stdout: '',
+        stderr: spawnErr.message
+      });
+      return;
+    }
 
     // Timeout guard
     const timer = setTimeout(() => {
@@ -264,5 +313,6 @@ module.exports = {
   parseCommandString,
   sanitizeEnvironment,
   validateExecutable,
+  resolveExecutableForSpawn,
   executeInSandbox
 };

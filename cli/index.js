@@ -12,6 +12,8 @@ const { checkReleaseGate, formatReleaseGateMarkdown } = require('./release-gate-
 const { OrchestrationEngine, STAGES } = require('./orchestration-engine');
 const { ManifestSigner } = require('./manifest-signer');
 const { computeSourceTreeHash } = require('./evidence-registry');
+const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
+const { runCleanRoomBenchmark } = require('../benchmarks/clean-room-runner');
 
 function printHelp() {
   console.log(`
@@ -22,10 +24,21 @@ function printHelp() {
 
 Usage: asef <command> [options]
 
+Core Autonomous Factory Command:
+  create --problem "..."            Build, verify, and stage a software product end-to-end
+    [--mode autonomous|supervised|assisted]
+    [--target staging|production|local|none]
+    [--backend direct-llm|claude-code|codex|mock]
+    [--dir <targetDir>]
+  benchmark [--suite <name>]        Run clean-room benchmark suite with external evaluation
+
 Core Workflow Commands (Orchestration Engine):
   pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
   pipeline advance                  Validate current stage gates and advance to next stage
   pipeline status                   Display living status, active stage, and mermaid chart
+  pipeline resume                   Resume a paused, interrupted, or approved pipeline
+  pipeline pause                    Pause active pipeline execution safely at checkpoint
+  pipeline approve <approvalId>     Grant human approval for a pending gated operation
   pipeline rollback <stageIndex>    Rollback to an earlier stage with safe context recovery
   pipeline auto-run                 Automated end-to-end verification across all 7 stages
 
@@ -210,6 +223,35 @@ function handlePipeline(args = []) {
       return res;
     }
 
+    case 'pause': {
+      const orchestrator = new AutonomousOrchestrator(process.cwd());
+      const state = orchestrator.pause('Paused via CLI');
+      console.log(`\n⏸️  Pipeline paused safely at Stage ${state.currentStageIndex} (State: ${state.lifecycleState})`);
+      return state;
+    }
+
+    case 'approve': {
+      const approvalId = args[1];
+      if (!approvalId) {
+        console.error('Error: Specify approval ID: asef pipeline approve <approvalId>');
+        process.exit(1);
+      }
+      const orchestrator = new AutonomousOrchestrator(process.cwd());
+      const rec = orchestrator.approve(approvalId, true, 'cli-operator');
+      console.log(`\n✅ Approved request ${rec.id} (${rec.operation}). Run "asef pipeline resume" to continue.`);
+      return rec;
+    }
+
+    case 'resume': {
+      const backend = args.includes('--backend') ? args[args.indexOf('--backend') + 1] : (process.env.ASEF_AGENT_BACKEND || 'direct-llm');
+      const orchestrator = new AutonomousOrchestrator(process.cwd(), { backend });
+      console.log(`\n▶️  Resuming Autonomous Orchestration Engine...`);
+      return orchestrator.resume({ backend }).then(res => {
+        _printFactorySummary(res);
+        return res;
+      });
+    }
+
     case 'execute':
     case 'run-stage': {
       const stageIdx = args[1] !== undefined && !args[1].startsWith('--') ? parseInt(args[1], 10) : null;
@@ -338,6 +380,99 @@ function handleSignManifest(manifestPath = '07_release_manifest.md', options = {
   return { valid: true, payload, signature: signed.signature };
 }
 
+function _getFlag(args, flag, defaultVal = null) {
+  const idx = args.indexOf(flag);
+  if (idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith('--')) {
+    return args[idx + 1];
+  }
+  return defaultVal;
+}
+
+function _printFactorySummary(res) {
+  console.log(`\nASEF SOFTWARE FACTORY`);
+  if (res.state && Array.isArray(res.state.stages)) {
+    for (const s of res.state.stages) {
+      const mark = s.status === 'COMPLETED' ? '✓' : (s.status === 'FAILED' ? '✗' : '•');
+      console.log(`[${mark}] ${s.name}`);
+    }
+  }
+  console.log('');
+  console.log(`PROJECT STATUS: ${res.projectStatus || (res.success ? 'VERIFIED' : 'FAILED')}`);
+  console.log(`DEPLOYMENT STATUS: ${res.deploymentStatus || 'NOT DEPLOYED'}`);
+  console.log(`RELEASE STATUS: ${res.releaseStatus || res.lifecycleState}`);
+  if (res.approvalId) {
+    console.log(`PENDING APPROVAL ID: ${res.approvalId}`);
+  }
+  if (res.error) {
+    console.error(`ERROR: ${res.error}`);
+  }
+}
+
+async function handleCreate(args = []) {
+  const problemStatement = _getFlag(args, '--problem', '');
+  if (!problemStatement) {
+    console.error('Error: --problem "<description>" is required.');
+    process.exit(1);
+  }
+  const mode = _getFlag(args, '--mode', 'autonomous');
+  const target = _getFlag(args, '--target', 'staging');
+  const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
+  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
+  const allowMock = args.includes('--allow-mock') || backend === 'mock';
+
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+
+  const orchestrator = new AutonomousOrchestrator(targetDir, {
+    backend,
+    allowMockFallback: allowMock
+  });
+
+  const res = await orchestrator.run({
+    projectId: path.basename(targetDir),
+    problemStatement,
+    autonomy: mode,
+    approvalPolicy: _getFlag(args, '--approval-policy', 'risk-based'),
+    verification: _getFlag(args, '--verification', 'strict'),
+    deploymentTarget: target,
+    backend,
+    allowMockFallback: allowMock,
+    allowMockVerification: allowMock,
+    ephemeralSigningKey: args.includes('--ephemeral-key')
+  });
+
+  _printFactorySummary(res);
+  if (!res.success && !res.awaitingApproval && !res.stagingReady) {
+    process.exit(1);
+  }
+  return res;
+}
+
+async function handleBenchmark(args = []) {
+  const suite = _getFlag(args, '--suite', 'webhook-dispatch');
+  const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
+  const targetDir = _getFlag(args, '--dir', null);
+  const allowMock = args.includes('--allow-mock') || backend === 'mock';
+
+  console.log(`🧪 Running Clean-Room Benchmark [Suite: ${suite}, Backend: ${backend}]...`);
+  const report = await runCleanRoomBenchmark({
+    suite,
+    backend,
+    targetDir,
+    allowMockFallback: allowMock,
+    allowMockVerification: allowMock,
+    ephemeralSigningKey: args.includes('--ephemeral-key')
+  });
+
+  console.log(`\n📊 External Evaluator Score: ${report.externalEvaluation.totalScore}/100`);
+  console.log(`   Directory: ${report.targetDir}`);
+  console.log(`   Source Tree Hash: ${report.externalEvaluation.sourceTreeHash}`);
+  console.log(`   Event Chain Valid: ${report.externalEvaluation.eventChainValid} (${report.externalEvaluation.eventCount} events)`);
+  console.log(`   Verdict: ${report.externalEvaluation.passed ? 'PASSED' : 'FAILED'}`);
+  return report;
+}
+
 module.exports = {
   printHelp,
   handleInit,
@@ -347,5 +482,7 @@ module.exports = {
   handleDriftDetect,
   handleGateCheck,
   handlePipeline,
-  handleSignManifest
+  handleSignManifest,
+  handleCreate,
+  handleBenchmark
 };

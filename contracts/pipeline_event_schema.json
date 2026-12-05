@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ASEF Pipeline Event Schema",
+  "type": "object",
+  "required": [
+    "event_id",
+    "timestamp",
+    "type",
+    "pipeline_state",
+    "actor",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "type": {
+      "type": "string"
+    },
+    "pipeline_state": {
+      "type": "string"
+    },
+    "stage_index": {
+      "type": ["integer", "null"]
+    },
+    "task_id": {
+      "type": ["string", "null"]
+    },
+    "actor": {
+      "type": "string"
+    },
+    "idempotency_key": {
+      "type": ["string", "null"]
+    },
+    "prev_hash": {
+      "type": ["string", "null"]
+    },
+    "event_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false
+}

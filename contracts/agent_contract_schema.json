@@ -61,6 +61,24 @@
     "prohibition_of_self_approval": {
       "type": "boolean",
       "const": true
+    },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "skills": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "stages": {
+      "type": "array",
+      "items": { "type": "integer" }
+    },
+    "input_contract": {
+      "type": "string"
+    },
+    "output_contract": {
+      "type": "string"
     }
   },
   "additionalProperties": false
