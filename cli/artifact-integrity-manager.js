@@ -24,7 +24,7 @@ const ALLOWED_EXTENSIONLESS_FILES = new Set([
 const PROTECTED_PATHS = [
   /^\.git(\/|\\|$)/,
   /^node_modules(\/|\\|$)/,
-  /^\.env(\.(?!example$).*|$)/,
+  /(?:^|[/\\])\.env(\.(?!example$).*|$)/,
   /^bin[/\\]asef\.js$/,
   /^\.asef[/\\]evidence-registry\.json$/ // Evidence registry is append-only via evidence manager
 ];

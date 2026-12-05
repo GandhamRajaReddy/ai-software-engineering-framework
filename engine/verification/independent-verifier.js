@@ -114,7 +114,8 @@ class IndependentVerifier {
     expectedFiles = [],
     strictMode = true,
     isMock = false,
-    loadedSkills = []
+    loadedSkills = [],
+    abortSignal = null
   } = {}) {
     // 1. Dual Control Enforcement
     for (const author of authorAgents) {
@@ -202,7 +203,8 @@ class IndependentVerifier {
       testExec = await executeInSandbox(cmd, {
         projectDir: this.projectDir,
         cwd: this.projectDir,
-        timeoutMs: 120000
+        timeoutMs: 120000,
+        abortSignal
       });
 
       evidenceRecord = recordEvidence(this.projectDir, {

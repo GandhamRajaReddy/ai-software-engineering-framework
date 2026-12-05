@@ -104,6 +104,26 @@ class TaskRunner {
           leaseGuard: assertActiveLease
         });
 
+        if (output && output.awaitingApproval) {
+          if (this.taskRepository) {
+            this.taskRepository.upsertTask({
+              id: task.id,
+              status: TASK_STATES.AWAITING_APPROVAL,
+              lastError: output.error || 'Awaiting human approval'
+            });
+          }
+          return {
+            taskId: task.id,
+            assignedAgent: task.assignedAgent,
+            status: TASK_STATES.AWAITING_APPROVAL,
+            success: false,
+            awaitingApproval: true,
+            approvalId: output.approvalId || null,
+            retries: retryCount,
+            error: output.error || 'Task awaiting human approval'
+          };
+        }
+
         if (!output || output.success === false) {
           throw new Error((output && output.error) || `Task ${task.id} execution failed.`);
         }

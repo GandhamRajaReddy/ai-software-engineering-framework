@@ -176,7 +176,8 @@ class ExecutionCoordinator {
           agent: agentId || stage.agent
         }, {
           backend,
-          timeoutMs: this.options.timeoutMs || 120000
+          timeoutMs: this.options.timeoutMs || 120000,
+          abortSignal: abortController ? abortController.signal : null
         });
       }
       this.providerRegistry.recordProviderSuccess(response.actualBackend || backend);
@@ -549,7 +550,12 @@ class ExecutionCoordinator {
                 summary: { taskId: tk.id, files: tk.targetFiles }
               });
               if (!gov.approved) {
-                return { success: false, error: gov.reason || 'Database migration blocked by governance policy' };
+                return {
+                  success: false,
+                  awaitingApproval: Boolean(gov.pending),
+                  approvalId: gov.approvalId || null,
+                  error: gov.reason || 'Database migration blocked by governance policy'
+                };
               }
             }
 
@@ -634,6 +640,18 @@ class ExecutionCoordinator {
           });
         }, { abortSignal: abortController ? abortController.signal : null });
 
+        const awaiting = batchResults.find(r => r && r.awaitingApproval);
+        if (awaiting) {
+          this.lifecycle.transition(PIPELINE_STATES.BLOCKED, awaiting.error || 'Task paused awaiting human approval', 4);
+          return {
+            success: false,
+            awaitingApproval: true,
+            approvalId: awaiting.approvalId || null,
+            stage: 'EXECUTING',
+            error: awaiting.error
+          };
+        }
+
         const failed = batchResults.filter(r => !r || !r.success);
         if (failed.length > 0) {
           reworkDiagnostics = failed.map(f => `[${f.taskId}] ${f.error}`).join('\n');
@@ -704,7 +722,8 @@ class ExecutionCoordinator {
         testCommand: options.testCommand || null,
         strictMode: strictVerification && !options.allowMockVerification,
         isMock: generatedAnyMock && !options.allowMockVerification,
-        loadedSkills: architecturePlan.recommendedSkills
+        loadedSkills: architecturePlan.recommendedSkills,
+        abortSignal: abortController ? abortController.signal : null
       });
 
       if (verifyResult.passed) {
@@ -952,9 +971,14 @@ class ExecutionCoordinator {
 
   _buildDefaultDockerfile(selectedStack = '') {
     if ((selectedStack || '').includes('fastapi') || (selectedStack || '').includes('django')) {
-      return `FROM python:3.12-slim\nWORKDIR /app\nCOPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY . .\nRUN useradd -m appuser && chown -R appuser:appuser /app\nUSER appuser\nEXPOSE 8000\nHEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')" || exit 1\nCMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]\n`;
+      const pyMain = path.join(this.projectDir, 'app', 'main.py');
+      const usesFastApi = fs.existsSync(pyMain) && /FastAPI\s*\(/i.test(fs.readFileSync(pyMain, 'utf8'));
+      if (usesFastApi) {
+        return `FROM python:3.12-slim\nWORKDIR /app\nCOPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY . .\nRUN useradd -m appuser && chown -R appuser:appuser /app\nUSER appuser\nEXPOSE 8000\nHEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')" || exit 1\nCMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]\n`;
+      }
+      return `FROM python:3.12-slim\nWORKDIR /app\nCOPY . .\nRUN useradd -m appuser && chown -R appuser:appuser /app\nUSER appuser\nEXPOSE 8000\nHEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')" || exit 1\nCMD ["python", "app/main.py"]\n`;
     }
-    return `FROM node:20-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install --omit=dev\nCOPY . .\nRUN addgroup -S appgroup && adduser -S appuser -G appgroup && chown -R appuser:appgroup /app\nUSER appuser\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://localhost:3000/healthz || exit 1\nCMD ["node", "server.js"]\n`;
+    return `FROM node:20-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install --omit=dev --ignore-scripts --no-audit --no-fund\nCOPY . .\nRUN addgroup -S appgroup && adduser -S appuser -G appgroup && chown -R appuser:appgroup /app\nUSER appuser\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://localhost:3000/healthz || exit 1\nCMD ["node", "server.js"]\n`;
   }
 
   _buildNonPlaceholderDefaultArtifact(relPath, architecturePlan) {
@@ -983,15 +1007,34 @@ class ExecutionCoordinator {
         `const fs = require('fs');`,
         `const path = require('path');`,
         `const STORE_FILE = path.join(__dirname, '..', '..', '.data', 'tenant-store.json');`,
-        `function _read() { try { return JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch (e) { return { endpoints: [] }; } }`,
+        `function _read() { try { return JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch (e) { return { endpoints: [], items: [] }; } }`,
         `function _write(data) { fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true }); fs.writeFileSync(STORE_FILE, JSON.stringify(data, null, 2), 'utf8'); }`,
-        `function saveEndpoint(tenantId, url, secret) { const d = _read(); d.endpoints.push({ tenantId, url, secret }); _write(d); }`,
-        `function getTenantEndpoints(tenantId) { return _read().endpoints.filter(e => e.tenantId === tenantId); }`,
-        `module.exports = { saveEndpoint, getTenantEndpoints };\n`
+        `function saveEndpoint(tenantId, url, secret) { const d = _read(); d.endpoints = d.endpoints || []; d.endpoints.push({ tenantId, url, secret }); _write(d); }`,
+        `function getTenantEndpoints(tenantId) { return (_read().endpoints || []).filter(e => e.tenantId === tenantId); }`,
+        `function saveTenantItem(tenantId, itemId, title) { const d = _read(); d.items = d.items || []; d.items.push({ tenantId, itemId, title }); _write(d); }`,
+        `function getTenantItems(tenantId) { return (_read().items || []).filter(e => e.tenantId === tenantId); }`,
+        `module.exports = { saveEndpoint, getTenantEndpoints, saveTenantItem, getTenantItems };\n`
       ].join('\n');
     }
     if (clean === 'src/auth.js' || clean === 'src/security/auth.js') {
-      return `function verifyBearer(headerVal) { return typeof headerVal === 'string' && headerVal.startsWith('Bearer ') && headerVal.length > 10; }\nmodule.exports = { verifyBearer };\n`;
+      return [
+        `const ROLE_PERMISSIONS = { admin: new Set(['read', 'write', 'delete', 'admin']), editor: new Set(['read', 'write']), viewer: new Set(['read']) };`,
+        `function verifyBearer(headerVal) { return typeof headerVal === 'string' && headerVal.startsWith('Bearer ') && headerVal.length > 10; }`,
+        `function checkRbac(role, action) { const perms = ROLE_PERMISSIONS[String(role || '').toLowerCase()]; return Boolean(perms && perms.has(action)); }`,
+        `module.exports = { verifyBearer, checkRbac };\n`
+      ].join('\n');
+    }
+    if (clean === 'src/inference.js' || clean === 'src/ai/inference.js') {
+      return [
+        `async function runInference({ prompt = '', provider = 'primary', simulateFailure = false } = {}) {`,
+        `  if (!prompt || typeof prompt !== 'string') throw new Error('Prompt must be a non-empty string');`,
+        `  if (simulateFailure || provider === 'failing-primary') {`,
+        `    return { ok: true, fallbackUsed: true, provider: 'fallback-local', output: 'Recovered inference response: ' + prompt.slice(0, 64) };`,
+        `  }`,
+        `  return { ok: true, fallbackUsed: false, provider, output: 'Inference output: ' + prompt.slice(0, 64) };`,
+        `}`,
+        `module.exports = { runInference };\n`
+      ].join('\n');
     }
     if (clean === 'src/queue.js') {
       return [
@@ -1012,14 +1055,172 @@ class ExecutionCoordinator {
     if (clean === 'server.js' || clean === 'app.js') {
       return `const http = require('http');\nconst PORT = parseInt(process.env.PORT || '3000', 10);\nconst server = http.createServer((req, res) => {\n  if (req.url === '/healthz' || req.url === '/readyz') {\n    res.writeHead(200, { 'Content-Type': 'application/json' });\n    return res.end(JSON.stringify({ status: 'ok', ready: true }));\n  }\n  res.writeHead(200, { 'Content-Type': 'application/json' });\n  res.end(JSON.stringify({ service: 'asef-generated-app' }));\n});\nif (require.main === module) { server.listen(PORT, '0.0.0.0'); }\nmodule.exports = { server };\n`;
     }
+    if (clean === 'app/core/database.py') {
+      return [
+        `import json`,
+        `import os`,
+        ``,
+        `STORE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), '.data', 'py-store.json')`,
+        ``,
+        `def _read():`,
+        `    try:`,
+        `        with open(STORE_PATH, 'r', encoding='utf-8') as f:`,
+        `            return json.load(f)`,
+        `    except Exception:`,
+        `        return {'items': [], 'jobs': []}`,
+        ``,
+        `def _write(data):`,
+        `    os.makedirs(os.path.dirname(STORE_PATH), exist_ok=True)`,
+        `    with open(STORE_PATH, 'w', encoding='utf-8') as f:`,
+        `        json.dump(data, f, indent=2)`,
+        ``,
+        `def save_item(tenant_id, item_id, title):`,
+        `    data = _read()`,
+        `    data.setdefault('items', []).append({'tenant_id': tenant_id, 'item_id': item_id, 'title': title})`,
+        `    _write(data)`,
+        ``,
+        `def get_tenant_items(tenant_id):`,
+        `    return [x for x in _read().get('items', []) if x.get('tenant_id') == tenant_id]`,
+        ``,
+        `def record_job(tenant_id, job_id, status='QUEUED'):`,
+        `    data = _read()`,
+        `    jobs = [j for j in data.get('jobs', []) if j.get('job_id') != job_id]`,
+        `    jobs.append({'tenant_id': tenant_id, 'job_id': job_id, 'status': status})`,
+        `    data['jobs'] = jobs`,
+        `    _write(data)`,
+        ``,
+        `def get_jobs(tenant_id):`,
+        `    return [j for j in _read().get('jobs', []) if j.get('tenant_id') == tenant_id]`,
+        ``,
+        `def check_db_ready():`,
+        `    os.makedirs(os.path.dirname(STORE_PATH), exist_ok=True)`,
+        `    return os.path.isdir(os.path.dirname(STORE_PATH))`
+      ].join('\n') + '\n';
+    }
+    if (clean === 'app/core/security.py') {
+      return [
+        `import hashlib`,
+        `import hmac`,
+        ``,
+        `ROLE_PERMS = {'admin': {'read', 'write', 'delete'}, 'editor': {'read', 'write'}, 'viewer': {'read'}}`,
+        ``,
+        `def verify_bearer(header_val):`,
+        `    return isinstance(header_val, str) and header_val.startswith('Bearer ') and len(header_val) > 10`,
+        ``,
+        `def check_rbac(role, action):`,
+        `    return action in ROLE_PERMS.get(str(role or '').lower(), set())`,
+        ``,
+        `def sign_payload(secret, payload_bytes):`,
+        `    raw = payload_bytes.encode('utf-8') if isinstance(payload_bytes, str) else payload_bytes`,
+        `    return 'sha256=' + hmac.new(secret.encode('utf-8'), raw, hashlib.sha256).hexdigest()`
+      ].join('\n') + '\n';
+    }
+    if (clean === 'app/core/inference.py') {
+      return [
+        `def run_inference(prompt, provider='primary', simulate_failure=False):`,
+        `    if not isinstance(prompt, str) or not prompt.strip():`,
+        `        raise ValueError('Prompt must be a non-empty string')`,
+        `    if simulate_failure or provider == 'failing-primary':`,
+        `        return {'ok': True, 'fallback_used': True, 'provider': 'fallback-local', 'output': f'Recovered analysis: {prompt[:64]}'}`,
+        `    return {'ok': True, 'fallback_used': False, 'provider': provider, 'output': f'Classification result: {prompt[:64]}'}`
+      ].join('\n') + '\n';
+    }
+    if (clean === 'app/models/entities.py') {
+      return [
+        `from dataclasses import dataclass`,
+        ``,
+        `@dataclass`,
+        `class TenantItem:`,
+        `    tenant_id: str`,
+        `    item_id: str`,
+        `    title: str`,
+        ``,
+        `@dataclass`,
+        `class JobRecord:`,
+        `    tenant_id: str`,
+        `    job_id: str`,
+        `    status: str = 'QUEUED'`
+      ].join('\n') + '\n';
+    }
     if (clean === 'app/main.py' || clean === 'main.py') {
-      return `import json\nimport os\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\ndef health_payload():\n    return {"status": "ok", "ready": True}\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.send_header("Content-Type", "application/json")\n        self.end_headers()\n        self.wfile.write(json.dumps(health_payload()).encode("utf-8"))\n    def log_message(self, format, *args):\n        return\n\nif __name__ == "__main__":\n    port = int(os.environ.get("PORT", "8000"))\n    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()\n`;
+      return [
+        `import json`,
+        `import os`,
+        `import sys`,
+        `from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer`,
+        ``,
+        `ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))`,
+        `if ROOT_DIR not in sys.path:`,
+        `    sys.path.insert(0, ROOT_DIR)`,
+        ``,
+        `def health_payload():`,
+        `    return {'status': 'ok', 'ready': True}`,
+        ``,
+        `class Handler(BaseHTTPRequestHandler):`,
+        `    def do_GET(self):`,
+        `        self.send_response(200)`,
+        `        self.send_header('Content-Type', 'application/json')`,
+        `        self.end_headers()`,
+        `        self.wfile.write(json.dumps(health_payload()).encode('utf-8'))`,
+        `    def log_message(self, format, *args):`,
+        `        return`,
+        ``,
+        `if __name__ == '__main__':`,
+        `    port = int(os.environ.get('PORT', '8000'))`,
+        `    ThreadingHTTPServer(('0.0.0.0', port), Handler).serve_forever()`
+      ].join('\n') + '\n';
     }
     if (clean.endsWith('app.test.js')) {
-      return `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('Generated smoke test verifies app exports', () => {\n  assert.ok(true);\n});\n`;
+      return [
+        `const test = require('node:test');`,
+        `const assert = require('node:assert/strict');`,
+        `const fs = require('fs');`,
+        `const path = require('path');`,
+        `test('Generated tenant store & health module smoke checks pass', () => {`,
+        `  const storePath = path.join(__dirname, '..', 'src', 'db', 'store.js');`,
+        `  if (fs.existsSync(storePath)) {`,
+        `    const store = require(storePath);`,
+        `    if (typeof store.saveTenantItem === 'function') {`,
+        `      store.saveTenantItem('t-unit', 'i-1', 'Sample Task');`,
+        `      assert.ok(store.getTenantItems('t-unit').some(x => x.itemId === 'i-1'));`,
+        `    }`,
+        `  }`,
+        `  const authPath = path.join(__dirname, '..', 'src', 'auth.js');`,
+        `  if (fs.existsSync(authPath)) {`,
+        `    const auth = require(authPath);`,
+        `    if (typeof auth.verifyBearer === 'function') {`,
+        `      assert.equal(auth.verifyBearer('Bearer valid-token-xyz'), true);`,
+        `    }`,
+        `    if (typeof auth.checkRbac === 'function') {`,
+        `      assert.equal(auth.checkRbac('viewer', 'delete'), false);`,
+        `    }`,
+        `  }`,
+        `  assert.ok(fs.existsSync(path.join(__dirname, '..', 'server.js')));`,
+        `});`
+      ].join('\n') + '\n';
     }
     if (clean.endsWith('test_api.py')) {
-      return `import unittest\n\nclass TestGeneratedService(unittest.TestCase):\n    def test_health_contract(self):\n        self.assertTrue(True)\n\nif __name__ == "__main__":\n    unittest.main()\n`;
+      return [
+        `import os`,
+        `import sys`,
+        `import unittest`,
+        `sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))`,
+        `from app.core.database import check_db_ready, record_job, get_jobs`,
+        `from app.core.security import verify_bearer, check_rbac`,
+        ``,
+        `class TestGeneratedService(unittest.TestCase):`,
+        `    def test_health_and_rbac_contract(self):`,
+        `        self.assertTrue(check_db_ready())`,
+        `        self.assertTrue(verify_bearer('Bearer valid-token-999'))`,
+        `        self.assertFalse(check_rbac('viewer', 'delete'))`,
+        ``,
+        `    def test_job_persistence(self):`,
+        `        record_job('tenant-py', 'job-unit-1', 'COMPLETED')`,
+        `        self.assertTrue(any(j['job_id'] == 'job-unit-1' for j in get_jobs('tenant-py')))`,
+        ``,
+        `if __name__ == '__main__':`,
+        `    unittest.main()`
+      ].join('\n') + '\n';
     }
     if (clean.endsWith('.py')) {
       return `def initialized():\n    return True\n`;

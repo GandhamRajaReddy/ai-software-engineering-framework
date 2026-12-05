@@ -60,12 +60,14 @@ class PermissionPolicy {
       };
     }
 
-    if (operation === OPERATIONS.ACCESS_SECRETS) {
+    if (operation === OPERATIONS.ACCESS_SECRETS || operation === OPERATIONS.UNRESTRICTED_PROCESS) {
       return {
         allowed: false,
         decision: 'DENIED',
         requiresApproval: false,
-        reason: 'Direct access to production secrets or protected paths is restricted by security policy.'
+        reason: operation === OPERATIONS.UNRESTRICTED_PROCESS
+          ? 'Unrestricted subprocess spawning or shell alias bypass is forbidden by sandbox policy.'
+          : 'Direct access to production secrets or protected paths is restricted by security policy.'
       };
     }
 

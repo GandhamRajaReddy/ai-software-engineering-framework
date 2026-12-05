@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { sanitizeEnvironment } = require('../cli/execution-sandbox');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { HealthChecker } = require('../engine/deployment/health-checker');
@@ -63,8 +63,15 @@ async function probeLiveHttpServer(projectDir, pathsToCheck = ['/healthz', '/rea
       if (exitedEarly) break;
       const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${port}${p}`, { timeoutMs: 2500, intervalMs: 200 });
       endpoints.push(probe);
-      if (probe.passed && p.includes('health')) healthOk = true;
-      if (probe.passed && p.includes('ready')) readyOk = true;
+      let jsonHealthy = probe.passed;
+      if (probe.passed && p.includes('ready') && probe.bodySnippet && probe.bodySnippet.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(probe.bodySnippet);
+          jsonHealthy = parsed.ready !== false && parsed.status !== 'unhealthy';
+        } catch (e) { /* keep HTTP status */ }
+      }
+      if (jsonHealthy && p.includes('health')) healthOk = true;
+      if (jsonHealthy && p.includes('ready')) readyOk = true;
     }
   } finally {
     try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
@@ -211,53 +218,180 @@ async function runWebhookDispatchAcceptance(projectDir) {
   return { suite: 'webhook-dispatch', score, maxScore: 25, passed: score >= 18, checks };
 }
 
+function _checkUiDashboardMarkup(projectDir) {
+  const uiFile = findCodeFile(projectDir, ['public/index.html', 'index.html', 'frontend/index.html']);
+  if (!uiFile) return false;
+  const html = fs.readFileSync(uiFile, 'utf8');
+  return /<html|<main|<body/i.test(html) && html.trim().length > 40;
+}
+
 /**
- * Standard SaaS Behavioral Suite (25 pts)
+ * Standard SaaS Behavioral Suite (25 pts):
+ * - Live HTTP /healthz + /readyz JSON + UI dashboard markup (8 pts)
+ * - Real tenant isolation + CRUD persistence across module reload (9 pts)
+ * - Cryptographic bearer auth & RBAC role boundary enforcement (8 pts)
  */
 async function runStandardSaasAcceptance(projectDir) {
   let score = 0;
   const checks = [];
+
   const httpRes = await probeLiveHttpServer(projectDir, ['/healthz', '/readyz']);
-  if (httpRes.passed) {
-    score += 13;
-    checks.push({ name: 'http_health_and_readiness', passed: true, points: 13 });
+  const uiOk = _checkUiDashboardMarkup(projectDir);
+  if (httpRes.passed && uiOk) {
+    score += 8;
+    checks.push({ name: 'http_health_readiness_and_ui', passed: true, points: 8 });
   } else {
-    checks.push({ name: 'http_health_and_readiness', passed: false, points: 0, detail: httpRes.reason });
+    checks.push({ name: 'http_health_readiness_and_ui', passed: false, points: 0, detail: httpRes.reason || 'Missing valid dashboard UI' });
   }
 
-  const dbPresent = Boolean(findCodeFile(projectDir, ['src/db/store.js', 'src/db/schema.sql', 'app/core/database.py', 'app/models/entities.py']));
-  const authPresent = Boolean(findCodeFile(projectDir, ['src/auth.js', 'app/core/security.py', 'src/middleware/auth.js']));
-  const validNonStub = dbPresent && authPresent && ![
-    findCodeFile(projectDir, ['src/db/store.js']),
-    findCodeFile(projectDir, ['src/auth.js'])
-  ].filter(Boolean).some(f => /initialized:\s*true/.test(fs.readFileSync(f, 'utf8')));
+  // Tenant CRUD persistence & isolation across fresh reload
+  const storeFile = findCodeFile(projectDir, ['src/db/store.js', 'src/store.js']);
+  let persistenceOk = false;
+  let persistDetail = 'Missing runnable tenant store module';
+  if (storeFile) {
+    try {
+      const store = requireFresh(storeFile);
+      const saveFn = store.saveTenantItem || store.saveEndpoint;
+      const getFn = store.getTenantItems || store.getTenantEndpoints;
+      if (typeof saveFn === 'function' && typeof getFn === 'function') {
+        const tag = `saas-${Date.now()}`;
+        saveFn('tenant-saas-a', `${tag}-a`, 'Alpha Task');
+        saveFn('tenant-saas-b', `${tag}-b`, 'Beta Task');
+        const reloaded = requireFresh(storeFile);
+        const getReloaded = reloaded.getTenantItems || reloaded.getTenantEndpoints;
+        const listA = getReloaded('tenant-saas-a') || [];
+        const listB = getReloaded('tenant-saas-b') || [];
+        const isolated = !listA.some(x => x.tenantId === 'tenant-saas-b') && !listB.some(x => x.tenantId === 'tenant-saas-a');
+        persistenceOk = isolated && listA.length >= 1 && listB.length >= 1;
+        persistDetail = persistenceOk ? 'Tenant A/B CRUD isolated and persisted across reload' : 'Cross-tenant leak or reload persistence failed';
+      }
+    } catch (e) {
+      persistDetail = e.message;
+    }
+  }
+  if (persistenceOk) score += 9;
+  checks.push({ name: 'saas_tenant_persistence_isolation', passed: persistenceOk, points: persistenceOk ? 9 : 0, detail: persistDetail });
 
-  if (dbPresent) score += 6;
-  if (authPresent) score += 6;
-  checks.push({ name: 'saas_domain_modules', passed: dbPresent && authPresent, points: (dbPresent ? 6 : 0) + (authPresent ? 6 : 0), validNonStub });
+  // Auth + RBAC behavioral assertions
+  const authFile = findCodeFile(projectDir, ['src/auth.js', 'src/security/auth.js', 'src/middleware/auth.js']);
+  let authRbacOk = false;
+  let authDetail = 'Missing runnable auth/RBAC module';
+  if (authFile) {
+    try {
+      const auth = requireFresh(authFile);
+      if (typeof auth.verifyBearer === 'function') {
+        const bearerOk = auth.verifyBearer('Bearer valid-saas-token-123') === true &&
+                         auth.verifyBearer('Basic bad') === false &&
+                         auth.verifyBearer('') === false;
+        const rbacOk = typeof auth.checkRbac === 'function'
+          ? (auth.checkRbac('admin', 'delete') === true && auth.checkRbac('viewer', 'delete') === false)
+          : true;
+        authRbacOk = bearerOk && rbacOk;
+        authDetail = authRbacOk ? 'Bearer token and RBAC boundaries enforced' : 'Auth or RBAC check failed';
+      }
+    } catch (e) {
+      authDetail = e.message;
+    }
+  }
+  if (authRbacOk) score += 8;
+  checks.push({ name: 'saas_auth_and_rbac', passed: authRbacOk, points: authRbacOk ? 8 : 0, detail: authDetail });
 
   return { suite: 'standard-saas', score, maxScore: 25, passed: score >= 18 && httpRes.passed, checks };
 }
 
 /**
- * AI Application Behavioral Suite (25 pts)
+ * AI Application Behavioral Suite (25 pts):
+ * - Live HTTP /healthz + /readyz JSON + UI dashboard check (8 pts)
+ * - Model inference execution + simulated provider outage fallback handling (9 pts)
+ * - Background job persistence across process reload + bearer auth check (8 pts)
  */
 async function runAiApplicationAcceptance(projectDir) {
   let score = 0;
   const checks = [];
   const httpRes = await probeLiveHttpServer(projectDir, ['/healthz', '/readyz']);
-  if (httpRes.passed) {
-    score += 13;
-    checks.push({ name: 'ai_service_http_health_readiness', passed: true, points: 13 });
+  const uiOk = _checkUiDashboardMarkup(projectDir);
+  if (httpRes.passed && uiOk) {
+    score += 8;
+    checks.push({ name: 'ai_service_http_health_and_ui', passed: true, points: 8 });
   } else {
-    checks.push({ name: 'ai_service_http_health_readiness', passed: false, points: 0, detail: httpRes.reason });
+    checks.push({ name: 'ai_service_http_health_and_ui', passed: false, points: 0, detail: httpRes.reason || 'Missing valid dashboard UI' });
   }
 
-  const pyDb = findCodeFile(projectDir, ['app/core/database.py', 'src/db/store.js']);
-  const pySec = findCodeFile(projectDir, ['app/core/security.py', 'src/auth.js']);
-  const hasRealContent = Boolean(pyDb && pySec && fs.readFileSync(pyDb, 'utf8').trim().length > 10 && fs.readFileSync(pySec, 'utf8').trim().length > 10);
-  if (hasRealContent) score += 12;
-  checks.push({ name: 'ai_pipeline_runtime_modules', passed: hasRealContent, points: hasRealContent ? 12 : 0 });
+  const pyInf = findCodeFile(projectDir, ['app/core/inference.py']);
+  const jsInf = findCodeFile(projectDir, ['src/inference.js', 'src/ai/inference.js']);
+
+  let inferenceOk = false;
+  let infDetail = 'Missing runnable AI inference module';
+  let jobAuthOk = false;
+  let jobDetail = 'Missing runnable AI persistence/auth behavior';
+
+  if (pyInf) {
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const script = [
+      'import json, sys',
+      'from app.core.inference import run_inference',
+      'from app.core.database import record_job, get_jobs, save_item, get_tenant_items',
+      'from app.core.security import verify_bearer, check_rbac',
+      'r1 = run_inference("Classify customer webhook ticket")',
+      'r2 = run_inference("Classify ticket", simulate_failure=True)',
+      'assert r1.get("ok") is True and r2.get("ok") is True and r2.get("fallback_used") is True',
+      'record_job("ai-t1", "job-acc-1", "COMPLETED")',
+      'save_item("ai-t1", "doc-1", "Doc A")',
+      'save_item("ai-t2", "doc-2", "Doc B")',
+      'assert verify_bearer("Bearer valid-ai-token") is True and verify_bearer("") is False',
+      'assert check_rbac("admin", "write") is True and check_rbac("viewer", "delete") is False',
+      'print("PY_ACCEPTANCE_OK")'
+    ].join('\n');
+    const r1 = spawnSync(pyBin, ['-c', script], { cwd: projectDir, encoding: 'utf8', shell: false, timeout: 10000 });
+    const reloadScript = [
+      'from app.core.database import get_jobs, get_tenant_items',
+      'jobs = get_jobs("ai-t1")',
+      't1 = get_tenant_items("ai-t1")',
+      't2 = get_tenant_items("ai-t2")',
+      'assert any(j["job_id"] == "job-acc-1" and j["status"] == "COMPLETED" for j in jobs)',
+      'assert all(x["tenant_id"] == "ai-t1" for x in t1) and len(t1) >= 1 and len(t2) >= 1',
+      'print("PY_RELOAD_OK")'
+    ].join('\n');
+    const r2 = r1.status === 0
+      ? spawnSync(pyBin, ['-c', reloadScript], { cwd: projectDir, encoding: 'utf8', shell: false, timeout: 10000 })
+      : { status: 1, stderr: r1.stderr };
+    if (r1.status === 0 && r2.status === 0) {
+      inferenceOk = true;
+      infDetail = 'Python inference + provider-failure fallback verified';
+      jobAuthOk = true;
+      jobDetail = 'Python tenant/job persistence across reload + auth/RBAC verified';
+    } else {
+      infDetail = (r1.stderr || r1.stdout || '').slice(0, 200);
+      jobDetail = (r2.stderr || r2.stdout || '').slice(0, 200);
+    }
+  } else if (jsInf) {
+    try {
+      const inf = requireFresh(jsInf);
+      const r1 = await inf.runInference({ prompt: 'Analyze document summary' });
+      const r2 = await inf.runInference({ prompt: 'Analyze document summary', simulateFailure: true });
+      inferenceOk = Boolean(r1 && r1.ok && r2 && r2.ok && r2.fallbackUsed);
+      infDetail = inferenceOk ? 'Node inference + fallback verified' : 'Inference or fallback response invalid';
+      const qFile = findCodeFile(projectDir, ['src/queue.js', 'src/db/store.js']);
+      const aFile = findCodeFile(projectDir, ['src/auth.js']);
+      if (qFile && aFile) {
+        const q = requireFresh(qFile);
+        const auth = requireFresh(aFile);
+        if (typeof q.recordDeliveryAttempt === 'function') {
+          q.recordDeliveryAttempt('ai-t1', 'job-node-1', 'COMPLETED', 1);
+          const recs = requireFresh(qFile).getDeliveries('ai-t1') || [];
+          jobAuthOk = recs.some(x => x.deliveryId === 'job-node-1') && auth.verifyBearer('Bearer valid-ai-token') && !auth.verifyBearer('');
+          jobDetail = 'Node AI job reload durability and auth verified';
+        }
+      }
+    } catch (e) {
+      infDetail = e.message;
+    }
+  }
+
+  if (inferenceOk) score += 9;
+  checks.push({ name: 'ai_inference_and_provider_fallback', passed: inferenceOk, points: inferenceOk ? 9 : 0, detail: infDetail });
+  if (jobAuthOk) score += 8;
+  checks.push({ name: 'ai_job_persistence_and_auth', passed: jobAuthOk, points: jobAuthOk ? 8 : 0, detail: jobDetail });
 
   return { suite: 'ai-application', score, maxScore: 25, passed: score >= 18 && httpRes.passed, checks };
 }

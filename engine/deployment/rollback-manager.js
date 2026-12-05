@@ -45,28 +45,41 @@ class RollbackManager {
   }
 
   /**
+   * Shared directory-tree copy helper skipping volatile runtime directories
+   */
+  _copySnapshotTree(srcDir, targetDir) {
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      if (SNAPSHOT_SKIP_DIRS.has(entry.name)) continue;
+      const srcFull = path.join(srcDir, entry.name);
+      const dstFull = path.join(targetDir, entry.name);
+      if (entry.isDirectory()) {
+        fs.mkdirSync(dstFull, { recursive: true });
+        this._copySnapshotTree(srcFull, dstFull);
+      } else if (entry.isFile()) {
+        fs.copyFileSync(srcFull, dstFull);
+      }
+    }
+  }
+
+  /**
    * Captures a runnable snapshot of the current healthy application for future verified rollback
    */
   saveHealthySnapshot(deploymentId) {
     const destDir = path.join(this.snapshotsDir, deploymentId);
+    fs.rmSync(destDir, { recursive: true, force: true });
     fs.mkdirSync(destDir, { recursive: true });
-
-    const copyRecursive = (srcDir, targetDir) => {
-      for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-        if (SNAPSHOT_SKIP_DIRS.has(entry.name)) continue;
-        const srcFull = path.join(srcDir, entry.name);
-        const dstFull = path.join(targetDir, entry.name);
-        if (entry.isDirectory()) {
-          fs.mkdirSync(dstFull, { recursive: true });
-          copyRecursive(srcFull, dstFull);
-        } else if (entry.isFile()) {
-          fs.copyFileSync(srcFull, dstFull);
-        }
-      }
-    };
-
-    copyRecursive(this.projectDir, destDir);
+    this._copySnapshotTree(this.projectDir, destDir);
     return destDir;
+  }
+
+  /**
+   * Restores a captured healthy snapshot back into the active project workspace
+   */
+  restoreHealthySnapshot(deploymentId) {
+    const snapDir = this.getHealthySnapshotDir(deploymentId);
+    if (!snapDir) return false;
+    this._copySnapshotTree(snapDir, this.projectDir);
+    return true;
   }
 
   getHealthySnapshotDir(deploymentId) {

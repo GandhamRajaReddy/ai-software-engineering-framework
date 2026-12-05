@@ -172,7 +172,8 @@ function handleGateCheck(projectDir = '.') {
 }
 
 function handlePipeline(args = []) {
-  const engine = new OrchestrationEngine(process.cwd());
+  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
+  const engine = new OrchestrationEngine(targetDir);
   const subCommand = args[0] ? args[0].toLowerCase() : 'status';
 
   switch (subCommand) {
@@ -216,7 +217,7 @@ function handlePipeline(args = []) {
     }
 
     case 'rollback': {
-      const target = args[1] !== undefined ? parseInt(args[1], 10) : 0;
+      const target = args[1] !== undefined && !args[1].startsWith('--') ? parseInt(args[1], 10) : 0;
       const res = engine.rollbackToStage(target);
       console.log(`\n⏪ Pipeline Rolled Back to Stage ${res.currentStage.index} (${res.currentStage.name})`);
       console.log(`👤 Active Persona: ${res.currentStage.agent}`);
@@ -225,7 +226,7 @@ function handlePipeline(args = []) {
     }
 
     case 'pause': {
-      const orchestrator = new AutonomousOrchestrator(process.cwd());
+      const orchestrator = new AutonomousOrchestrator(targetDir);
       const state = orchestrator.pause('Paused via CLI');
       console.log(`\n⏸️  Pipeline paused safely at Stage ${state.currentStageIndex} (State: ${state.lifecycleState})`);
       return state;
@@ -234,23 +235,36 @@ function handlePipeline(args = []) {
     case 'approve': {
       const approvalId = args[1];
       if (!approvalId) {
-        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--approver <name>] [--token <hmac>]');
+        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--dir <dir>] [--approver <name>] [--token <hmac>]');
         process.exit(1);
       }
       const approver = _getFlag(args, '--approver', process.env.ASEF_OPERATOR_ID || process.env.USER || process.env.USERNAME || 'authorized-operator');
       const token = _getFlag(args, '--token', null);
-      const orchestrator = new AutonomousOrchestrator(process.cwd());
-      const rec = orchestrator.approve(approvalId, true, approver, _getFlag(args, '--comment', ''), { token });
-      console.log(`\n✅ Approved request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef pipeline resume" to continue.`);
+      const grant = !args.includes('--reject');
+      const orchestrator = new AutonomousOrchestrator(targetDir);
+      const rec = orchestrator.approve(approvalId, grant, approver, _getFlag(args, '--comment', ''), { token });
+      console.log(`\n${grant ? '✅ Approved' : '⛔ Rejected'} request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef pipeline resume" to continue.`);
       return rec;
     }
 
     case 'resume': {
-      const backend = args.includes('--backend') ? args[args.indexOf('--backend') + 1] : (process.env.ASEF_AGENT_BACKEND || 'direct-llm');
-      const orchestrator = new AutonomousOrchestrator(process.cwd(), { backend });
-      console.log(`\n▶️  Resuming Autonomous Orchestration Engine...`);
-      return orchestrator.resume({ backend }).then(res => {
-        _printFactorySummary(res);
+      const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
+      const allowMock = args.includes('--allow-mock') || backend === 'mock';
+      const target = _getFlag(args, '--target', undefined);
+      const orchestrator = new AutonomousOrchestrator(targetDir, { backend, allowMockFallback: allowMock });
+      console.log(`\n▶️  Resuming Autonomous Orchestration Engine in ${targetDir}...`);
+      return orchestrator.resume({
+        backend,
+        deploymentTarget: target,
+        allowMockFallback: allowMock,
+        allowMockVerification: allowMock,
+        dryRunDeployment: args.includes('--dry-run'),
+        ephemeralSigningKey: args.includes('--ephemeral-key')
+      }).then(res => {
+        _printFactorySummary(res, { isSimulation: backend === 'mock' });
+        if (!res.success && !res.awaitingApproval && !res.stagingReady) {
+          process.exit(1);
+        }
         return res;
       });
     }
@@ -318,7 +332,7 @@ function handlePipeline(args = []) {
         console.log(`   ${icon} Stage ${s.index}: ${s.name} [${s.status}]`);
       }
 
-      const pendingApprovals = new ApprovalManager(process.cwd()).listPending();
+      const pendingApprovals = new ApprovalManager(targetDir).listPending();
       if (pendingApprovals.length > 0) {
         console.log(`\n⏳ Pending Approvals (${pendingApprovals.length}):`);
         for (const a of pendingApprovals) {
@@ -326,7 +340,7 @@ function handlePipeline(args = []) {
         }
       }
 
-      const metricsPath = path.join(process.cwd(), '.asef', 'metrics.json');
+      const metricsPath = path.join(targetDir, '.asef', 'metrics.json');
       if (fs.existsSync(metricsPath)) {
         try {
           const m = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
@@ -413,8 +427,11 @@ function _getFlag(args, flag, defaultVal = null) {
   return defaultVal;
 }
 
-function _printFactorySummary(res) {
+function _printFactorySummary(res, meta = {}) {
   console.log(`\nASEF SOFTWARE FACTORY`);
+  if (meta.isSimulation) {
+    console.log(`EXECUTION MODE: SIMULATION (Mock Backend - Non-Production)`);
+  }
   if (res.state && Array.isArray(res.state.stages)) {
     for (const s of res.state.stages) {
       const mark = s.status === 'COMPLETED' ? '✓' : (s.status === 'FAILED' ? '✗' : '•');
@@ -469,7 +486,7 @@ async function handleCreate(args = []) {
     ephemeralSigningKey: args.includes('--ephemeral-key')
   });
 
-  _printFactorySummary(res);
+  _printFactorySummary(res, { isSimulation: backend === 'mock' });
   if (!res.success && !res.awaitingApproval && !res.stagingReady) {
     process.exit(1);
   }

@@ -15,6 +15,7 @@ const { ApprovalManager } = require('../engine/governance/approval-manager');
 const { OPERATIONS } = require('../engine/governance/risk-classifier');
 const { TaskRunner } = require('../engine/runtime/task-runner');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
+const { executeInSandbox } = require('../cli/execution-sandbox');
 const { ExternalBenchmarkEvaluator } = require('../benchmarks/external-evaluator');
 const { runCleanRoomBenchmark } = require('../benchmarks/clean-room-runner');
 
@@ -207,10 +208,14 @@ test('Adversarial Tool Isolation & Authenticated Approvals: Blocks Unknown Tools
     // 3. Unauthorized tool grant -> blocked
     assert.throws(() => tools.authorize('requirements_analyst', 'run_tests', { command: 'npm test' }), /not authorized to invoke tool/i);
 
-    // 4. Secret / .env / traversal / destructive commands -> blocked
+    // 4. Secret / .env / nested secret / .git / traversal / destructive & command-alias subprocess -> blocked
     assert.throws(() => tools.readFile('senior_builder', '.env'), /restricted|ACCESS_SECRETS|Protected Path/i);
+    assert.throws(() => tools.readFile('senior_builder', 'config/.env'), /restricted|ACCESS_SECRETS|Protected Path/i);
+    assert.throws(() => tools.readFile('senior_builder', '.git/config'), /restricted|ACCESS_SECRETS|Protected Path/i);
     assert.throws(() => tools.writeArtifact('senior_builder', '../../outside.js', 'bad'), /Path Traversal Blocked/i);
     assert.throws(() => tools.authorize('senior_builder', 'run_tests', { command: 'node -e "console.log(process.env)"' }), /denied by policy/i);
+    assert.throws(() => tools.authorize('senior_builder', 'run_tests', { command: 'node -e "require(\'child_process\').execSync(\'id\')"' }), /denied by policy/i);
+    assert.throws(() => tools.authorize('senior_builder', 'run_tests', { command: 'bash -c ls' }), /denied by policy/i);
     assert.throws(() => tools.authorize('senior_builder', 'run_tests', { command: 'DROP TABLE users' }), /denied by policy/i);
 
     // 5. Authenticated Approval, Separation of Duties & Expiry Enforcement
@@ -248,9 +253,9 @@ test('Adversarial Tool Isolation & Authenticated Approvals: Blocks Unknown Tools
 test('Deployment Rollback Verification: Failing Staging V2 Automatically Restores Healthy V1 and Verifies /healthz', async () => {
   const dir = makeTmpDir('asef-adv-rollback-');
   try {
-    // 1. Deploy healthy V1
+    // 1. Deploy healthy V1 (runnable in both Docker container & local process fallback)
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'rb-demo', version: '1.0.0' }), 'utf8');
-    fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:20-alpine\nUSER node\nEXPOSE 3000\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:20-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nEXPOSE 3000\nCMD ["node", "server.js"]\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'server.js'), [
       "const http = require('http');",
       "const srv = http.createServer((req, res) => { res.writeHead(200); res.end('{\"status\":\"v1-ok\"}'); });",
@@ -272,6 +277,19 @@ test('Deployment Rollback Verification: Failing Staging V2 Automatically Restore
     assert.equal(v2.rollbackVerification.restored, true);
     assert.equal(v2.rollbackVerification.restoredDeploymentId, v1.record.deployment_id);
     assert.equal(v2.rollbackVerification.healthPassed, true);
+    assert.equal(v2.rollbackVerification.workspaceRestored, true);
+    assert.match(fs.readFileSync(path.join(dir, 'server.js'), 'utf8'), /v1-ok/, 'Workspace server.js must be restored to healthy V1 snapshot');
+
+    // Cancellation signal terminates running sandboxed subprocess immediately
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 120);
+    const abortRes = await executeInSandbox('node -e "setInterval(function(){}, 10000)"', {
+      projectDir: dir,
+      timeoutMs: 10000,
+      abortSignal: abortCtrl.signal
+    });
+    assert.equal(abortRes.passed, false);
+    assert.match(abortRes.error || '', /aborted/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -302,20 +320,23 @@ test('3-Layer Evaluator Anti-Inflation: Filename-Only Stubs Fail and Mock Runs C
     fs.rmSync(stubDir, { recursive: true, force: true });
   }
 
-  const simDir = makeTmpDir('asef-adv-sim-');
-  try {
-    const simRep = await runCleanRoomBenchmark({
-      suite: 'webhook-dispatch',
-      backend: 'mock',
-      allowMockFallback: true,
-      allowMockVerification: true,
-      targetDir: simDir,
-      ephemeralSigningKey: true
-    });
-    assert.equal(simRep.externalEvaluation.classification, 'SIMULATION_PASS');
-    assert.equal(simRep.externalEvaluation.isSimulation, true);
-    assert.equal(simRep.externalEvaluation.productionGenerationPassed, false);
-  } finally {
-    fs.rmSync(simDir, { recursive: true, force: true });
+  for (const suiteName of ['webhook-dispatch', 'standard-saas', 'ai-application']) {
+    const simDir = makeTmpDir(`asef-adv-sim-${suiteName}-`);
+    try {
+      const simRep = await runCleanRoomBenchmark({
+        suite: suiteName,
+        backend: 'mock',
+        allowMockFallback: true,
+        allowMockVerification: true,
+        targetDir: simDir,
+        ephemeralSigningKey: true
+      });
+      assert.equal(simRep.externalEvaluation.classification, 'SIMULATION_PASS', `Suite ${suiteName} notes: ${JSON.stringify(simRep.externalEvaluation.notes)}`);
+      assert.equal(simRep.externalEvaluation.isSimulation, true);
+      assert.equal(simRep.externalEvaluation.productionGenerationPassed, false);
+      assert.equal(simRep.externalEvaluation.totalScore, 100, `Suite ${suiteName} score: ${JSON.stringify(simRep.externalEvaluation.layers)}`);
+    } finally {
+      fs.rmSync(simDir, { recursive: true, force: true });
+    }
   }
 });

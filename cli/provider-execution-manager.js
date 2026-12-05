@@ -145,11 +145,15 @@ class ProviderExecutionManager {
    */
   async tryBackend(backend, prompt, stage, options = {}) {
     const timeoutMs = options.timeoutMs || 120000;
+    const abortSignal = options.abortSignal || null;
+    if (abortSignal && abortSignal.aborted) {
+      return { success: false, error: 'Provider execution cancelled via abortSignal' };
+    }
     switch (backend) {
       case 'claude-code':
-        return this.invokeClaudeCLI(prompt, timeoutMs);
+        return this.invokeClaudeCLI(prompt, timeoutMs, abortSignal);
       case 'codex':
-        return this.invokeCodexCLI(prompt, timeoutMs);
+        return this.invokeCodexCLI(prompt, timeoutMs, abortSignal);
       case 'direct-llm':
         return this.invokeDirectLLM(prompt, stage, options);
       case 'mock':
@@ -182,17 +186,24 @@ class ProviderExecutionManager {
     return { executable: `${binName}.cmd`, args: cliArgs };
   }
 
-  _invokeCliBinary(binName, cliArgs, label, timeoutMs = 120000) {
+  _invokeCliBinary(binName, cliArgs, label, timeoutMs = 120000, abortSignal = null) {
     return new Promise((resolve) => {
+      if (abortSignal && abortSignal.aborted) {
+        resolve({ success: false, error: `${label} cancelled before spawn` });
+        return;
+      }
+
       let stdout = '';
       let stderr = '';
       let settled = false;
       let timer = null;
+      let onAbort = null;
 
       const safeResolve = (val) => {
         if (!settled) {
           settled = true;
           if (timer) clearTimeout(timer);
+          if (abortSignal && onAbort) abortSignal.removeEventListener('abort', onAbort);
           resolve(val);
         }
       };
@@ -209,6 +220,14 @@ class ProviderExecutionManager {
       } catch (err) {
         safeResolve({ success: false, error: `${label} spawn error: ${err.message}` });
         return;
+      }
+
+      if (abortSignal) {
+        onAbort = () => {
+          try { if (child) child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+          safeResolve({ success: false, error: `${label} aborted via cancellation signal` });
+        };
+        abortSignal.addEventListener('abort', onAbort, { once: true });
       }
 
       timer = setTimeout(() => {
@@ -236,15 +255,15 @@ class ProviderExecutionManager {
   /**
    * Invokes Claude Code CLI shell-free
    */
-  async invokeClaudeCLI(prompt, timeoutMs = 120000) {
-    return this._invokeCliBinary('claude', ['-p', prompt], 'Claude CLI', timeoutMs);
+  async invokeClaudeCLI(prompt, timeoutMs = 120000, abortSignal = null) {
+    return this._invokeCliBinary('claude', ['-p', prompt], 'Claude CLI', timeoutMs, abortSignal);
   }
 
   /**
    * Invokes Codex CLI shell-free
    */
-  async invokeCodexCLI(prompt, timeoutMs = 120000) {
-    return this._invokeCliBinary('codex', ['exec', prompt], 'Codex CLI', timeoutMs);
+  async invokeCodexCLI(prompt, timeoutMs = 120000, abortSignal = null) {
+    return this._invokeCliBinary('codex', ['exec', prompt], 'Codex CLI', timeoutMs, abortSignal);
   }
 
   /**

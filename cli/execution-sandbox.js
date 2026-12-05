@@ -209,7 +209,25 @@ function executeInSandbox(command, options = {}) {
     let stdout = '';
     let stderr = '';
     let killedByTimeout = false;
+    let killedByAbort = false;
     let outputExceeded = false;
+    const abortSignal = options.abortSignal || null;
+
+    if (abortSignal && abortSignal.aborted) {
+      resolve({
+        command,
+        executable: parsed.executable,
+        args: parsed.args,
+        cwd,
+        exitCode: 1,
+        passed: false,
+        durationMs: 0,
+        error: 'Command aborted before launch via cancellation signal',
+        stdout: '',
+        stderr: 'Aborted'
+      });
+      return;
+    }
 
     // Launch subprocess shell-free
     let child;
@@ -236,6 +254,22 @@ function executeInSandbox(command, options = {}) {
       });
       return;
     }
+
+    const onAbort = () => {
+      killedByAbort = true;
+      try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+      setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (e) { /* ignore */ }
+      }, 1000).unref();
+    };
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanupAbort = () => {
+      if (abortSignal) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+    };
 
     // Timeout guard
     const timer = setTimeout(() => {
@@ -266,6 +300,7 @@ function executeInSandbox(command, options = {}) {
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      cleanupAbort();
       resolve({
         command,
         executable: parsed.executable,
@@ -282,11 +317,14 @@ function executeInSandbox(command, options = {}) {
 
     child.on('close', (code) => {
       clearTimeout(timer);
-      const exitCode = killedByTimeout ? 124 : (code !== null ? code : 1);
-      const passed = exitCode === 0 && !killedByTimeout;
+      cleanupAbort();
+      const exitCode = killedByAbort ? 130 : (killedByTimeout ? 124 : (code !== null ? code : 1));
+      const passed = exitCode === 0 && !killedByTimeout && !killedByAbort;
 
       let errorMsg = null;
-      if (killedByTimeout) {
+      if (killedByAbort) {
+        errorMsg = 'Command aborted via cancellation signal';
+      } else if (killedByTimeout) {
         errorMsg = `Command timed out after ${timeoutMs}ms`;
       } else if (exitCode !== 0) {
         errorMsg = `Command exited with non-zero code: ${exitCode}`;

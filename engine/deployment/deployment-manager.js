@@ -138,11 +138,13 @@ class DeploymentManager {
 
     // 2. Try Docker build + run if Docker daemon is reachable
     const dockerReady = await this.isDockerDaemonAvailable();
-    const cleanTag = `asef/${projectId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}:staging`;
-    const containerName = `asef-${projectId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}-${Date.now()}`;
+    const slug = projectId.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    const cleanTag = `asef/${slug}:staging`;
+    const immutableTag = `asef/${slug}:${deploymentId.toLowerCase()}`;
+    const containerName = `asef-${slug}-${Date.now()}`;
 
     if (dockerReady && dockerValidation.valid) {
-      const buildRes = await executeInSandbox(`docker build -t ${cleanTag} .`, {
+      const buildRes = await executeInSandbox(`docker build -t ${immutableTag} -t ${cleanTag} .`, {
         projectDir: this.projectDir,
         cwd: this.projectDir,
         timeoutMs: 180000
@@ -169,7 +171,7 @@ class DeploymentManager {
 
       const hostPort = port || await DeploymentManager.findFreePort();
       const containerPort = this.parseDockerfilePort();
-      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${cleanTag}`;
+      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${immutableTag}`;
       const runRes = await executeInSandbox(runCmd, {
         projectDir: this.projectDir,
         timeoutMs: 30000
@@ -184,23 +186,16 @@ class DeploymentManager {
         };
       }
 
-      // Brief container boot allowance before health probing
-      await new Promise(r => setTimeout(r, 300));
+      const { passed: allProbesPassed, endpoints, exitedEarly } = await this._probeContainerHealth(
+        containerName,
+        hostPort,
+        healthPaths,
+        { timeoutMs: 6000 }
+      );
 
-      const endpoints = [];
-      let allProbesPassed = false;
-      for (const hp of healthPaths) {
-        const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, { timeoutMs: 6000, intervalMs: 250 });
-        endpoints.push(probe);
-        if (probe.passed) {
-          allProbesPassed = true;
-          break;
-        }
-      }
-
-      let imageDigest = cleanTag;
+      let imageDigest = immutableTag;
       try {
-        const digestRes = await executeInSandbox(`docker images --no-trunc --quiet ${cleanTag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
+        const digestRes = await executeInSandbox(`docker images --no-trunc --quiet ${immutableTag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
         if (digestRes.passed && digestRes.stdout && digestRes.stdout.trim()) {
           imageDigest = digestRes.stdout.trim().split(/\r?\n/)[0];
         }
@@ -223,12 +218,14 @@ class DeploymentManager {
         deployment_id: deploymentId,
         target,
         mode: 'docker-container',
-        status: allProbesPassed ? 'HEALTHY' : 'ROLLED_BACK',
+        status: allProbesPassed ? 'HEALTHY' : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'),
         source_tree_hash: sourceTreeHash,
         image_digest: imageDigest,
+        image_tag: cleanTag,
+        immutable_tag: immutableTag,
         container_id: runRes.stdout.trim().slice(0, 12),
         url: `http://127.0.0.1:${hostPort}`,
-        health_check: { passed: allProbesPassed, endpoints },
+        health_check: { passed: allProbesPassed, endpoints, earlyExit: exitedEarly },
         rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
         rollback_verification: rollbackVerification,
         timestamp: new Date().toISOString()
@@ -258,6 +255,39 @@ class DeploymentManager {
     });
   }
 
+  async _isContainerRunning(containerName) {
+    const res = await executeInSandbox(`docker inspect -f "{{.State.Running}}" ${containerName}`, {
+      projectDir: this.projectDir,
+      timeoutMs: 3000
+    });
+    return res.passed && String(res.stdout).trim() === 'true';
+  }
+
+  async _probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs = 6000 } = {}) {
+    await new Promise(r => setTimeout(r, 350));
+    const endpoints = [];
+    let passed = false;
+    let exitedEarly = false;
+
+    for (const hp of healthPaths) {
+      if (!(await this._isContainerRunning(containerName))) {
+        exitedEarly = true;
+        break;
+      }
+      const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, {
+        timeoutMs: Math.min(timeoutMs, 2500),
+        intervalMs: 200
+      });
+      endpoints.push(probe);
+      if (probe.passed) {
+        passed = true;
+        break;
+      }
+    }
+
+    return { passed, endpoints, exitedEarly };
+  }
+
   /**
    * Restores the previous HEALTHY deployment snapshot/container and runs live HTTP probes to verify recovery
    */
@@ -273,32 +303,35 @@ class DeploymentManager {
     }
 
     const dockerReady = await this.isDockerDaemonAvailable();
-    if (dockerReady && prev.mode === 'docker-container' && prev.image_digest) {
+    if (dockerReady && prev.mode === 'docker-container' && (prev.immutable_tag || prev.image_digest)) {
       const hostPort = port || await DeploymentManager.findFreePort();
       const containerName = `asef-rollback-${Date.now()}`;
       const containerPort = this.parseDockerfilePort();
-      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-rollback-secret-32chars ${prev.image_digest}`;
+      const imageRef = prev.immutable_tag || prev.image_digest;
+      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-rollback-secret-32chars ${imageRef}`;
       const runRes = await executeInSandbox(runCmd, { projectDir: this.projectDir, timeoutMs: 30000 });
       let healthPassed = false;
-      const endpoints = [];
+      let endpoints = [];
       if (runRes.passed) {
-        await new Promise(r => setTimeout(r, 300));
-        for (const hp of healthPaths) {
-          const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, { timeoutMs: 4000, intervalMs: 250 });
-          endpoints.push(probe);
-          if (probe.passed) {
-            healthPassed = true;
-            break;
-          }
-        }
+        const probeRes = await this._probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs: 4000 });
+        healthPassed = probeRes.passed;
+        endpoints = probeRes.endpoints;
         if (!keepRunning) {
           await this.rollbackManager.teardownContainer(containerName);
+        }
+      }
+      let workspaceRestored = false;
+      if (healthPassed) {
+        workspaceRestored = this.rollbackManager.restoreHealthySnapshot(prev.deployment_id);
+        if (prev.image_tag) {
+          await executeInSandbox(`docker tag ${imageRef} ${prev.image_tag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
         }
       }
       return {
         attempted: true,
         restored: runRes.passed && healthPassed,
         restoredDeploymentId: prev.deployment_id,
+        workspaceRestored,
         mode: 'docker-container',
         healthPassed,
         endpoints
@@ -322,10 +355,12 @@ class DeploymentManager {
       healthPaths,
       keepRunning
     });
+    const workspaceRestored = smoke.anyPassed ? this.rollbackManager.restoreHealthySnapshot(prev.deployment_id) : false;
     return {
       attempted: true,
       restored: smoke.anyPassed,
       restoredDeploymentId: prev.deployment_id,
+      workspaceRestored,
       mode: 'local-process-sandbox',
       snapshotDir,
       healthPassed: smoke.anyPassed,

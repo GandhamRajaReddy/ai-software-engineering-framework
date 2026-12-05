@@ -135,8 +135,17 @@ class TaskDagPlanner {
       assigned_agent: 'senior_builder',
       dependencies: ['TASK-001'],
       target_files: isNode
-        ? (profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['src/db/store.js', 'src/db/schema.sql', 'src/queue.js'] : ['src/db/store.js', 'src/db/schema.sql'])
-        : ['app/core/database.py', 'app/models/entities.py'],
+        ? [
+            'src/db/store.js',
+            'src/db/schema.sql',
+            ...(profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration ? ['src/queue.js'] : []),
+            ...(profile.aiIntegration ? ['src/inference.js'] : [])
+          ]
+        : [
+            'app/core/database.py',
+            'app/models/entities.py',
+            ...(profile.aiIntegration ? ['app/core/inference.py'] : [])
+          ],
       required_inputs: ['02_tech_decision_record.md'],
       expected_artifacts: isNode ? ['src/db/store.js'] : ['app/core/database.py'],
       skills: ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering']

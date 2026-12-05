@@ -148,7 +148,12 @@ class ExternalBenchmarkEvaluator {
     if (fs.existsSync(deploymentsFile)) {
       try {
         const deps = JSON.parse(fs.readFileSync(deploymentsFile, 'utf8'));
-        hasHealthyDeployment = deps.some(d => d.status === 'HEALTHY' && d.health_check && d.health_check.passed);
+        hasHealthyDeployment = deps.some(
+          d => d.status === 'HEALTHY' &&
+               d.health_check &&
+               d.health_check.passed &&
+               d.source_tree_hash === currentHash
+        );
       } catch (e) { /* ignore */ }
     }
     if (hasHealthyDeployment) deployDocsPts += 7;

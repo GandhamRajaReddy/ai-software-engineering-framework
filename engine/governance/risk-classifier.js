@@ -19,6 +19,7 @@ const OPERATIONS = {
   INSTALL_DEPS: 'INSTALL_DEPS',
   DESTRUCTIVE_DB: 'DESTRUCTIVE_DB',
   ACCESS_SECRETS: 'ACCESS_SECRETS',
+  UNRESTRICTED_PROCESS: 'UNRESTRICTED_PROCESS',
   DEPLOY_STAGING: 'DEPLOY_STAGING',
   DEPLOY_PRODUCTION: 'DEPLOY_PRODUCTION',
   SIGN_RELEASE: 'SIGN_RELEASE',
@@ -29,15 +30,15 @@ const OPERATIONS = {
 class RiskClassifier {
   static classifyToolCall(toolName, context = {}) {
     if (toolName === 'read_file' || toolName === 'list_files' || toolName === 'verify_grounding') {
-      const rel = (context.relPath || '').toLowerCase();
-      if (/^\.env(\.(?!example$)|$)|id_rsa|\.pem$|credentials|secret/i.test(rel)) {
+      const rel = (context.relPath || context.relDir || '').toLowerCase();
+      if (/(?:^|[/\\])\.env(\.(?!example$)|$)|(?:^|[/\\])\.git(?:[/\\]|$)|id_rsa|\.pem$|\.key$|credentials|secret/i.test(rel)) {
         return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
       }
       return { operation: OPERATIONS.READ_FILES, risk: RISK_LEVELS.LOW };
     }
     if (toolName === 'write_artifact') {
       const rel = (context.relPath || '').toLowerCase();
-      if (/^\.env(\.(?!example$)|$)|^\.git\b|^bin[/\\]asef\.js$/i.test(rel)) {
+      if (/(?:^|[/\\])\.env(\.(?!example$)|$)|(?:^|[/\\])\.git(?:[/\\]|$)|^bin[/\\]asef\.js$|^\.asef[/\\]evidence-registry\.json$/i.test(rel)) {
         return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
       }
       if (rel.includes('migration') || rel.includes('alembic') || rel.endsWith('.sql')) {
@@ -50,8 +51,11 @@ class RiskClassifier {
       if (/\b(printenv|env|process\.env|os\.environ|secret|api[_-]?key|\.env\b|\/etc\/shadow|cat\s+~)\b/i.test(cmd)) {
         return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
       }
-      if (/\b(drop\s+table|truncate\s+table|drop\s+database|delete\s+from|rm\s+-rf|mkfs|dd\s+if=|format\s+[a-z]:)\b/i.test(cmd)) {
+      if (/\b(drop\s+table|truncate\s+table|drop\s+database|delete\s+from|rm\s+-[a-z]*[rf]|rmdir\s+\/s|del\s+\/f|mkfs|dd\s+if=|format\s+[a-z]:)\b/i.test(cmd)) {
         return { operation: OPERATIONS.DESTRUCTIVE_DB, risk: RISK_LEVELS.CRITICAL };
+      }
+      if (/\b(child_process|execsync|spawnsync|execfile|subprocess|os\.system|popen|pty\.spawn|bash|sh\s+-c|powershell|pwsh|cmd\s+\/c|curl\s+|wget\s+|nc\s+-|ncat)\b/i.test(cmd)) {
+        return { operation: OPERATIONS.UNRESTRICTED_PROCESS, risk: RISK_LEVELS.CRITICAL };
       }
       if (/^(npm|pip|pip3|pnpm|yarn)\s+(install|ci|add)\b/i.test(cmd)) {
         return { operation: OPERATIONS.INSTALL_DEPS, risk: RISK_LEVELS.MEDIUM };
