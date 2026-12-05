@@ -8,7 +8,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const net = require('net');
+const { spawn, spawnSync } = require('child_process');
 const { executeInSandbox, sanitizeEnvironment } = require('../../cli/execution-sandbox');
 const { computeSourceTreeHash } = require('../../cli/evidence-registry');
 const { HealthChecker } = require('./health-checker');
@@ -18,6 +19,42 @@ class DeploymentManager {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.rollbackManager = options.rollbackManager || new RollbackManager(this.projectDir, options);
+  }
+
+  /**
+   * Finds an ephemeral unused local TCP port on 127.0.0.1
+   */
+  static findFreePort() {
+    return new Promise((resolve) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.on('error', () => resolve(18080 + Math.floor(Math.random() * 1000)));
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const freePort = addr && typeof addr === 'object' ? addr.port : 18080;
+        srv.close(() => resolve(freePort));
+      });
+    });
+  }
+
+  /**
+   * Parses EXPOSE port from Dockerfile (stack-aware fallback)
+   */
+  parseDockerfilePort() {
+    const dockerfilePath = path.join(this.projectDir, 'Dockerfile');
+    if (!fs.existsSync(dockerfilePath)) return 3000;
+    const content = fs.readFileSync(dockerfilePath, 'utf8');
+    const match = content.match(/^EXPOSE\s+(\d+)/im);
+    if (match) {
+      return parseInt(match[1], 10);
+    }
+    if (/FROM\s+python:/im.test(content) || /uvicorn|gunicorn|fastapi|django/i.test(content)) {
+      return 8000;
+    }
+    if (/FROM\s+golang:/im.test(content)) {
+      return 8080;
+    }
+    return 3000;
   }
 
   /**
@@ -129,8 +166,9 @@ class DeploymentManager {
         return { success: false, stage: 'PACKAGING', reason: failedRecord.error, record: failedRecord };
       }
 
-      const hostPort = port || 18080;
-      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:3000 -e NODE_ENV=development -e PORT=3000 -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${cleanTag}`;
+      const hostPort = port || await DeploymentManager.findFreePort();
+      const containerPort = this.parseDockerfilePort();
+      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${cleanTag}`;
       const runRes = await executeInSandbox(runCmd, {
         projectDir: this.projectDir,
         timeoutMs: 30000
@@ -145,13 +183,27 @@ class DeploymentManager {
         };
       }
 
+      // Brief container boot allowance before health probing
+      await new Promise(r => setTimeout(r, 300));
+
       const endpoints = [];
       let allProbesPassed = false;
       for (const hp of healthPaths) {
-        const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, { timeoutMs: 6000 });
+        const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, { timeoutMs: 6000, intervalMs: 250 });
         endpoints.push(probe);
-        if (probe.passed) allProbesPassed = true;
+        if (probe.passed) {
+          allProbesPassed = true;
+          break;
+        }
       }
+
+      let imageDigest = cleanTag;
+      try {
+        const digestRes = await executeInSandbox(`docker images --no-trunc --quiet ${cleanTag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
+        if (digestRes.passed && digestRes.stdout && digestRes.stdout.trim()) {
+          imageDigest = digestRes.stdout.trim().split(/\r?\n/)[0];
+        }
+      } catch (e) { /* keep tag */ }
 
       if (!keepRunning) {
         await this.rollbackManager.teardownContainer(containerName);
@@ -163,7 +215,7 @@ class DeploymentManager {
         mode: 'docker-container',
         status: allProbesPassed ? 'HEALTHY' : 'ROLLED_BACK',
         source_tree_hash: sourceTreeHash,
-        image_digest: cleanTag,
+        image_digest: imageDigest,
         container_id: runRes.stdout.trim().slice(0, 12),
         url: `http://127.0.0.1:${hostPort}`,
         health_check: { passed: allProbesPassed, endpoints },
@@ -174,17 +226,18 @@ class DeploymentManager {
 
       return {
         success: allProbesPassed,
-        stage: allProbesPassed ? 'SMOKE_TESTING' : 'SMOKE_TESTING',
+        stage: 'SMOKE_TESTING',
         reason: allProbesPassed ? null : 'Staging container failed HTTP health probe.',
         record
       };
     }
 
     // 3. Fallback when Docker daemon isn't running: Local Process Sandbox Verification
+    const freePort = port || await DeploymentManager.findFreePort();
     return this._smokeTestLocalProcess({
       deploymentId,
       target,
-      port: port || 18100,
+      port: freePort,
       healthPaths,
       sourceTreeHash,
       previousHealthy,
@@ -194,6 +247,7 @@ class DeploymentManager {
 
   async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning }) {
     const pkgPath = path.join(this.projectDir, 'package.json');
+    const reqTxtPath = path.join(this.projectDir, 'requirements.txt');
     let entryFile = null;
     for (const cand of ['server.js', 'src/server.js', 'src/index.js', 'index.js', 'app.js']) {
       if (fs.existsSync(path.join(this.projectDir, cand))) {
@@ -202,7 +256,17 @@ class DeploymentManager {
       }
     }
 
-    if (!entryFile && !fs.existsSync(pkgPath)) {
+    let pythonEntry = null;
+    if (!entryFile) {
+      for (const cand of ['app/main.py', 'main.py', 'app.py']) {
+        if (fs.existsSync(path.join(this.projectDir, cand))) {
+          pythonEntry = cand;
+          break;
+        }
+      }
+    }
+
+    if (!entryFile && !pythonEntry && !fs.existsSync(pkgPath) && !fs.existsSync(reqTxtPath)) {
       const record = {
         deployment_id: deploymentId,
         target,
@@ -220,11 +284,11 @@ class DeploymentManager {
       return { success: true, record };
     }
 
-    if (!entryFile) {
+    if (!entryFile && !pythonEntry) {
       return {
         success: false,
         stage: 'STAGING_DEPLOYMENT',
-        reason: 'Docker daemon unavailable and no local Node server entrypoint found to smoke test.'
+        reason: 'Docker daemon unavailable and no local server entrypoint found to smoke test.'
       };
     }
 
@@ -235,7 +299,22 @@ class DeploymentManager {
       JWT_SECRET: 'asef-staging-smoke-secret-minimum-32-chars!!'
     }, ['PORT', 'NODE_ENV', 'JWT_SECRET']);
 
-    const child = spawn('node', [entryFile], {
+    let spawnCmd = process.execPath;
+    let spawnArgs = [entryFile];
+    if (!entryFile && pythonEntry) {
+      spawnCmd = process.platform === 'win32' ? 'python' : 'python3';
+      const hasUvicornDep = fs.existsSync(reqTxtPath) && /uvicorn/i.test(fs.readFileSync(reqTxtPath, 'utf8'));
+      const uvicornCheck = hasUvicornDep ? spawnSync(spawnCmd, ['-c', 'import uvicorn'], { encoding: 'utf8', shell: false }) : { status: 1 };
+      const mainText = fs.readFileSync(path.join(this.projectDir, pythonEntry), 'utf8');
+      if (uvicornCheck.status === 0 && /FastAPI\s*\(/.test(mainText)) {
+        const moduleTarget = pythonEntry.replace(/\.py$/, '').replace(/\//g, '.') + ':app';
+        spawnArgs = ['-m', 'uvicorn', moduleTarget, '--host', '127.0.0.1', '--port', String(port)];
+      } else {
+        spawnArgs = [pythonEntry];
+      }
+    }
+
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: this.projectDir,
       env: cleanEnv,
       shell: false,

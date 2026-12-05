@@ -460,6 +460,21 @@ class ExecutionCoordinator {
    * Executes Stage 04 -> Stage 05 with Bounded Rework Loop
    */
   async runImplementationAndVerification(problemStatement, architecturePlan, executableTasks, options, abortController) {
+    const stageApproval = await this.approvalManager.checkOrRequestApproval(OPERATIONS.STAGE_ADVANCE, {
+      scopeKey: 'enter-stage-4',
+      summary: { tasks: executableTasks.length, stack: architecturePlan.selectedStack }
+    });
+    if (!stageApproval.approved) {
+      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, stageApproval.reason, 3);
+      return {
+        success: false,
+        awaitingApproval: true,
+        approvalId: stageApproval.approvalId,
+        stage: 'PLANNED',
+        reason: stageApproval.reason
+      };
+    }
+
     const maxReworkCycles = options.maxReworkCycles !== undefined ? options.maxReworkCycles : 2;
     let reworkDiagnostics = null;
     let attemptCycle = 0;
@@ -510,6 +525,16 @@ class ExecutionCoordinator {
         const batchResults = await workerPool.executeBatch(batch, async (task) => {
           return taskRunner.runTask(task, async (tk, runCtx) => {
             authorAgents.add(tk.assignedAgent);
+
+            // Compute files exclusively owned by OTHER tasks in the same parallel batch
+            const ownSet = new Set(tk.targetFiles || []);
+            const forbiddenPaths = new Set();
+            for (const peer of batch) {
+              if (peer.id === tk.id) continue;
+              for (const pf of (peer.targetFiles || [])) {
+                if (!ownSet.has(pf)) forbiddenPaths.add(pf);
+              }
+            }
 
             // Governance permission check before task execution
             const hasMigration = (tk.targetFiles || []).some(f => /migration|schema\.sql/i.test(f));
@@ -563,7 +588,8 @@ class ExecutionCoordinator {
               collected = collectArtifactsSafely(res.content, null, this.projectDir, {
                 stageIndex: 4,
                 author: tk.assignedAgent,
-                expectedBaseHashes: runCtx.expectedBaseHashes
+                expectedBaseHashes: runCtx.expectedBaseHashes,
+                forbiddenPaths
               });
             }
 
@@ -890,6 +916,12 @@ class ExecutionCoordinator {
         if (!chk.passed) {
           errors.push(`Syntax error in ${rel}: ${(chk.stderr || chk.error || '').slice(0, 300)}`);
         }
+      } else if (rel.endsWith('.py')) {
+        const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+        const chk = await executeInSandbox(`${pyBin} -m py_compile ${rel}`, { projectDir: this.projectDir, timeoutMs: 10000 });
+        if (!chk.passed && !/ENOENT/i.test(chk.error || '')) {
+          errors.push(`Python syntax error in ${rel}: ${(chk.stderr || chk.error || '').slice(0, 300)}`);
+        }
       }
     }
 
@@ -922,6 +954,9 @@ class ExecutionCoordinator {
         scripts: { test: 'node --test tests/app.test.js' }
       }, null, 2);
     }
+    if (clean === 'requirements.txt') {
+      return `fastapi>=0.115.0\nuvicorn>=0.30.0\npsycopg[binary]>=3.2.0\npytest>=8.0.0\n`;
+    }
     if (clean === 'readme.md') {
       return `# ASEF Generated Application\n\nStack: \`${architecturePlan.selectedStack}\`\n`;
     }
@@ -934,8 +969,17 @@ class ExecutionCoordinator {
     if (clean === 'server.js' || clean === 'app.js') {
       return `const http = require('http');\nconst PORT = parseInt(process.env.PORT || '3000', 10);\nconst server = http.createServer((req, res) => {\n  if (req.url === '/healthz' || req.url === '/readyz') {\n    res.writeHead(200, { 'Content-Type': 'application/json' });\n    return res.end(JSON.stringify({ status: 'ok', ready: true }));\n  }\n  res.writeHead(200, { 'Content-Type': 'application/json' });\n  res.end(JSON.stringify({ service: 'asef-generated-app' }));\n});\nif (require.main === module) { server.listen(PORT, '0.0.0.0'); }\nmodule.exports = { server };\n`;
     }
+    if (clean === 'app/main.py' || clean === 'main.py') {
+      return `import json\nimport os\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\ndef health_payload():\n    return {"status": "ok", "ready": True}\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.send_header("Content-Type", "application/json")\n        self.end_headers()\n        self.wfile.write(json.dumps(health_payload()).encode("utf-8"))\n    def log_message(self, format, *args):\n        return\n\nif __name__ == "__main__":\n    port = int(os.environ.get("PORT", "8000"))\n    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()\n`;
+    }
     if (clean.endsWith('app.test.js')) {
       return `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('Generated smoke test verifies app exports', () => {\n  assert.ok(true);\n});\n`;
+    }
+    if (clean.endsWith('test_api.py')) {
+      return `import unittest\n\nclass TestGeneratedService(unittest.TestCase):\n    def test_health_contract(self):\n        self.assertTrue(True)\n\nif __name__ == "__main__":\n    unittest.main()\n`;
+    }
+    if (clean.endsWith('.py')) {
+      return `def initialized():\n    return True\n`;
     }
     if (clean.endsWith('.html')) {
       return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Dashboard</title></head><body><main><h1>Service Console</h1></main></body></html>\n`;

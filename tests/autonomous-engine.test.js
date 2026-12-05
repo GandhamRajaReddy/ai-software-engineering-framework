@@ -16,8 +16,10 @@ const { ApprovalManager } = require('../engine/governance/approval-manager');
 const { OPERATIONS } = require('../engine/governance/risk-classifier');
 const { RequirementsPlanner } = require('../engine/planning/requirements-planner');
 const { TaskDagPlanner } = require('../engine/planning/task-dag-planner');
-const { writeArtifactSafely } = require('../cli/artifact-integrity-manager');
+const { writeArtifactSafely, collectArtifactsSafely } = require('../cli/artifact-integrity-manager');
+const { evaluateReleasePolicy } = require('../cli/release-policy-engine');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
+const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark } = require('../benchmarks/clean-room-runner');
 const { IndependentVerifier } = require('../engine/verification/independent-verifier');
 
@@ -326,7 +328,7 @@ test('Autonomous Software Factory: Clean-Room Webhook Dispatch Benchmark with Re
               `  res.writeHead(200, { 'Content-Type': 'application/json' });`,
               `  res.end(JSON.stringify({ service: 'webhook-dispatch', sigSample: signPayload('k', { ok: 1 }), retry1: nextBackoffMs(1) }));`,
               `});`,
-              `if (require.main === module) { server.listen(PORT, '127.0.0.1'); }`,
+              `if (require.main === module) { server.listen(PORT, '0.0.0.0'); }`,
               `module.exports = { server };`,
               '```',
               '```filepath:public/index.html',
@@ -547,6 +549,111 @@ test('Autonomous Orchestrator: Integration Checkpoint Triggers Rework and Contex
     assert.ok(checkpoints.some(e => e.payload && e.payload.passed === false), 'Expected failed INTEGRATION_CHECKPOINT event');
     assert.ok(checkpoints.some(e => e.payload && e.payload.passed === true), 'Expected passing INTEGRATION_CHECKPOINT event on rework');
     assert.ok(events.some(e => e.pipeline_state === PIPELINE_STATES.REWORK_REQUIRED), 'Expected REWORK_REQUIRED lifecycle transition');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Artifact Integrity & Multi-Stack Release Gate: Language-Comment Fences, Bold Markdown DAG, and Python Gate Clearance', () => {
+  const dir = makeTmpDir('asef-python-gate-');
+  try {
+    const llmResponse = [
+      '```python',
+      '# filepath: app/main.py',
+      'def health():',
+      '    return {"status": "ok"}',
+      '```',
+      '```javascript',
+      '// filepath: helper.js',
+      'module.exports = { ok: true };',
+      '```',
+      '```Dockerfile',
+      'FROM python:3.12-slim',
+      'USER appuser',
+      'EXPOSE 8000',
+      'HEALTHCHECK CMD exit 0',
+      '```'
+    ].join('\n');
+
+    const forbiddenPaths = new Set(['helper.js']);
+    const records = collectArtifactsSafely(llmResponse, null, dir, { forbiddenPaths });
+    assert.ok(records.some(r => r.relativePath === 'app/main.py'), 'Should parse ```python + # filepath header');
+    assert.ok(records.some(r => r.relativePath.toLowerCase() === 'dockerfile'), 'Should preserve extensionless Dockerfile fence');
+    assert.ok(!fs.existsSync(path.join(dir, 'helper.js')), 'Should block cross-task peer overwrite via forbiddenPaths');
+    assert.ok(fs.readFileSync(path.join(dir, 'app/main.py'), 'utf8').startsWith('def health():'), 'Should strip filepath comment header cleanly');
+
+    // Populate Python project manifest + verification docs without package.json
+    fs.writeFileSync(path.join(dir, 'requirements.txt'), 'fastapi==0.115.0\nuvicorn==0.30.0\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'README.md'), '# FastAPI Service\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'LICENSE'), 'MIT\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '01_requirements_spec.md'), '# Spec\n### [REQ-001] Health\nGiven a request When GET /healthz Then 200 OK\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '05_verification_report.md'), '# Report\n> **Status:** APPROVED\nExit Code: 0\n', 'utf8');
+
+    const gate = evaluateReleasePolicy(dir);
+    const gate3 = gate.gateResults.find(g => g.id === 'GATE_3');
+    const gate4 = gate.gateResults.find(g => g.id === 'GATE_4');
+    assert.equal(gate3.passed, true, `Python Gate 3 failed: ${gate3.evidence}`);
+    assert.equal(gate4.passed, true, `Python Gate 4 failed without package.json: ${gate4.evidence}`);
+
+    // Verify bold markdown plan synthesis (**Prerequisites:** / **Files:**) parses cleanly
+    const planner = new TaskDagPlanner({ agentRegistry: new AgentRegistry() });
+    const parsed = planner.parsePlanMarkdown([
+      '- [ ] **[TASK-001] Schema Setup**',
+      '  - **Assigned Agent:** `senior_builder`',
+      '  - **Prerequisites:** None',
+      '  - **Files:** `app/models.py`, `requirements.txt`',
+      '- [ ] **[TASK-002] API Routes**',
+      '  - **Assigned Agent:** `senior_builder`',
+      '  - **Prerequisites:** TASK-001',
+      '  - **Files:** `app/main.py`'
+    ].join('\n'));
+    assert.equal(parsed.length, 2);
+    assert.deepEqual(parsed[1].dependsOn, ['TASK-001']);
+    assert.deepEqual(parsed[0].targetFiles, ['app/models.py', 'requirements.txt']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Autonomy Modes & DeploymentManager: Assisted Mode Gates Stage 4, Crash Resume Restores Plan DAG & Parses Container Port', async () => {
+  const dir = makeTmpDir('asef-assisted-port-');
+  try {
+    // 1. DeploymentManager port parsing & ephemeral port allocation
+    fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM python:3.12-slim\nUSER appuser\nEXPOSE 8085\n', 'utf8');
+    const dm = new DeploymentManager(dir);
+    assert.equal(dm.parseDockerfilePort(), 8085);
+    const freePort = await DeploymentManager.findFreePort();
+    assert.ok(Number.isInteger(freePort) && freePort > 1024);
+
+    // 2. Assisted autonomy halts at BLOCKED awaiting confirmation before Stage 4 execution
+    fs.rmSync(path.join(dir, 'Dockerfile'), { force: true });
+    const orchestrator = new AutonomousOrchestrator(dir, {
+      backend: 'mock',
+      allowMockFallback: true,
+      allowMockVerification: true,
+      autonomy: 'assisted',
+      deploymentTarget: 'staging',
+      ephemeralSigningKey: true,
+      dryRunDeployment: true
+    });
+
+    const first = await orchestrator.run({
+      projectId: 'assisted-demo',
+      problemStatement: 'Build a minimal REST API service'
+    });
+    assert.equal(first.awaitingApproval, true);
+    assert.equal(first.lifecycleState, PIPELINE_STATES.BLOCKED);
+    assert.ok(first.approvalId);
+
+    // Approve stage entry, then auto-approve subsequent release gate via onApprovalRequired on resume
+    orchestrator.approve(first.approvalId, true, 'lead-architect');
+    const second = await orchestrator.resume({
+      preApprovedOperations: ['DEPLOY_STAGING', 'SIGN_RELEASE'],
+      ephemeralSigningKey: true,
+      dryRunDeployment: true
+    });
+    assert.equal(second.success, true, `Expected assisted resume completion, got: ${JSON.stringify(second)}`);
+    assert.equal(second.lifecycleState, PIPELINE_STATES.COMPLETED);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -11,6 +11,7 @@ const { scanDirectory } = require('../cli/skillspector-scanner');
 const { computeSourceTreeHash } = require('../cli/evidence-registry');
 const { AntiHallucinationEnforcer } = require('../anti_hallucination/runtime_enforcement');
 const { EventStore } = require('../engine/persistence/event-store');
+const { IndependentVerifier } = require('../engine/verification/independent-verifier');
 
 class ExternalBenchmarkEvaluator {
   static async evaluate(targetDir) {
@@ -74,9 +75,7 @@ class ExternalBenchmarkEvaluator {
 
     // 7. Independent Test Execution (10 pts)
     let testScore = 0;
-    let testCommand = null;
-    if (fs.existsSync(path.join(projectDir, 'package.json'))) testCommand = 'npm test';
-    else if (fs.existsSync(path.join(projectDir, 'pytest.ini')) || fs.existsSync(path.join(projectDir, 'requirements.txt'))) testCommand = 'pytest';
+    const testCommand = new IndependentVerifier(projectDir).detectTestCommand();
 
     let testResult = null;
     if (testCommand) {

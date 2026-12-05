@@ -2,7 +2,7 @@
 
 > **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
 > **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
-> **Status:** Active & Production Hardened (64 Automated Framework Tests Passing)
+> **Status:** Active & Production Hardened (66 Automated Framework Tests Passing)
 
 The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into one coherent, automated, and tamper-proof development lifecycle.
 
@@ -113,7 +113,7 @@ node bin/asef.js pipeline rollback 2
 ### 5. Autonomous End-to-End Factory Run & Clean-Room Benchmarks
 ```bash
 node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging --backend direct-llm
-node bin/asef.js benchmark --suite webhook-dispatch
+node bin/asef.js benchmark --suite all
 ```
 - Runs the modular `engine/` control plane (`persistence/`, `planning/`, `registries/`, `governance/`, `runtime/`, `verification/`, `deployment/`, `observability/`) with hash-chained event logs (`.asef/events.jsonl`), bounded DAG workers, dual-control verification (`author !== verifier`), and real HTTP health probes.
 

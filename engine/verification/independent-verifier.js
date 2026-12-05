@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { scanDirectory } = require('../../cli/skillspector-scanner');
 const { detectDrift } = require('../../cli/drift-detector');
@@ -18,6 +19,15 @@ class IndependentVerifier {
     this.projectDir = path.resolve(projectDir);
     this.verifierAgentId = options.verifierAgentId || 'test_lead';
     this.agentRegistry = options.agentRegistry || null;
+  }
+
+  _hasPytestInstalled(pyBin) {
+    try {
+      const res = spawnSync(pyBin, ['-m', 'pytest', '--version'], { encoding: 'utf8', shell: false, timeout: 3000 });
+      return res.status === 0;
+    } catch (e) {
+      return false;
+    }
   }
 
   /**
@@ -33,14 +43,23 @@ class IndependentVerifier {
       fs.existsSync(path.join(this.projectDir, 'pyproject.toml')) ||
       fs.existsSync(path.join(this.projectDir, 'requirements.txt'))
     ) {
-      if (fs.existsSync(path.join(this.projectDir, 'pytest.ini')) || fs.existsSync(path.join(this.projectDir, 'tests'))) {
+      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const hasPytestIni = fs.existsSync(path.join(this.projectDir, 'pytest.ini'));
+      if (hasPytestIni || this._hasPytestInstalled(pyBin)) {
         return 'pytest';
       }
-      return 'python -m unittest';
+      if (fs.existsSync(path.join(this.projectDir, 'tests'))) {
+        return `${pyBin} -m unittest discover -s tests`;
+      }
+      return `${pyBin} -m unittest`;
     }
 
     if (stack.includes('go') || fs.existsSync(path.join(this.projectDir, 'go.mod'))) {
       return 'go test ./...';
+    }
+
+    if (stack.includes('java') || stack.includes('spring') || fs.existsSync(path.join(this.projectDir, 'pom.xml'))) {
+      return 'mvn test';
     }
 
     if (fs.existsSync(path.join(this.projectDir, 'package.json'))) {
@@ -227,7 +246,9 @@ class IndependentVerifier {
         const combinedOut = `${testExec.stdout || ''}\n${testExec.stderr || ''}`;
         const zeroTestsExecuted =
           /tests\s+0\b/i.test(combinedOut) ||
+          /Tests:\s*0\s+total/i.test(combinedOut) ||
           /collected 0 items/i.test(combinedOut) ||
+          /ran 0 tests/i.test(combinedOut) ||
           /no tests ran/i.test(combinedOut) ||
           /skipping running files/i.test(combinedOut);
         if (zeroTestsExecuted) {

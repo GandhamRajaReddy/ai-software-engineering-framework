@@ -32,7 +32,8 @@ switch (command) {
 
   case 'benchmark':
     handleBenchmark(args.slice(1)).then(rep => {
-      if (!rep || !rep.externalEvaluation || !rep.externalEvaluation.passed) {
+      const ok = rep && (rep.passed === true || (rep.externalEvaluation && rep.externalEvaluation.passed === true));
+      if (!ok) {
         process.exit(1);
       }
     }).catch(err => {
@@ -43,7 +44,10 @@ switch (command) {
 
   case 'pipeline':
   case 'orchestrate':
-    handlePipeline(args.slice(1));
+    Promise.resolve(handlePipeline(args.slice(1))).catch(err => {
+      console.error(err.message || err);
+      process.exit(1);
+    });
     break;
 
   case 'init':

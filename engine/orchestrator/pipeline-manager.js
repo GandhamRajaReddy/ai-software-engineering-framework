@@ -7,6 +7,7 @@
  * Continues driving stages until reaching a terminal state (COMPLETED, BLOCKED, PAUSED, FAILED).
  */
 
+const fs = require('fs');
 const path = require('path');
 const { LifecycleController, PIPELINE_STATES } = require('./lifecycle-controller');
 const { ExecutionCoordinator } = require('./execution-coordinator');
@@ -64,9 +65,10 @@ class AutonomousOrchestrator {
       deploymentTarget: config.deploymentTarget || state.deploymentTarget || 'staging'
     };
 
-    if (state.lifecycleState === PIPELINE_STATES.PAUSED || state.lifecycleState === PIPELINE_STATES.BLOCKED) {
-      // Transition back cleanly into an active stage state before resuming loop
-      const resumeState = state.currentStageIndex >= 6
+    if (state.lifecycleState === PIPELINE_STATES.PAUSED || state.lifecycleState === PIPELINE_STATES.BLOCKED || state.lifecycleState === PIPELINE_STATES.FAILED) {
+      // Transition back cleanly into an active stage state before resuming loop without bypassing verification
+      const stage5Verified = Boolean(state.stages && state.stages[5] && state.stages[5].status === 'COMPLETED');
+      const resumeState = (state.currentStageIndex >= 6 && stage5Verified)
         ? PIPELINE_STATES.PACKAGING
         : (state.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED : (state.pausedFromState || PIPELINE_STATES.ANALYZING));
       this.lifecycle.transition(resumeState, `Resuming pipeline from ${state.lifecycleState} state`);
@@ -103,7 +105,10 @@ class AutonomousOrchestrator {
       if (this.lifecycle.getState().currentStageIndex <= 3) {
         executableTasks = await coordinator.runPlanning(problemStatement, architecturePlan, this.abortController);
       } else {
+        const planPath = path.join(this.projectDir, '03_implementation_plan.md');
+        const planMarkdown = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         executableTasks = coordinator.dagPlanner.buildExecutableDag({
+          planMarkdown,
           profile: architecturePlan.profile,
           architecture: architecturePlan,
           deploymentTarget: runOptions.deploymentTarget
@@ -125,7 +130,12 @@ class AutonomousOrchestrator {
           return {
             success: false,
             lifecycleState: this.lifecycle.getState().lifecycleState,
-            error: implRes.error,
+            projectStatus: implRes.awaitingApproval ? 'PLANNED' : 'FAILED',
+            deploymentStatus: 'NOT DEPLOYED',
+            releaseStatus: implRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'FAILED',
+            awaitingApproval: Boolean(implRes.awaitingApproval),
+            approvalId: implRes.approvalId || null,
+            error: implRes.error || implRes.reason,
             metrics,
             state: this.lifecycle.getState()
           };

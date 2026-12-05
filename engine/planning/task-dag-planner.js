@@ -27,30 +27,34 @@ class TaskDagPlanner {
       const title = match[2].trim();
       const body = match[3] || '';
 
-      const prereqMatch = body.match(/Prerequisites:\s*([^\r\n]+)/i);
+      const prereqMatch = body.match(/Prerequisites:\*{0,2}\s*([^\r\n]+)/i);
       let dependencies = [];
       if (prereqMatch && !/none/i.test(prereqMatch[1])) {
         dependencies = prereqMatch[1]
           .split(',')
-          .map(s => s.replace(/[\[\]`\s]/g, '').trim())
+          .map(s => s.replace(/[\[\]`*\s]/g, '').trim())
           .filter(s => /^[A-Z0-9_-]+$/.test(s));
       }
 
-      const filesMatch = body.match(/Files:\s*([^\r\n]+)/i);
+      const filesMatch = body.match(/Files:\*{0,2}\s*([^\r\n]+)/i);
       let targetFiles = [];
       if (filesMatch) {
         targetFiles = filesMatch[1]
           .split(',')
-          .map(s => s.replace(/`/g, '').trim())
+          .map(s => s.replace(/[`*]/g, '').trim())
           .filter(Boolean);
       }
 
-      const verifyMatch = body.match(/Verification:\s*([^\r\n]+)/i);
+      const verifyMatch = body.match(/Verification:\*{0,2}\s*([^\r\n]+)/i);
       const verificationCommand = verifyMatch
-        ? verifyMatch[1].replace(/`/g, '').replace(/\([^)]*\)/g, '').trim()
+        ? verifyMatch[1].replace(/[`*]/g, '').replace(/\([^)]*\)/g, '').trim()
         : null;
 
-      const assignedAgent = this._routeSpecialist(title, targetFiles, context);
+      const agentMatch = body.match(/Assigned Agent:\*{0,2}\s*([^\r\n]+)/i);
+      const explicitAgent = agentMatch ? agentMatch[1].replace(/[`*\s]/g, '').trim().toLowerCase() : null;
+      const assignedAgent = (explicitAgent && (!this.agentRegistry || this.agentRegistry.verifyDualControl(explicitAgent, 'test_lead')) && /^(senior_builder|design_critic|devops_engineer|requirements_analyst|system_architect|task_planner)$/.test(explicitAgent))
+        ? explicitAgent
+        : this._routeSpecialist(title, targetFiles, context);
 
       const candidate = {
         task_id: taskId,

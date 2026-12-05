@@ -128,8 +128,8 @@ The **Autonomous Orchestration Engine** (`engine/` & `cli/orchestration-engine.j
 # Autonomous end-to-end build, verification, and staging deployment
 node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging
 
-# Run clean-room benchmark suite with external evaluation
-node bin/asef.js benchmark --suite webhook-dispatch
+# Run clean-room benchmark suite (`webhook-dispatch`, `standard-saas`, `ai-application`, or `all`)
+node bin/asef.js benchmark --suite all
 
 # Start, inspect, pause, approve, resume, or rollback a structured development pipeline
 node bin/asef.js pipeline start --problem "Build a privacy-first URL shortener" --stack "modern-ts-fullstack"

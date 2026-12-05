@@ -159,9 +159,30 @@ class ProviderExecutionManager {
   }
 
   /**
-   * Invokes Claude Code CLI shell-free
+   * Resolves a Windows npm global CLI wrapper (.cmd) to its underlying Node script when possible
+   * so spawn(shell: false) never triggers CVE-2024-27980 EINVAL on Windows Node >= 20.12.
    */
-  async invokeClaudeCLI(prompt, timeoutMs = 120000) {
+  _resolveCliSpawnTarget(binName, cliArgs) {
+    if (process.platform !== 'win32') {
+      return { executable: binName, args: cliArgs };
+    }
+    const appDataNpm = process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : null;
+    const candidateScripts = {
+      claude: appDataNpm ? [path.join(appDataNpm, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js')] : [],
+      codex: appDataNpm ? [
+        path.join(appDataNpm, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
+        path.join(appDataNpm, 'node_modules', '@openai', 'codex', 'dist', 'cli.js')
+      ] : []
+    };
+    for (const scriptPath of (candidateScripts[binName] || [])) {
+      if (fs.existsSync(scriptPath)) {
+        return { executable: process.execPath, args: [scriptPath, ...cliArgs] };
+      }
+    }
+    return { executable: `${binName}.cmd`, args: cliArgs };
+  }
+
+  _invokeCliBinary(binName, cliArgs, label, timeoutMs = 120000) {
     return new Promise((resolve) => {
       let stdout = '';
       let stderr = '';
@@ -176,22 +197,23 @@ class ProviderExecutionManager {
         }
       };
 
+      const resolved = this._resolveCliSpawnTarget(binName, cliArgs);
       let child;
       try {
-        child = spawn(process.platform === 'win32' ? 'claude.cmd' : 'claude', ['-p', prompt], {
+        child = spawn(resolved.executable, resolved.args, {
           cwd: this.projectDir,
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true
         });
       } catch (err) {
-        safeResolve({ success: false, error: `Claude CLI spawn error: ${err.message}` });
+        safeResolve({ success: false, error: `${label} spawn error: ${err.message}` });
         return;
       }
 
       timer = setTimeout(() => {
         try { if (child) child.kill('SIGTERM'); } catch (e) { /* ignore */ }
-        safeResolve({ success: false, error: `Claude CLI timed out after ${timeoutMs}ms` });
+        safeResolve({ success: false, error: `${label} timed out after ${timeoutMs}ms` });
       }, timeoutMs);
 
       child.stdout.on('data', d => { stdout += d.toString(); });
@@ -199,69 +221,30 @@ class ProviderExecutionManager {
 
       child.on('close', code => {
         if (code === 0 && stdout.trim()) {
-          safeResolve({ success: true, content: stdout.trim() });
+          safeResolve({ success: true, content: stdout.trim(), provider: binName });
         } else {
-          safeResolve({ success: false, error: stderr.trim() || `Claude CLI exited with code ${code}` });
+          safeResolve({ success: false, error: stderr.trim() || `${label} exited with code ${code}` });
         }
       });
 
       child.on('error', err => {
-        safeResolve({ success: false, error: `Claude CLI spawn error: ${err.message}` });
+        safeResolve({ success: false, error: `${label} spawn error: ${err.message}` });
       });
     });
+  }
+
+  /**
+   * Invokes Claude Code CLI shell-free
+   */
+  async invokeClaudeCLI(prompt, timeoutMs = 120000) {
+    return this._invokeCliBinary('claude', ['-p', prompt], 'Claude CLI', timeoutMs);
   }
 
   /**
    * Invokes Codex CLI shell-free
    */
   async invokeCodexCLI(prompt, timeoutMs = 120000) {
-    return new Promise((resolve) => {
-      let stdout = '';
-      let stderr = '';
-      let settled = false;
-      let timer = null;
-
-      const safeResolve = (val) => {
-        if (!settled) {
-          settled = true;
-          if (timer) clearTimeout(timer);
-          resolve(val);
-        }
-      };
-
-      let child;
-      try {
-        child = spawn(process.platform === 'win32' ? 'codex.cmd' : 'codex', ['exec', prompt], {
-          cwd: this.projectDir,
-          shell: false,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true
-        });
-      } catch (err) {
-        safeResolve({ success: false, error: `Codex CLI spawn error: ${err.message}` });
-        return;
-      }
-
-      timer = setTimeout(() => {
-        try { if (child) child.kill('SIGTERM'); } catch (e) { /* ignore */ }
-        safeResolve({ success: false, error: `Codex CLI timed out after ${timeoutMs}ms` });
-      }, timeoutMs);
-
-      child.stdout.on('data', d => { stdout += d.toString(); });
-      child.stderr.on('data', d => { stderr += d.toString(); });
-
-      child.on('close', code => {
-        if (code === 0 && stdout.trim()) {
-          safeResolve({ success: true, content: stdout.trim() });
-        } else {
-          safeResolve({ success: false, error: stderr.trim() || `Codex CLI exited with code ${code}` });
-        }
-      });
-
-      child.on('error', err => {
-        safeResolve({ success: false, error: `Codex CLI spawn error: ${err.message}` });
-      });
-    });
+    return this._invokeCliBinary('codex', ['exec', prompt], 'Codex CLI', timeoutMs);
   }
 
   /**

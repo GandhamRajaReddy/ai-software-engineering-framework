@@ -109,13 +109,20 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
   // -------------------------------------------------------------
   let securityScan = { passed: true, summary: { critical: 0, high: 0 }, scannedFiles: 0 };
   try {
-    const scanDirs = ['skills', 'cli', 'src', 'lib'].filter(d => fs.existsSync(path.join(resolvedDir, d)));
+    const scanDirs = ['skills', 'cli', 'src', 'lib', 'app', 'public', 'frontend'].filter(d => fs.existsSync(path.join(resolvedDir, d)));
     let totalCritical = 0;
     let totalHigh = 0;
     let totalScanned = 0;
 
-    for (const d of scanDirs) {
-      const res = scanDirectory(path.join(resolvedDir, d), ['.js', '.ts', '.py', '.sh', '.md']);
+    if (scanDirs.length > 0) {
+      for (const d of scanDirs) {
+        const res = scanDirectory(path.join(resolvedDir, d), ['.js', '.ts', '.py', '.sh', '.md']);
+        totalCritical += res.summary.critical;
+        totalHigh += res.summary.high;
+        totalScanned += res.scannedFiles;
+      }
+    } else {
+      const res = scanDirectory(resolvedDir, ['.js', '.ts', '.py']);
       totalCritical += res.summary.critical;
       totalHigh += res.summary.high;
       totalScanned += res.scannedFiles;
@@ -142,7 +149,9 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
   // -------------------------------------------------------------
   // GATE 4: Filesystem Grounding (15%)
   // -------------------------------------------------------------
-  const requiredFiles = ['package.json', 'README.md', 'LICENSE'];
+  const manifestCandidates = ['package.json', 'requirements.txt', 'pyproject.toml', 'go.mod', 'pom.xml', 'build.gradle'];
+  const presentManifest = manifestCandidates.find(f => fs.existsSync(path.join(resolvedDir, f))) || 'package.json';
+  const requiredFiles = [presentManifest, 'README.md', 'LICENSE'];
   const grounding = verifyFilesystemGrounding(resolvedDir, requiredFiles);
 
   gateResults.push({

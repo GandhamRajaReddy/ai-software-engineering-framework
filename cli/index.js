@@ -13,7 +13,8 @@ const { OrchestrationEngine, STAGES } = require('./orchestration-engine');
 const { ManifestSigner } = require('./manifest-signer');
 const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
-const { runCleanRoomBenchmark } = require('../benchmarks/clean-room-runner');
+const { ApprovalManager } = require('../engine/governance/approval-manager');
+const { runCleanRoomBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
 function printHelp() {
   console.log(`
@@ -29,8 +30,8 @@ Core Autonomous Factory Command:
     [--mode autonomous|supervised|assisted]
     [--target staging|production|local|none]
     [--backend direct-llm|claude-code|codex|mock]
-    [--dir <targetDir>]
-  benchmark [--suite <name>]        Run clean-room benchmark suite with external evaluation
+    [--stack <name>] [--dir <targetDir>] [--dry-run] [--ephemeral-key]
+  benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
 
 Core Workflow Commands (Orchestration Engine):
   pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
@@ -301,6 +302,9 @@ function handlePipeline(args = []) {
     default: {
       const state = engine.getState();
       console.log(`\n📊 Pipeline Status: ${state.projectName}`);
+      if (state.lifecycleState) {
+        console.log(`   Lifecycle State: ${state.lifecycleState}`);
+      }
       console.log(`   Overall Status: ${state.status}`);
       console.log(`   Current Stage:  Stage ${state.currentStageIndex} (${STAGES[state.currentStageIndex].name})`);
       console.log(`   Active Persona: ${STAGES[state.currentStageIndex].agent}\n`);
@@ -311,6 +315,25 @@ function handlePipeline(args = []) {
                      s.status === 'FAILED' ? '🔴' : '⚪';
         console.log(`   ${icon} Stage ${s.index}: ${s.name} [${s.status}]`);
       }
+
+      const pendingApprovals = new ApprovalManager(process.cwd()).listPending();
+      if (pendingApprovals.length > 0) {
+        console.log(`\n⏳ Pending Approvals (${pendingApprovals.length}):`);
+        for (const a of pendingApprovals) {
+          console.log(`   - ${a.id}: ${a.operation} (${a.reason}) -> run "asef pipeline approve ${a.id}"`);
+        }
+      }
+
+      const metricsPath = path.join(process.cwd(), '.asef', 'metrics.json');
+      if (fs.existsSync(metricsPath)) {
+        try {
+          const m = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
+          if (m.tokens) {
+            console.log(`\n📈 Telemetry: ${m.tokens.totalTokens || 0} tokens | Est. Cost: $${(m.estimatedCostUsd || 0).toFixed(4)} | Rework Cycles: ${m.reworkCycles || 0}`);
+          }
+        } catch (e) { /* ignore */ }
+      }
+
       console.log(`\nLiving dashboard updated in ACTIVE_PIPELINE.md`);
       return state;
     }
@@ -432,6 +455,7 @@ async function handleCreate(args = []) {
   const res = await orchestrator.run({
     projectId: path.basename(targetDir),
     problemStatement,
+    proposedStack: _getFlag(args, '--stack', null),
     autonomy: mode,
     approvalPolicy: _getFlag(args, '--approval-policy', 'risk-based'),
     verification: _getFlag(args, '--verification', 'strict'),
@@ -439,6 +463,7 @@ async function handleCreate(args = []) {
     backend,
     allowMockFallback: allowMock,
     allowMockVerification: allowMock,
+    dryRunDeployment: args.includes('--dry-run'),
     ephemeralSigningKey: args.includes('--ephemeral-key')
   });
 
@@ -450,19 +475,52 @@ async function handleCreate(args = []) {
 }
 
 async function handleBenchmark(args = []) {
-  const suite = _getFlag(args, '--suite', 'webhook-dispatch');
+  const suiteArg = _getFlag(args, '--suite', 'webhook-dispatch');
   const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
   const targetDir = _getFlag(args, '--dir', null);
   const allowMock = args.includes('--allow-mock') || backend === 'mock';
+  const ephemeralSigningKey = args.includes('--ephemeral-key');
+  const dryRunDeployment = args.includes('--dry-run');
 
-  console.log(`🧪 Running Clean-Room Benchmark [Suite: ${suite}, Backend: ${backend}]...`);
+  if (suiteArg === 'all') {
+    const suiteNames = Object.keys(BENCHMARK_SUITES);
+    const reports = [];
+    for (const s of suiteNames) {
+      const subDir = targetDir ? path.join(targetDir, s) : null;
+      console.log(`🧪 Running Clean-Room Benchmark [Suite: ${s}, Backend: ${backend}]...`);
+      const rep = await runCleanRoomBenchmark({
+        suite: s,
+        backend,
+        targetDir: subDir,
+        allowMockFallback: allowMock,
+        allowMockVerification: allowMock,
+        dryRunDeployment,
+        ephemeralSigningKey
+      });
+      reports.push(rep);
+      console.log(`   -> ${s}: ${rep.externalEvaluation.totalScore}/100 (${rep.externalEvaluation.passed ? 'PASSED' : 'FAILED'})`);
+    }
+    const avgScore = Math.round(reports.reduce((acc, r) => acc + r.externalEvaluation.totalScore, 0) / reports.length);
+    const allPassed = reports.every(r => r.externalEvaluation.passed);
+    console.log(`\n📊 Benchmark Suite Aggregate Score: ${avgScore}/100 | Overall Verdict: ${allPassed ? 'PASSED' : 'FAILED'}`);
+    return {
+      suite: 'all',
+      averageScore: avgScore,
+      passed: allPassed,
+      externalEvaluation: { passed: allPassed, totalScore: avgScore },
+      reports
+    };
+  }
+
+  console.log(`🧪 Running Clean-Room Benchmark [Suite: ${suiteArg}, Backend: ${backend}]...`);
   const report = await runCleanRoomBenchmark({
-    suite,
+    suite: suiteArg,
     backend,
     targetDir,
     allowMockFallback: allowMock,
     allowMockVerification: allowMock,
-    ephemeralSigningKey: args.includes('--ephemeral-key')
+    dryRunDeployment,
+    ephemeralSigningKey
   });
 
   console.log(`\n📊 External Evaluator Score: ${report.externalEvaluation.totalScore}/100`);

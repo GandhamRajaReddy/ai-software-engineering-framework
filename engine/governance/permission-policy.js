@@ -65,8 +65,8 @@ class PermissionPolicy {
       };
     }
 
-    // Assisted mode confirms major transitions & deployments
-    if (this.autonomyMode === 'assisted' && (operation === OPERATIONS.DEPLOY_STAGING || operation === OPERATIONS.SIGN_RELEASE)) {
+    // Assisted mode confirms major stages & deployments
+    if (this.autonomyMode === 'assisted' && (operation === OPERATIONS.STAGE_ADVANCE || operation === OPERATIONS.DEPLOY_STAGING || operation === OPERATIONS.SIGN_RELEASE)) {
       return {
         allowed: false,
         decision: 'REQUIRE_APPROVAL',

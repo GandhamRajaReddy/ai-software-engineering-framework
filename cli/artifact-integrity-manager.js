@@ -146,18 +146,41 @@ function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metad
  */
 function collectArtifactsSafely(content, defaultTargetArtifact, projectDir = process.cwd(), metadata = {}) {
   const collected = [];
-  const fileBlockRegex = /```(?:filepath:\s*)?([a-zA-Z0-9_\-\.\/\\]+)\r?\n([\s\S]*?)```/g;
+  const fileBlockRegex = /```(?:filepath:\s*)?([a-zA-Z0-9_\-\.\/\\:]+)\r?\n([\s\S]*?)```/g;
+  const languageTags = new Set([
+    'bash', 'sh', 'javascript', 'js', 'typescript', 'ts', 'jsx', 'tsx',
+    'json', 'python', 'py', 'markdown', 'md', 'sql', 'html', 'css',
+    'dockerfile', 'yaml', 'yml', 'go', 'java', 'text', 'txt'
+  ]);
+  const headerPathRegex = /^(?:\/\/|#|--|\/\*|<!--)\s*(?:filepath|file|path)\s*:\s*([a-zA-Z0-9_\-\.\/\\]+)\s*(?:\*\/|-->)?\r?\n([\s\S]*)$/i;
   let match;
 
   while ((match = fileBlockRegex.exec(content)) !== null) {
     let relPath = match[1].trim().replace(/\\/g, '/');
     // Strip language prefixes like "typescript:" or "python:"
-    relPath = relPath.replace(/^(bash|sh|javascript|typescript|json|python|markdown|md|sql|html|css|dockerfile|yaml|yml):/i, '');
-    const baseName = path.basename(relPath).toLowerCase();
-    const fileContent = match[2];
+    relPath = relPath.replace(/^(bash|sh|javascript|js|typescript|ts|json|python|py|markdown|md|sql|html|css|dockerfile|yaml|yml|go|java):/i, '');
+    let fileContent = match[2];
 
-    const isFilePath = relPath && !relPath.startsWith('http') && (relPath.includes('.') || ALLOWED_EXTENSIONLESS_FILES.has(baseName));
+    // Also support ```javascript\n// filepath: src/foo.js or ```python\n# filepath: app/main.py
+    let extractedViaInnerComment = false;
+    if (languageTags.has(relPath.toLowerCase())) {
+      const innerMatch = fileContent.match(headerPathRegex);
+      if (innerMatch) {
+        relPath = innerMatch[1].trim().replace(/\\/g, '/');
+        fileContent = innerMatch[2];
+        extractedViaInnerComment = true;
+      }
+    }
+
+    const baseName = path.basename(relPath).toLowerCase();
+    const isFilePath = relPath && !relPath.startsWith('http') &&
+      (!languageTags.has(relPath.toLowerCase()) || extractedViaInnerComment || ALLOWED_EXTENSIONLESS_FILES.has(baseName)) &&
+      (relPath.includes('.') || ALLOWED_EXTENSIONLESS_FILES.has(baseName));
     if (isFilePath) {
+      if (metadata.forbiddenPaths && metadata.forbiddenPaths.has(relPath)) {
+        console.warn(`[Artifact Integrity Warning] Skipped cross-task write to "${relPath}" owned by peer batch task.`);
+        continue;
+      }
       try {
         const record = writeArtifactSafely(relPath, fileContent, projectDir, metadata);
         collected.push(record);
