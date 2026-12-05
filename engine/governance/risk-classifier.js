@@ -1,6 +1,7 @@
 /**
  * Risk Classifier
- * Classifies lifecycle actions, tool calls, and commands into risk levels.
+ * Classifies lifecycle actions, tool calls, and commands into explicit risk levels.
+ * Unknown tools default strictly to CRITICAL risk (deny-by-default).
  */
 
 const RISK_LEVELS = {
@@ -21,16 +22,24 @@ const OPERATIONS = {
   DEPLOY_STAGING: 'DEPLOY_STAGING',
   DEPLOY_PRODUCTION: 'DEPLOY_PRODUCTION',
   SIGN_RELEASE: 'SIGN_RELEASE',
-  STAGE_ADVANCE: 'STAGE_ADVANCE'
+  STAGE_ADVANCE: 'STAGE_ADVANCE',
+  UNKNOWN: 'UNKNOWN'
 };
 
 class RiskClassifier {
   static classifyToolCall(toolName, context = {}) {
     if (toolName === 'read_file' || toolName === 'list_files' || toolName === 'verify_grounding') {
+      const rel = (context.relPath || '').toLowerCase();
+      if (/^\.env(\.(?!example$)|$)|id_rsa|\.pem$|credentials|secret/i.test(rel)) {
+        return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
+      }
       return { operation: OPERATIONS.READ_FILES, risk: RISK_LEVELS.LOW };
     }
     if (toolName === 'write_artifact') {
       const rel = (context.relPath || '').toLowerCase();
+      if (/^\.env(\.(?!example$)|$)|^\.git\b|^bin[/\\]asef\.js$/i.test(rel)) {
+        return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
+      }
       if (rel.includes('migration') || rel.includes('alembic') || rel.endsWith('.sql')) {
         return { operation: OPERATIONS.DB_MIGRATION, risk: RISK_LEVELS.MEDIUM };
       }
@@ -38,7 +47,10 @@ class RiskClassifier {
     }
     if (toolName === 'run_tests' || toolName === 'scan_security' || toolName === 'http_probe') {
       const cmd = (context.command || '').toLowerCase();
-      if (/\b(drop\s+table|truncate|drop\s+database|delete\s+from)\b/i.test(cmd)) {
+      if (/\b(printenv|env|process\.env|os\.environ|secret|api[_-]?key|\.env\b|\/etc\/shadow|cat\s+~)\b/i.test(cmd)) {
+        return { operation: OPERATIONS.ACCESS_SECRETS, risk: RISK_LEVELS.CRITICAL };
+      }
+      if (/\b(drop\s+table|truncate\s+table|drop\s+database|delete\s+from|rm\s+-rf|mkfs|dd\s+if=|format\s+[a-z]:)\b/i.test(cmd)) {
         return { operation: OPERATIONS.DESTRUCTIVE_DB, risk: RISK_LEVELS.CRITICAL };
       }
       if (/^(npm|pip|pip3|pnpm|yarn)\s+(install|ci|add)\b/i.test(cmd)) {
@@ -56,7 +68,8 @@ class RiskClassifier {
     if (toolName === 'sign_manifest') {
       return { operation: OPERATIONS.SIGN_RELEASE, risk: RISK_LEVELS.HIGH };
     }
-    return { operation: OPERATIONS.GENERATE_CODE, risk: RISK_LEVELS.MEDIUM };
+    // Deny by default for unknown / unclassified tools
+    return { operation: OPERATIONS.UNKNOWN, risk: RISK_LEVELS.CRITICAL };
   }
 
   static classifyDeploymentTarget(target = 'staging') {

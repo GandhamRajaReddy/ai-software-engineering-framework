@@ -1,20 +1,27 @@
 /**
  * Immutable Append-Only Event Store
  * Persists tamper-evident, hash-chained lifecycle and task events to .asef/events.jsonl.
- * Enforces schema compliance and idempotency key deduplication.
+ * Enforces file locking, fsync durability, strict mid-stream corruption detection,
+ * idempotency deduplication, schema compliance, and optional keyed HMAC protection.
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { SchemaValidator } = require('../../cli/schema-validator');
+const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
 
 class EventStore {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.asefDir = path.join(this.projectDir, '.asef');
-    this.eventsFile = path.join(this.asefDir, options.filename || 'events.jsonl');
+    this.eventsFilename = options.filename || 'events.jsonl';
+    this.eventsFile = path.join(this.asefDir, this.eventsFilename);
     this.schemaValidator = options.schemaValidator || new SchemaValidator();
+    this.hmacKey = options.hmacKey || process.env.ASEF_EVENT_HMAC_KEY || null;
+    this.adapter = options.adapter || new JsonFilePersistenceAdapter(this.projectDir, {
+      eventsFilename: this.eventsFilename
+    });
   }
 
   ensureDir() {
@@ -24,26 +31,15 @@ class EventStore {
   }
 
   /**
-   * Reads all events in chronological order
+   * Reads all events in chronological order (strict mid-stream corruption check;
+   * tolerates only an incomplete torn trailing line from abrupt crash).
    */
   readAll() {
-    if (!fs.existsSync(this.eventsFile)) return [];
-    const raw = fs.readFileSync(this.eventsFile, 'utf8');
-    const lines = raw.split(/\r?\n/).filter(line => line.trim().length > 0);
-    const events = [];
-    for (const line of lines) {
-      try {
-        events.push(JSON.parse(line));
-      } catch (e) {
-        // Ignore truncated trailing line on abrupt crash recovery
-      }
-    }
-    return events;
+    const res = this.adapter.readEventsStrict(this.eventsFile);
+    this._lastReadTruncated = res.truncatedTrailingLine;
+    return res.events;
   }
 
-  /**
-   * Checks if an event with this idempotency key was already recorded
-   */
   hasIdempotencyKey(idempotencyKey) {
     if (!idempotencyKey) return false;
     const events = this.readAll();
@@ -51,7 +47,7 @@ class EventStore {
   }
 
   /**
-   * Appends a hash-chained, schema-validated event atomically
+   * Appends a hash-chained, lock-protected, durable, schema-validated event
    */
   append({
     type,
@@ -62,62 +58,95 @@ class EventStore {
     idempotencyKey = null,
     payload = {}
   }) {
-    this.ensureDir();
-    const existing = this.readAll();
+    return this.adapter.withLock(() => {
+      this.ensureDir();
+      const existing = this.readAll();
 
-    if (idempotencyKey) {
-      const duplicate = existing.find(e => e.idempotency_key === idempotencyKey);
-      if (duplicate) {
-        return { duplicate: true, event: duplicate };
+      if (idempotencyKey) {
+        const duplicate = existing.find(e => e.idempotency_key === idempotencyKey);
+        if (duplicate) {
+          return { duplicate: true, event: duplicate };
+        }
       }
-    }
 
-    const lastEvent = existing.length > 0 ? existing[existing.length - 1] : null;
-    const sequence = existing.length;
-    const prevHash = lastEvent ? lastEvent.event_hash : null;
-    const timestamp = new Date().toISOString();
-    const eventId = `EVT-${sequence}-${crypto.randomBytes(4).toString('hex')}`;
+      const lastEvent = existing.length > 0 ? existing[existing.length - 1] : null;
+      const sequence = existing.length;
+      const prevHash = lastEvent ? lastEvent.event_hash : null;
+      const timestamp = new Date().toISOString();
+      const eventId = `EVT-${sequence}-${crypto.randomBytes(4).toString('hex')}`;
 
-    const bodyForHash = {
-      event_id: eventId,
-      sequence,
-      timestamp,
-      type,
-      pipeline_state: pipelineState,
-      stage_index: stageIndex,
-      task_id: taskId,
-      actor,
-      idempotency_key: idempotencyKey,
-      prev_hash: prevHash,
-      payload: payload || {}
-    };
+      const bodyForHash = {
+        event_id: eventId,
+        sequence,
+        timestamp,
+        type,
+        pipeline_state: pipelineState,
+        stage_index: stageIndex,
+        task_id: taskId,
+        actor,
+        idempotency_key: idempotencyKey,
+        prev_hash: prevHash,
+        payload: payload || {}
+      };
 
-    const canonical = JSON.stringify(bodyForHash);
-    const eventHash = crypto.createHash('sha256').update(canonical).digest('hex');
+      const canonical = JSON.stringify(bodyForHash);
+      const eventHash = crypto.createHash('sha256').update(canonical).digest('hex');
 
-    const record = {
-      ...bodyForHash,
-      event_hash: eventHash
-    };
+      const record = {
+        ...bodyForHash,
+        event_hash: eventHash
+      };
 
-    const validation = this.schemaValidator.validate(record, 'pipeline_event_schema.json');
-    if (!validation.valid) {
-      throw new Error(`[EventStore] Invalid event payload: ${validation.errors.join('; ')}`);
-    }
+      if (this.hmacKey) {
+        record.hmac_signature = crypto.createHmac('sha256', this.hmacKey).update(eventHash).digest('hex');
+      }
 
-    fs.appendFileSync(this.eventsFile, JSON.stringify(record) + '\n', 'utf8');
-    return { duplicate: false, event: record };
+      const validation = this.schemaValidator.validate(record, 'pipeline_event_schema.json');
+      if (!validation.valid) {
+        throw new Error(`[EventStore] Invalid event payload: ${validation.errors.join('; ')}`);
+      }
+
+      this.adapter.appendEventRecord(record, this.eventsFile);
+      return { duplicate: false, event: record };
+    });
   }
 
   /**
-   * Verifies hash chain integrity of the event stream
+   * Verifies hash chain, sequence monotonicity, optional HMAC integrity, and minimum lifecycle provenance
    */
-  verifyIntegrity() {
-    const events = this.readAll();
+  verifyIntegrity({ requireNonEmpty = false, requiredEventTypes = [] } = {}) {
+    let readRes;
+    try {
+      readRes = this.adapter.readEventsStrict(this.eventsFile);
+    } catch (corruptErr) {
+      return {
+        valid: false,
+        reason: corruptErr.message
+      };
+    }
+
+    const events = readRes.events;
+    if (requireNonEmpty && events.length === 0) {
+      return {
+        valid: false,
+        empty: true,
+        eventCount: 0,
+        reason: 'Event stream is empty (zero provenance records).'
+      };
+    }
+
     let expectedPrev = null;
+    const seenTypes = new Set();
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
+      if (ev.sequence !== undefined && ev.sequence !== i) {
+        return {
+          valid: false,
+          brokenAtSequence: i,
+          reason: `Sequence discontinuity at index ${i}: found sequence ${ev.sequence}`
+        };
+      }
       if (ev.prev_hash !== expectedPrev) {
         return {
           valid: false,
@@ -126,7 +155,7 @@ class EventStore {
         };
       }
 
-      const { event_hash: actualHash, ...body } = ev;
+      const { event_hash: actualHash, hmac_signature: hmacSig, ...body } = ev;
       const computed = crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');
       if (computed !== actualHash) {
         return {
@@ -136,10 +165,47 @@ class EventStore {
         };
       }
 
+      if (this.hmacKey) {
+        if (!hmacSig) {
+          return {
+            valid: false,
+            brokenAtSequence: i,
+            reason: `Missing required HMAC signature at sequence ${i}.`
+          };
+        }
+        const expectedHmac = crypto.createHmac('sha256', this.hmacKey).update(actualHash).digest('hex');
+        const sigBuf = Buffer.from(hmacSig, 'utf8');
+        const expBuf = Buffer.from(expectedHmac, 'utf8');
+        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+          return {
+            valid: false,
+            brokenAtSequence: i,
+            reason: `HMAC signature verification failed at sequence ${i}: chain rewrite detected.`
+          };
+        }
+      }
+
+      if (ev.type) seenTypes.add(ev.type);
       expectedPrev = actualHash;
     }
 
-    return { valid: true, eventCount: events.length };
+    const missingTypes = requiredEventTypes.filter(t => !seenTypes.has(t));
+    if (missingTypes.length > 0) {
+      return {
+        valid: false,
+        eventCount: events.length,
+        eventTypesPresent: Array.from(seenTypes),
+        reason: `Missing required lifecycle provenance events: ${missingTypes.join(', ')}`
+      };
+    }
+
+    return {
+      valid: true,
+      empty: events.length === 0,
+      eventCount: events.length,
+      truncatedTrailingLine: readRes.truncatedTrailingLine,
+      eventTypesPresent: Array.from(seenTypes)
+    };
   }
 
   query(filter = {}) {

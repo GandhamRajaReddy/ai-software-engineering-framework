@@ -291,21 +291,32 @@ test('Autonomous Software Factory: Clean-Room Webhook Dispatch Benchmark with Re
             actualBackend: 'direct-llm',
             content: [
               '```filepath:src/db/store.js',
-              `const endpoints = new Map();`,
-              `function saveEndpoint(tenantId, url, secret) { endpoints.set(tenantId + ':' + url, { tenantId, url, secret }); }`,
-              `function getTenantEndpoints(tenantId) { return Array.from(endpoints.values()).filter(e => e.tenantId === tenantId); }`,
+              `const fs = require('fs');`,
+              `const path = require('path');`,
+              `const STORE_FILE = path.join(__dirname, '..', '..', '.data', 'tenant-store.json');`,
+              `function _load() { try { return JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch (e) { return { endpoints: [] }; } }`,
+              `function _save(d) { fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true }); fs.writeFileSync(STORE_FILE, JSON.stringify(d, null, 2), 'utf8'); }`,
+              `function saveEndpoint(tenantId, url, secret) { const d = _load(); d.endpoints.push({ tenantId, url, secret }); _save(d); }`,
+              `function getTenantEndpoints(tenantId) { return _load().endpoints.filter(e => e.tenantId === tenantId); }`,
               `module.exports = { saveEndpoint, getTenantEndpoints };`,
               '```',
               '```filepath:src/auth.js',
-              `const crypto = require('crypto');`,
-              `function verifyBearer(headerVal) { return typeof headerVal === 'string' && headerVal.startsWith('Bearer '); }`,
+              `function verifyBearer(headerVal) { return typeof headerVal === 'string' && headerVal.startsWith('Bearer ') && headerVal.length > 10; }`,
               `module.exports = { verifyBearer };`,
               '```',
               '```filepath:src/queue.js',
+              `const fs = require('fs');`,
+              `const path = require('path');`,
               `const crypto = require('crypto');`,
+              `const QUEUE_FILE = path.join(__dirname, '..', '.data', 'deliveries.json');`,
+              `function _readQ() { try { return JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')); } catch (e) { return []; } }`,
+              `function _writeQ(items) { fs.mkdirSync(path.dirname(QUEUE_FILE), { recursive: true }); fs.writeFileSync(QUEUE_FILE, JSON.stringify(items, null, 2), 'utf8'); }`,
               signFn,
+              `function verifySignature(secret, payload, signature) { const expected = signPayload(secret, payload); const a = Buffer.from(String(signature)); const b = Buffer.from(expected); return a.length === b.length && crypto.timingSafeEqual(a, b); }`,
               `function nextBackoffMs(attempt) { return 100 * Math.pow(2, attempt); }`,
-              `module.exports = { signPayload, nextBackoffMs };`,
+              `function recordDeliveryAttempt(tenantId, deliveryId, status, attempt = 1) { const q = _readQ().filter(x => x.deliveryId !== deliveryId); q.push({ tenantId, deliveryId, status, attempt }); _writeQ(q); }`,
+              `function getDeliveries(tenantId) { return _readQ().filter(x => x.tenantId === tenantId); }`,
+              `module.exports = { signPayload, verifySignature, nextBackoffMs, recordDeliveryAttempt, getDeliveries };`,
               '```'
             ].join('\n')
           };
@@ -395,11 +406,13 @@ test('Autonomous Software Factory: Clean-Room Webhook Dispatch Benchmark with Re
     assert.equal(report.orchestrationResult.lifecycleState, PIPELINE_STATES.COMPLETED);
     assert.ok(report.orchestrationResult.metrics.reworkCycles >= 1, 'Expected recorded reworkCycles >= 1');
 
-    // Verify independent ExternalBenchmarkEvaluator passed all dimensions including live HTTP probe & test execution!
+    // Verify independent 3-Layer ExternalBenchmarkEvaluator passed all dimensions including behavioral probes
     assert.equal(report.externalEvaluation.passed, true, `External eval failed: ${JSON.stringify(report.externalEvaluation)}`);
+    assert.equal(report.externalEvaluation.classification, 'PRODUCTION_GENERATION_PASS');
     assert.equal(report.externalEvaluation.externalTestExitCode, 0);
     assert.equal(report.externalEvaluation.eventChainValid, true);
-    assert.equal(report.externalEvaluation.totalScore, 100, `Expected 100/100 score, got ${report.externalEvaluation.totalScore}: ${JSON.stringify(report.externalEvaluation.dimensions)}`);
+    assert.ok(report.externalEvaluation.layers.layer2_functional_behavioral.score >= 35, 'Expected Layer 2 behavioral acceptance >= 35');
+    assert.equal(report.externalEvaluation.totalScore, 100, `Expected 100/100 score, got ${report.externalEvaluation.totalScore}: ${JSON.stringify(report.externalEvaluation.notes)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

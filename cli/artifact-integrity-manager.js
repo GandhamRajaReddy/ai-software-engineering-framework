@@ -107,6 +107,9 @@ function validatePathContainment(relPath, projectDir) {
  * Safely writes a file to disk ensuring root containment and recording integrity metadata
  */
 function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metadata = {}) {
+  if (typeof metadata.leaseGuard === 'function') {
+    metadata.leaseGuard();
+  }
   const { relativePath, absolutePath } = validatePathContainment(relPath, projectDir);
 
   // Optimistic concurrency guard: if expectedBaseHashes is provided, verify disk state didn't diverge

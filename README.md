@@ -136,7 +136,7 @@ node bin/asef.js pipeline start --problem "Build a privacy-first URL shortener" 
 node bin/asef.js pipeline status
 node bin/asef.js pipeline advance
 node bin/asef.js pipeline pause
-node bin/asef.js pipeline approve <approvalId>
+node bin/asef.js pipeline approve <approvalId> [--approver <operator>] [--token <hmac>]
 node bin/asef.js pipeline resume
 node bin/asef.js pipeline rollback 2
 ```

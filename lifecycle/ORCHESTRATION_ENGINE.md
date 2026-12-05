@@ -2,7 +2,7 @@
 
 > **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
 > **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
-> **Status:** Active & Production Hardened (66 Automated Framework Tests Passing)
+> **Status:** Active & Production Hardened (72 Automated Framework Tests Passing)
 
 The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into one coherent, automated, and tamper-proof development lifecycle.
 
@@ -115,15 +115,15 @@ node bin/asef.js pipeline rollback 2
 node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging --backend direct-llm
 node bin/asef.js benchmark --suite all
 ```
-- Runs the modular `engine/` control plane (`persistence/`, `planning/`, `registries/`, `governance/`, `runtime/`, `verification/`, `deployment/`, `observability/`) with hash-chained event logs (`.asef/events.jsonl`), bounded DAG workers, dual-control verification (`author !== verifier`), and real HTTP health probes.
+- Runs the modular `engine/` control plane (`persistence/`, `planning/`, `registries/`, `governance/`, `runtime/`, `verification/`, `deployment/`, `observability/`) with file-locked `JsonFilePersistenceAdapter` (plus `PostgresPersistenceAdapter`), monotonic lease fencing tokens, stale-verification hash invalidation on resume, deny-by-default tool authorization, verified rollback snapshots, and a 3-layer behavioral `ExternalBenchmarkEvaluator` classifying runs strictly as `PRODUCTION_GENERATION_PASS`, `SIMULATION_PASS`, or `FAILED`.
 
 ### 6. Checkpoint Pause, Approval & Resume
 ```bash
 node bin/asef.js pipeline pause
-node bin/asef.js pipeline approve <approvalId>
+node bin/asef.js pipeline approve <approvalId> [--approver <operator>] [--token <hmac>]
 node bin/asef.js pipeline resume
 ```
-- Safely checkpoints in-flight state at `PAUSED` or `BLOCKED` (such as risk-gated production deployments or schema migrations), records operator sign-off in `.asef/approvals.json`, and resumes cleanly with idempotent task replay.
+- Safely checkpoints in-flight state at `PAUSED` or `BLOCKED`, enforces separation-of-duties (`author !== verifier !== approver`) plus optional HMAC-SHA256 operator tokens (`ASEF_APPROVAL_SECRET`) with expiry scoping in `.asef/approvals.json`, and reconciles crashed snapshots directly from `.asef/events.jsonl` before resuming.
 
 ---
 

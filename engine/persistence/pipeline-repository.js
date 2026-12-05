@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { STAGES } = require('../../cli/stages-config');
 const { SchemaValidator } = require('../../cli/schema-validator');
+const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
 
 const PIPELINE_STATES = {
   CREATED: 'CREATED',
@@ -51,7 +52,7 @@ const PIPELINE_TRANSITIONS = {
     PIPELINE_STATES.FAILED
   ],
   [PIPELINE_STATES.VERIFIED]: [PIPELINE_STATES.PACKAGING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
-  [PIPELINE_STATES.PACKAGING]: [PIPELINE_STATES.STAGING_DEPLOYMENT, PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.PACKAGING]: [PIPELINE_STATES.STAGING_DEPLOYMENT, PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
   [PIPELINE_STATES.STAGING_DEPLOYMENT]: [PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
   [PIPELINE_STATES.SMOKE_TESTING]: [PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
   [PIPELINE_STATES.RELEASE_APPROVAL]: [PIPELINE_STATES.COMPLETED, PIPELINE_STATES.PACKAGING, PIPELINE_STATES.BLOCKED, PIPELINE_STATES.FAILED],
@@ -67,6 +68,7 @@ class PipelineRepository {
     this.stateFile = path.join(this.stateDir, 'pipeline-state.json');
     this.activePipelineMd = path.join(this.projectDir, 'ACTIVE_PIPELINE.md');
     this.schemaValidator = options.schemaValidator || new SchemaValidator();
+    this.adapter = options.adapter || new JsonFilePersistenceAdapter(this.projectDir);
   }
 
   ensureDir() {
@@ -156,64 +158,126 @@ class PipelineRepository {
   }
 
   /**
-   * Atomically persists snapshot via temp file + rename
+   * Atomically persists snapshot via lock + fsync + temp-rename
    */
   save(state) {
-    this.ensureDir();
-    state.updatedAt = new Date().toISOString();
+    return this.adapter.withLock(() => {
+      this.ensureDir();
+      state.updatedAt = new Date().toISOString();
 
-    const validation = this.schemaValidator.validate(state, 'pipeline_state_schema.json');
-    if (!validation.valid) {
-      throw new Error(`[PipelineRepository] Invalid pipeline state: ${validation.errors.join('; ')}`);
-    }
+      const validation = this.schemaValidator.validate(state, 'pipeline_state_schema.json');
+      if (!validation.valid) {
+        throw new Error(`[PipelineRepository] Invalid pipeline state: ${validation.errors.join('; ')}`);
+      }
 
-    const tmpFile = `${this.stateFile}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
-    fs.renameSync(tmpFile, this.stateFile);
-
-    this.renderActivePipelineMarkdown(state);
-    return state;
+      this.adapter.writeJsonAtomic(this.stateFile, state);
+      this.renderActivePipelineMarkdown(state);
+      return state;
+    });
   }
 
   /**
-   * Enforces explicit state machine transitions and records audit history
+   * Enforces explicit locked state machine transitions and records audit history
    */
   transitionState(targetState, meta = {}) {
-    const state = this.load();
-    const current = state.lifecycleState || PIPELINE_STATES.CREATED;
+    return this.adapter.withLock(() => {
+      const state = this.load();
+      const current = state.lifecycleState || PIPELINE_STATES.CREATED;
 
-    if (current === targetState) {
+      if (current === targetState) {
+        return state;
+      }
+
+      const allowed = PIPELINE_TRANSITIONS[current] || [];
+      if (!allowed.includes(targetState)) {
+        throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
+      }
+
+      if (targetState === PIPELINE_STATES.PAUSED) {
+        state.pausedFromState = current;
+      }
+
+      const now = new Date().toISOString();
+      state.lifecycleState = targetState;
+      state.status = this._mapLegacyStatus(targetState);
+
+      if (!Array.isArray(state.stateTransitions)) {
+        state.stateTransitions = [];
+      }
+      state.stateTransitions.push({
+        from: current,
+        to: targetState,
+        timestamp: now,
+        reason: meta.reason || null
+      });
+
+      if (targetState === PIPELINE_STATES.REWORK_REQUIRED) {
+        state.reworkCount = (state.reworkCount || 0) + 1;
+      }
+
+      this.adapter.writeJsonAtomic(this.stateFile, state);
+      this.renderActivePipelineMarkdown(state);
       return state;
-    }
-
-    const allowed = PIPELINE_TRANSITIONS[current] || [];
-    if (!allowed.includes(targetState)) {
-      throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
-    }
-
-    if (targetState === PIPELINE_STATES.PAUSED) {
-      state.pausedFromState = current;
-    }
-
-    const now = new Date().toISOString();
-    state.lifecycleState = targetState;
-    state.status = this._mapLegacyStatus(targetState);
-
-    if (!Array.isArray(state.stateTransitions)) {
-      state.stateTransitions = [];
-    }
-    state.stateTransitions.push({
-      from: current,
-      to: targetState,
-      timestamp: now,
-      reason: meta.reason || null
     });
+  }
 
-    if (targetState === PIPELINE_STATES.REWORK_REQUIRED) {
-      state.reworkCount = (state.reworkCount || 0) + 1;
+  /**
+   * Reconciles snapshot state directly from authoritative EventStore stream after a mid-transaction crash
+   */
+  reconcileFromEvents(events = []) {
+    if (!Array.isArray(events) || events.length === 0) {
+      return { reconciled: false, state: this.load() };
     }
 
-    return this.save(state);
+    return this.adapter.withLock(() => {
+      const createdEvent = events.find(e => e.type === 'PIPELINE_CREATED');
+      const baseOpts = createdEvent && createdEvent.payload ? {
+        projectId: createdEvent.payload.projectId,
+        autonomyMode: createdEvent.payload.autonomyMode,
+        approvalPolicy: createdEvent.payload.approvalPolicy,
+        deploymentTarget: createdEvent.payload.deploymentTarget
+      } : {};
+
+      const state = fs.existsSync(this.stateFile) ? this.load(baseOpts) : this.createInitialState(baseOpts);
+      let modified = false;
+
+      // Find latest authoritative lifecycle state event
+      const stateEvents = events.filter(e => e.type && e.type.startsWith('STATE_'));
+      if (stateEvents.length > 0) {
+        const latestEv = stateEvents[stateEvents.length - 1];
+        if (latestEv.pipeline_state && latestEv.pipeline_state !== state.lifecycleState) {
+          state.lifecycleState = latestEv.pipeline_state;
+          state.status = this._mapLegacyStatus(latestEv.pipeline_state);
+          modified = true;
+        }
+      }
+
+      // Sync completed stages and verified hash from STAGE_HANDOFF events
+      for (const ev of events) {
+        if (ev.type === 'STAGE_HANDOFF' && typeof ev.stage_index === 'number') {
+          const idx = ev.stage_index;
+          if (state.stages[idx] && state.stages[idx].status !== 'COMPLETED') {
+            state.stages[idx].status = 'COMPLETED';
+            state.stages[idx].completedAt = ev.timestamp;
+            if (idx + 1 < STAGES.length && (state.currentStageIndex || 0) < idx + 1) {
+              state.currentStageIndex = idx + 1;
+            }
+            modified = true;
+          }
+          if (idx === 5 && ev.payload && ev.payload.source_tree_hash && !state.verifiedSourceTreeHash) {
+            state.verifiedSourceTreeHash = ev.payload.source_tree_hash;
+            modified = true;
+          }
+        }
+      }
+
+      if (modified) {
+        this.adapter.writeJsonAtomic(this.stateFile, state);
+        this.renderActivePipelineMarkdown(state);
+      }
+
+      return { reconciled: modified, state };
+    });
   }
 
   /**

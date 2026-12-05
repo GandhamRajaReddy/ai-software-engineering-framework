@@ -58,6 +58,7 @@ class AutonomousOrchestrator {
     const runOptions = {
       ...this.options,
       ...config,
+      projectId: config.projectId || this.options.projectId || state.projectId,
       problemStatement: config.problemStatement || state.problemStatement,
       autonomy: config.autonomy || state.autonomyMode || 'autonomous',
       approvalPolicy: config.approvalPolicy || state.approvalPolicy || 'risk-based',
@@ -66,19 +67,31 @@ class AutonomousOrchestrator {
     };
 
     if (state.lifecycleState === PIPELINE_STATES.PAUSED || state.lifecycleState === PIPELINE_STATES.BLOCKED || state.lifecycleState === PIPELINE_STATES.FAILED) {
-      // Transition back cleanly into an active stage state before resuming loop without bypassing verification
-      const stage5Verified = Boolean(state.stages && state.stages[5] && state.stages[5].status === 'COMPLETED');
-      const resumeState = (state.currentStageIndex >= 6 && stage5Verified)
+      // Transition back cleanly without bypassing hash-bound Stage 5 verification
+      let stage5Fresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
+      if (state.currentStageIndex >= 6 && !stage5Fresh) {
+        this.lifecycle.invalidateStaleVerification('Source tree mutated or verification evidence became stale prior to resume');
+        stage5Fresh = false;
+      }
+      const latestAfterInvalidate = this.lifecycle.getState();
+      const resumeState = (latestAfterInvalidate.currentStageIndex >= 6 && stage5Fresh)
         ? PIPELINE_STATES.PACKAGING
-        : (state.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED : (state.pausedFromState || PIPELINE_STATES.ANALYZING));
+        : (latestAfterInvalidate.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED : (latestAfterInvalidate.pausedFromState || PIPELINE_STATES.ANALYZING));
       this.lifecycle.transition(resumeState, `Resuming pipeline from ${state.lifecycleState} state`);
+    } else if (state.currentStageIndex >= 6 && !this.lifecycle.isVerificationFresh(runOptions.allowMockVerification)) {
+      this.lifecycle.invalidateStaleVerification('Source tree mutated after Stage 5 verification');
+      this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, 'Verification invalidated due to source modification', 5);
+      this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing verification after source change', 4);
     }
 
     return this._executeFromState(this.lifecycle.getState(), runOptions);
   }
 
   async _executeFromState(state, runOptions) {
-    const coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, runOptions);
+    const coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, {
+      ...runOptions,
+      projectId: runOptions.projectId || state.projectId
+    });
     const problemStatement = runOptions.problemStatement || state.problemStatement || 'Build production service';
 
     let architecturePlan = null;
@@ -117,7 +130,8 @@ class AutonomousOrchestrator {
 
       // 4 & 5. Implementation + Dual-Control Independent Verification (with Rework Loop)
       let implRes = { success: true };
-      if (this.lifecycle.getState().currentStageIndex <= 5) {
+      const verificationFresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
+      if (this.lifecycle.getState().currentStageIndex <= 5 || !verificationFresh) {
         implRes = await coordinator.runImplementationAndVerification(
           problemStatement,
           architecturePlan,
@@ -200,9 +214,10 @@ class AutonomousOrchestrator {
     return this.lifecycle.transition(PIPELINE_STATES.PAUSED, reason);
   }
 
-  approve(approvalId, approved = true, approver = 'human-operator', comment = '') {
-    const coord = new ExecutionCoordinator(this.projectDir, this.lifecycle, this.options);
-    return coord.approvalManager.resolveApproval(approvalId, approved, approver, comment);
+  approve(approvalId, approved = true, approver = '', comment = '', authOptions = {}) {
+    const state = this.lifecycle.getState();
+    const coord = new ExecutionCoordinator(this.projectDir, this.lifecycle, { ...this.options, projectId: state.projectId });
+    return coord.approvalManager.resolveApproval(approvalId, approved, approver, comment, authOptions);
   }
 
   getStatus() {

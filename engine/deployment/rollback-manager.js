@@ -1,19 +1,25 @@
 /**
  * Deployment Rollback & Snapshot Manager
- * Persists deployment records validated against deployment_record_schema.json
- * and cleanly stops/rolls back containers or processes on failed smoke probes.
+ * Persists deployment records validated against deployment_record_schema.json,
+ * stores runnable healthy application snapshots for rollback restoration,
+ * and tears down failed containers or processes cleanly.
  */
 
 const fs = require('fs');
 const path = require('path');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { SchemaValidator } = require('../../cli/schema-validator');
+const { JsonFilePersistenceAdapter } = require('../persistence/persistence-adapter');
+
+const SNAPSHOT_SKIP_DIRS = new Set(['.git', 'node_modules', '.asef', '__pycache__', '.venv', '.data']);
 
 class RollbackManager {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.recordsFile = path.join(this.projectDir, '.asef', 'deployments.json');
+    this.snapshotsDir = path.join(this.projectDir, '.asef', 'snapshots');
     this.schemaValidator = options.schemaValidator || new SchemaValidator();
+    this.adapter = options.adapter || new JsonFilePersistenceAdapter(this.projectDir);
   }
 
   loadRecords() {
@@ -30,13 +36,43 @@ class RollbackManager {
     if (!validation.valid) {
       throw new Error(`[RollbackManager] Invalid deployment record: ${validation.errors.join('; ')}`);
     }
-    const existing = this.loadRecords();
-    existing.push(record);
-    fs.mkdirSync(path.dirname(this.recordsFile), { recursive: true });
-    const tmp = `${this.recordsFile}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(existing, null, 2), 'utf8');
-    fs.renameSync(tmp, this.recordsFile);
-    return record;
+    return this.adapter.withLock(() => {
+      const existing = this.loadRecords();
+      existing.push(record);
+      this.adapter.writeJsonAtomic(this.recordsFile, existing);
+      return record;
+    });
+  }
+
+  /**
+   * Captures a runnable snapshot of the current healthy application for future verified rollback
+   */
+  saveHealthySnapshot(deploymentId) {
+    const destDir = path.join(this.snapshotsDir, deploymentId);
+    fs.mkdirSync(destDir, { recursive: true });
+
+    const copyRecursive = (srcDir, targetDir) => {
+      for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        if (SNAPSHOT_SKIP_DIRS.has(entry.name)) continue;
+        const srcFull = path.join(srcDir, entry.name);
+        const dstFull = path.join(targetDir, entry.name);
+        if (entry.isDirectory()) {
+          fs.mkdirSync(dstFull, { recursive: true });
+          copyRecursive(srcFull, dstFull);
+        } else if (entry.isFile()) {
+          fs.copyFileSync(srcFull, dstFull);
+        }
+      }
+    };
+
+    copyRecursive(this.projectDir, destDir);
+    return destDir;
+  }
+
+  getHealthySnapshotDir(deploymentId) {
+    if (!deploymentId) return null;
+    const candidate = path.join(this.snapshotsDir, deploymentId);
+    return fs.existsSync(candidate) ? candidate : null;
   }
 
   async teardownContainer(containerName) {

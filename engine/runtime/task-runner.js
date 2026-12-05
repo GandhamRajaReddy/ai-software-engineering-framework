@@ -57,34 +57,51 @@ class TaskRunner {
     let lastResult = null;
     let lastDiagnostics = options.initialDiagnostics || null;
 
+    const workerId = options.workerId || null;
+    const fenceToken = options.fenceToken !== undefined ? options.fenceToken : null;
+
+    const assertActiveLease = () => {
+      if (this.taskRepository && workerId && fenceToken !== null && fenceToken !== undefined) {
+        const chk = this.taskRepository.verifyLease(task.id, workerId, fenceToken);
+        if (!chk.valid) {
+          throw new Error(`[Stale Worker Rejected] ${chk.reason}`);
+        }
+      }
+    };
+
     while (retryCount <= this.maxRetries) {
       const startTime = Date.now();
       const targetFiles = task.targetFiles || task.target_files || [];
       const baselines = this.taskRepository ? this.taskRepository.captureFileBaselines(targetFiles) : null;
 
-      this._emit('TASK_STARTED', task, stageIndex, { attempt: retryCount + 1, idempotencyKey });
-      if (this.taskRepository) {
-        this.taskRepository.upsertTask({
-          id: task.id,
-          title: task.name || task.title,
-          assignedAgent: task.assignedAgent,
-          status: TASK_STATES.RUNNING,
-          idempotencyKey,
-          retryCount,
-          targetFiles
-        });
-      }
-
       try {
+        assertActiveLease();
+        this._emit('TASK_STARTED', task, stageIndex, { attempt: retryCount + 1, idempotencyKey, workerId, fenceToken });
+        if (this.taskRepository) {
+          this.taskRepository.upsertTaskWithFence({
+            id: task.id,
+            title: task.name || task.title,
+            assignedAgent: task.assignedAgent,
+            status: TASK_STATES.RUNNING,
+            idempotencyKey,
+            retryCount,
+            targetFiles
+          }, { workerId, fenceToken });
+        }
+
         // Check deadline / cancellation
         if (options.abortSignal && options.abortSignal.aborted) {
           throw new Error('Task aborted via cancellation signal');
         }
+        assertActiveLease();
 
         const output = await executeFn(task, {
           attempt: retryCount + 1,
           reworkDiagnostics: lastDiagnostics,
-          expectedBaseHashes: baselines
+          expectedBaseHashes: baselines,
+          workerId,
+          fenceToken,
+          leaseGuard: assertActiveLease
         });
 
         if (!output || output.success === false) {
@@ -118,19 +135,20 @@ class TaskRunner {
           throw new Error(reason);
         }
 
-        // Verified -> Completed
+        // Verified -> Assert lease still valid with matching fenceToken before settling COMPLETED
+        assertActiveLease();
         const durationMs = Date.now() - startTime;
         const provenanceHash = crypto.createHash('sha256').update(JSON.stringify(output.collectedFiles || output)).digest('hex');
 
         if (this.taskRepository) {
-          this.taskRepository.upsertTask({
+          this.taskRepository.upsertTaskWithFence({
             id: task.id,
             status: TASK_STATES.COMPLETED,
             idempotencyKey,
             retryCount,
             provenanceHash,
             completedAt: new Date().toISOString()
-          });
+          }, { workerId, fenceToken });
         }
 
         this._emit('TASK_COMPLETED', task, stageIndex, { durationMs, provenanceHash, attempt: retryCount + 1 });
@@ -151,6 +169,20 @@ class TaskRunner {
       } catch (err) {
         lastError = err.message;
         lastDiagnostics = lastDiagnostics || lastError;
+
+        // Immediately fail stale/fenced workers without mutating repository or retrying under invalid lease
+        if (/Stale Worker Rejected|Fencing Violation/i.test(lastError)) {
+          this._emit('TASK_FENCE_REJECTED', task, stageIndex, { error: lastError, workerId, fenceToken });
+          return {
+            taskId: task.id,
+            assignedAgent: task.assignedAgent,
+            status: TASK_STATES.FAILED,
+            success: false,
+            retries: retryCount,
+            error: lastError,
+            result: lastResult
+          };
+        }
 
         if (retryCount < this.maxRetries) {
           retryCount++;

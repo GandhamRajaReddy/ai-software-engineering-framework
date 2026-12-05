@@ -1,7 +1,8 @@
 /**
- * Capability-Scoped Tool Registry
- * Governs all filesystem, sandbox command, security scan, Docker, and signing calls.
- * Rejects unauthorized agent-tool combinations and emits provenance events.
+ * Capability-Scoped Deny-By-Default Tool Registry
+ * Enforces: valid registered agent identity, explicit KNOWN_TOOLS allowlist,
+ * agent allowed_tools grants, RiskClassifier + PermissionPolicy checks,
+ * project root containment, active worker lease/fence validation, and EventStore logging.
  */
 
 const fs = require('fs');
@@ -9,6 +10,19 @@ const path = require('path');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { writeArtifactSafely, validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { scanDirectory } = require('../../cli/skillspector-scanner');
+
+const KNOWN_TOOLS = new Set([
+  'read_file',
+  'list_files',
+  'write_artifact',
+  'run_tests',
+  'scan_security',
+  'http_probe',
+  'verify_grounding',
+  'docker_build',
+  'docker_run',
+  'sign_manifest'
+]);
 
 class ToolRegistry {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -19,13 +33,24 @@ class ToolRegistry {
   }
 
   /**
-   * Authorizes whether a specific agent is allowed to invoke a named tool
+   * Authorizes whether a specific registered agent is allowed to invoke a known tool
    */
   authorize(agentId, toolName, operationContext = {}) {
-    if (this.agentRegistry && agentId) {
+    if (!toolName || !KNOWN_TOOLS.has(toolName)) {
+      throw new Error(`[ToolRegistry BLOCKED] Unknown tool "${toolName}" rejected by deny-by-default policy.`);
+    }
+
+    if (!agentId || typeof agentId !== 'string') {
+      throw new Error(`[ToolRegistry BLOCKED] Valid registered agent identity is required for tool "${toolName}".`);
+    }
+
+    if (this.agentRegistry) {
       const agent = this.agentRegistry.getAgent(agentId);
-      if (agent && Array.isArray(agent.allowed_tools) && !agent.allowed_tools.includes(toolName)) {
-        throw new Error(`[ToolRegistry BLOCKED] Agent "${agent.agent_id}" is not authorized to invoke tool "${toolName}". Allowed: [${agent.allowed_tools.join(', ')}]`);
+      if (!agent) {
+        throw new Error(`[ToolRegistry BLOCKED] Unregistered agent identity "${agentId}" rejected.`);
+      }
+      if (!Array.isArray(agent.allowed_tools) || !agent.allowed_tools.includes(toolName)) {
+        throw new Error(`[ToolRegistry BLOCKED] Agent "${agent.agent_id}" is not authorized to invoke tool "${toolName}". Allowed: [${(agent.allowed_tools || []).join(', ')}]`);
       }
     }
 
@@ -48,7 +73,7 @@ class ToolRegistry {
         type: 'TOOL_INVOKED',
         pipelineState,
         stageIndex,
-        actor: agentId || 'system',
+        actor: agentId,
         payload: { tool: toolName, ...summary }
       });
     } catch (e) {
@@ -98,8 +123,9 @@ class ToolRegistry {
     this.authorize(agentId, 'write_artifact', { relPath, ...meta });
     const record = writeArtifactSafely(relPath, content, this.projectDir, {
       stageIndex: meta.stageIndex,
-      author: agentId || 'asef-agent',
-      expectedBaseHashes: meta.expectedBaseHashes
+      author: agentId,
+      expectedBaseHashes: meta.expectedBaseHashes,
+      leaseGuard: meta.leaseGuard
     });
     this._recordToolEvent(agentId, 'write_artifact', { relativePath: record.relativePath, sha256: record.sha256, bytes: record.bytes }, meta.pipelineState, meta.stageIndex);
     return record;
@@ -119,6 +145,10 @@ class ToolRegistry {
   scanSecurity(agentId, targetSubdir = '.', meta = {}) {
     this.authorize(agentId, 'scan_security', { targetSubdir });
     const fullTarget = path.resolve(this.projectDir, targetSubdir);
+    const rel = path.relative(this.projectDir, fullTarget);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Path traversal blocked scanning security target: ${targetSubdir}`);
+    }
     const res = scanDirectory(fullTarget, ['.js', '.ts', '.jsx', '.tsx', '.py', '.go', '.sh', '.md']);
     this._recordToolEvent(agentId, 'scan_security', {
       targetSubdir,
@@ -132,5 +162,6 @@ class ToolRegistry {
 }
 
 module.exports = {
-  ToolRegistry
+  ToolRegistry,
+  KNOWN_TOOLS
 };

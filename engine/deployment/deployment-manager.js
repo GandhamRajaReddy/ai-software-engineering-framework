@@ -101,7 +101,8 @@ class DeploymentManager {
     port = 0,
     healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
     keepRunning = false,
-    dryRun = false
+    dryRun = false,
+    autoRollback = true
   } = {}) {
     const sourceTreeHash = computeSourceTreeHash(this.projectDir);
     const previousHealthy = this.rollbackManager.getLastHealthyDeployment();
@@ -209,6 +210,15 @@ class DeploymentManager {
         await this.rollbackManager.teardownContainer(containerName);
       }
 
+      if (allProbesPassed) {
+        this.rollbackManager.saveHealthySnapshot(deploymentId);
+      }
+
+      let rollbackVerification = null;
+      if (!allProbesPassed && previousHealthy && autoRollback !== false) {
+        rollbackVerification = await this.rollbackToPreviousHealthy({ target, healthPaths });
+      }
+
       const record = {
         deployment_id: deploymentId,
         target,
@@ -220,6 +230,7 @@ class DeploymentManager {
         url: `http://127.0.0.1:${hostPort}`,
         health_check: { passed: allProbesPassed, endpoints },
         rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
+        rollback_verification: rollbackVerification,
         timestamp: new Date().toISOString()
       };
       this.rollbackManager.recordDeployment(record);
@@ -228,6 +239,7 @@ class DeploymentManager {
         success: allProbesPassed,
         stage: 'SMOKE_TESTING',
         reason: allProbesPassed ? null : 'Staging container failed HTTP health probe.',
+        rollbackVerification,
         record
       };
     }
@@ -241,16 +253,93 @@ class DeploymentManager {
       healthPaths,
       sourceTreeHash,
       previousHealthy,
-      keepRunning
+      keepRunning,
+      autoRollback
     });
   }
 
-  async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning }) {
-    const pkgPath = path.join(this.projectDir, 'package.json');
-    const reqTxtPath = path.join(this.projectDir, 'requirements.txt');
+  /**
+   * Restores the previous HEALTHY deployment snapshot/container and runs live HTTP probes to verify recovery
+   */
+  async rollbackToPreviousHealthy({ target = 'staging', port = 0, healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'], keepRunning = false } = {}) {
+    const prev = this.rollbackManager.getLastHealthyDeployment();
+    if (!prev) {
+      return {
+        attempted: false,
+        restored: false,
+        healthPassed: false,
+        reason: 'No prior HEALTHY deployment found to roll back to.'
+      };
+    }
+
+    const dockerReady = await this.isDockerDaemonAvailable();
+    if (dockerReady && prev.mode === 'docker-container' && prev.image_digest) {
+      const hostPort = port || await DeploymentManager.findFreePort();
+      const containerName = `asef-rollback-${Date.now()}`;
+      const containerPort = this.parseDockerfilePort();
+      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-rollback-secret-32chars ${prev.image_digest}`;
+      const runRes = await executeInSandbox(runCmd, { projectDir: this.projectDir, timeoutMs: 30000 });
+      let healthPassed = false;
+      const endpoints = [];
+      if (runRes.passed) {
+        await new Promise(r => setTimeout(r, 300));
+        for (const hp of healthPaths) {
+          const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, { timeoutMs: 4000, intervalMs: 250 });
+          endpoints.push(probe);
+          if (probe.passed) {
+            healthPassed = true;
+            break;
+          }
+        }
+        if (!keepRunning) {
+          await this.rollbackManager.teardownContainer(containerName);
+        }
+      }
+      return {
+        attempted: true,
+        restored: runRes.passed && healthPassed,
+        restoredDeploymentId: prev.deployment_id,
+        mode: 'docker-container',
+        healthPassed,
+        endpoints
+      };
+    }
+
+    const snapshotDir = this.rollbackManager.getHealthySnapshotDir(prev.deployment_id);
+    if (!snapshotDir) {
+      return {
+        attempted: true,
+        restored: false,
+        restoredDeploymentId: prev.deployment_id,
+        healthPassed: false,
+        reason: `Healthy snapshot directory missing for ${prev.deployment_id}`
+      };
+    }
+
+    const freePort = port || await DeploymentManager.findFreePort();
+    const smoke = await this._runLocalSmokeInDir(snapshotDir, {
+      port: freePort,
+      healthPaths,
+      keepRunning
+    });
+    return {
+      attempted: true,
+      restored: smoke.anyPassed,
+      restoredDeploymentId: prev.deployment_id,
+      mode: 'local-process-sandbox',
+      snapshotDir,
+      healthPassed: smoke.anyPassed,
+      endpoints: smoke.endpoints,
+      reason: smoke.anyPassed ? null : smoke.errorReason
+    };
+  }
+
+  async _runLocalSmokeInDir(workDir, { port, healthPaths, keepRunning }) {
+    const pkgPath = path.join(workDir, 'package.json');
+    const reqTxtPath = path.join(workDir, 'requirements.txt');
     let entryFile = null;
     for (const cand of ['server.js', 'src/server.js', 'src/index.js', 'index.js', 'app.js']) {
-      if (fs.existsSync(path.join(this.projectDir, cand))) {
+      if (fs.existsSync(path.join(workDir, cand))) {
         entryFile = cand;
         break;
       }
@@ -259,7 +348,7 @@ class DeploymentManager {
     let pythonEntry = null;
     if (!entryFile) {
       for (const cand of ['app/main.py', 'main.py', 'app.py']) {
-        if (fs.existsSync(path.join(this.projectDir, cand))) {
+        if (fs.existsSync(path.join(workDir, cand))) {
           pythonEntry = cand;
           break;
         }
@@ -267,29 +356,11 @@ class DeploymentManager {
     }
 
     if (!entryFile && !pythonEntry && !fs.existsSync(pkgPath) && !fs.existsSync(reqTxtPath)) {
-      const record = {
-        deployment_id: deploymentId,
-        target,
-        mode: 'local-process-sandbox',
-        status: 'DEPLOYED',
-        source_tree_hash: sourceTreeHash,
-        image_digest: null,
-        container_id: null,
-        url: null,
-        health_check: { passed: true, endpoints: [], note: 'Static/non-HTTP package validated' },
-        rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
-        timestamp: new Date().toISOString()
-      };
-      this.rollbackManager.recordDeployment(record);
-      return { success: true, record };
+      return { staticOnly: true, anyPassed: true, endpoints: [], pid: null, processExitedEarly: false, errorReason: null };
     }
 
     if (!entryFile && !pythonEntry) {
-      return {
-        success: false,
-        stage: 'STAGING_DEPLOYMENT',
-        reason: 'Docker daemon unavailable and no local server entrypoint found to smoke test.'
-      };
+      return { staticOnly: false, anyPassed: false, endpoints: [], pid: null, processExitedEarly: true, errorReason: 'Docker daemon unavailable and no local server entrypoint found to smoke test.' };
     }
 
     const cleanEnv = sanitizeEnvironment({
@@ -305,7 +376,7 @@ class DeploymentManager {
       spawnCmd = process.platform === 'win32' ? 'python' : 'python3';
       const hasUvicornDep = fs.existsSync(reqTxtPath) && /uvicorn/i.test(fs.readFileSync(reqTxtPath, 'utf8'));
       const uvicornCheck = hasUvicornDep ? spawnSync(spawnCmd, ['-c', 'import uvicorn'], { encoding: 'utf8', shell: false }) : { status: 1 };
-      const mainText = fs.readFileSync(path.join(this.projectDir, pythonEntry), 'utf8');
+      const mainText = fs.readFileSync(path.join(workDir, pythonEntry), 'utf8');
       if (uvicornCheck.status === 0 && /FastAPI\s*\(/.test(mainText)) {
         const moduleTarget = pythonEntry.replace(/\.py$/, '').replace(/\//g, '.') + ':app';
         spawnArgs = ['-m', 'uvicorn', moduleTarget, '--host', '127.0.0.1', '--port', String(port)];
@@ -315,7 +386,7 @@ class DeploymentManager {
     }
 
     const child = spawn(spawnCmd, spawnArgs, {
-      cwd: this.projectDir,
+      cwd: workDir,
       env: cleanEnv,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -330,7 +401,6 @@ class DeploymentManager {
     child.on('exit', () => { processExitedEarly = true; });
 
     try {
-      // Allow brief startup window before probing
       await new Promise(r => setTimeout(r, 250));
       for (const hp of healthPaths) {
         if (processExitedEarly) break;
@@ -350,26 +420,68 @@ class DeploymentManager {
       }
     }
 
+    return {
+      staticOnly: false,
+      anyPassed,
+      endpoints,
+      pid: child.pid,
+      processExitedEarly,
+      errorReason: anyPassed ? null : `Local process sandbox failed HTTP health probes on port ${port}${stderrOutput ? `: ${stderrOutput.slice(0, 300)}` : ''}`
+    };
+  }
+
+  async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning, autoRollback = true }) {
+    const runRes = await this._runLocalSmokeInDir(this.projectDir, { port, healthPaths, keepRunning });
+
+    if (runRes.staticOnly) {
+      const record = {
+        deployment_id: deploymentId,
+        target,
+        mode: 'local-process-sandbox',
+        status: 'DEPLOYED',
+        source_tree_hash: sourceTreeHash,
+        image_digest: null,
+        container_id: null,
+        url: null,
+        health_check: { passed: true, endpoints: [], note: 'Static/non-HTTP package validated' },
+        rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
+        timestamp: new Date().toISOString()
+      };
+      this.rollbackManager.recordDeployment(record);
+      return { success: true, record };
+    }
+
+    if (runRes.anyPassed) {
+      this.rollbackManager.saveHealthySnapshot(deploymentId);
+    }
+
+    let rollbackVerification = null;
+    if (!runRes.anyPassed && previousHealthy && autoRollback) {
+      rollbackVerification = await this.rollbackToPreviousHealthy({ target, healthPaths });
+    }
+
     const record = {
       deployment_id: deploymentId,
       target,
       mode: 'local-process-sandbox',
-      status: anyPassed ? 'HEALTHY' : 'FAILED',
+      status: runRes.anyPassed ? 'HEALTHY' : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'),
       source_tree_hash: sourceTreeHash,
       image_digest: null,
-      container_id: `pid-${child.pid}`,
-      url: `http://127.0.0.1:${port}`,
-      health_check: { passed: anyPassed, endpoints, earlyExit: processExitedEarly },
+      container_id: runRes.pid ? `pid-${runRes.pid}` : null,
+      url: runRes.pid ? `http://127.0.0.1:${port}` : null,
+      health_check: { passed: runRes.anyPassed, endpoints: runRes.endpoints, earlyExit: runRes.processExitedEarly },
       rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
+      rollback_verification: rollbackVerification,
       timestamp: new Date().toISOString()
     };
 
     this.rollbackManager.recordDeployment(record);
 
     return {
-      success: anyPassed,
+      success: runRes.anyPassed,
       stage: 'SMOKE_TESTING',
-      reason: anyPassed ? null : `Local process sandbox failed HTTP health probes on port ${port}${stderrOutput ? `: ${stderrOutput.slice(0, 300)}` : ''}`,
+      reason: runRes.anyPassed ? null : runRes.errorReason,
+      rollbackVerification,
       record
     };
   }

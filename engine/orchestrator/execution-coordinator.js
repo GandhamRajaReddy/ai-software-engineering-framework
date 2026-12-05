@@ -45,16 +45,21 @@ class ExecutionCoordinator {
     this.lifecycle = lifecycleController;
     this.options = options;
 
-    this.taskRepo = new TaskRepository(this.projectDir);
+    this.taskRepo = new TaskRepository(this.projectDir, { adapter: this.lifecycle.adapter });
     this.agentRegistry = new AgentRegistry();
     this.skillRegistry = new EngineSkillRegistry();
     this.templateRegistry = new TemplateRegistry();
     this.providerRegistry = new ProviderRegistry();
     this.approvalManager = new ApprovalManager(this.projectDir, {
+      projectId: options.projectId || null,
       autonomyMode: options.autonomy || 'autonomous',
       approvalPolicy: options.approvalPolicy || 'risk-based',
       preApprovedOperations: options.preApprovedOperations || [],
-      onApprovalRequired: options.onApprovalRequired || null
+      onApprovalRequired: options.onApprovalRequired || null,
+      approvalSecret: options.approvalSecret || null,
+      requireAuthToken: Boolean(options.requireAuthToken),
+      eventStore: this.lifecycle.eventStore,
+      adapter: this.lifecycle.adapter
     });
     this.toolRegistry = new ToolRegistry(this.projectDir, {
       agentRegistry: this.agentRegistry,
@@ -522,7 +527,7 @@ class ExecutionCoordinator {
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         const batch = batches[bIdx];
-        const batchResults = await workerPool.executeBatch(batch, async (task) => {
+        const batchResults = await workerPool.executeBatch(batch, async (task, workerId, leaseCtx) => {
           return taskRunner.runTask(task, async (tk, runCtx) => {
             authorAgents.add(tk.assignedAgent);
 
@@ -589,7 +594,8 @@ class ExecutionCoordinator {
                 stageIndex: 4,
                 author: tk.assignedAgent,
                 expectedBaseHashes: runCtx.expectedBaseHashes,
-                forbiddenPaths
+                forbiddenPaths,
+                leaseGuard: runCtx.leaseGuard
               });
             }
 
@@ -601,7 +607,8 @@ class ExecutionCoordinator {
                   const defaultStub = this._buildNonPlaceholderDefaultArtifact(rel, architecturePlan);
                   const written = this.toolRegistry.writeArtifact(tk.assignedAgent, rel, defaultStub, {
                     stageIndex: 4,
-                    expectedBaseHashes: runCtx.expectedBaseHashes
+                    expectedBaseHashes: runCtx.expectedBaseHashes,
+                    leaseGuard: runCtx.leaseGuard
                   });
                   collected.push(written);
                 } else {
@@ -621,7 +628,9 @@ class ExecutionCoordinator {
           }, {
             abortSignal: abortController ? abortController.signal : null,
             forceRecompute: attemptCycle > 0,
-            initialDiagnostics: reworkDiagnostics
+            initialDiagnostics: reworkDiagnostics,
+            workerId,
+            fenceToken: leaseCtx ? leaseCtx.fenceToken : null
           });
         }, { abortSignal: abortController ? abortController.signal : null });
 
@@ -715,6 +724,9 @@ class ExecutionCoordinator {
           `- High: ${verifyResult.checks.security.high}\n`;
 
         fs.writeFileSync(path.join(this.projectDir, '05_verification_report.md'), reportMd, 'utf8');
+        const verifiedState = this.lifecycle.getState();
+        verifiedState.verifiedSourceTreeHash = verifyResult.sourceTreeHash;
+        this.lifecycle.saveState(verifiedState);
         this.lifecycle.markStageCompleted(4, Array.from(allCollectedFiles));
         this.lifecycle.markStageCompleted(5, ['05_verification_report.md']);
         this.lifecycle.transition(PIPELINE_STATES.VERIFIED, 'Independent verification passed with cryptographic evidence', 5);
@@ -965,6 +977,37 @@ class ExecutionCoordinator {
     }
     if (clean === '.env.example') {
       return `PORT=3000\nNODE_ENV=development\nJWT_SECRET=replace-with-32-char-secret-key\n`;
+    }
+    if (clean === 'src/db/store.js' || clean === 'src/store.js') {
+      return [
+        `const fs = require('fs');`,
+        `const path = require('path');`,
+        `const STORE_FILE = path.join(__dirname, '..', '..', '.data', 'tenant-store.json');`,
+        `function _read() { try { return JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch (e) { return { endpoints: [] }; } }`,
+        `function _write(data) { fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true }); fs.writeFileSync(STORE_FILE, JSON.stringify(data, null, 2), 'utf8'); }`,
+        `function saveEndpoint(tenantId, url, secret) { const d = _read(); d.endpoints.push({ tenantId, url, secret }); _write(d); }`,
+        `function getTenantEndpoints(tenantId) { return _read().endpoints.filter(e => e.tenantId === tenantId); }`,
+        `module.exports = { saveEndpoint, getTenantEndpoints };\n`
+      ].join('\n');
+    }
+    if (clean === 'src/auth.js' || clean === 'src/security/auth.js') {
+      return `function verifyBearer(headerVal) { return typeof headerVal === 'string' && headerVal.startsWith('Bearer ') && headerVal.length > 10; }\nmodule.exports = { verifyBearer };\n`;
+    }
+    if (clean === 'src/queue.js') {
+      return [
+        `const fs = require('fs');`,
+        `const path = require('path');`,
+        `const crypto = require('crypto');`,
+        `const QUEUE_FILE = path.join(__dirname, '..', '.data', 'deliveries.json');`,
+        `function _readQ() { try { return JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')); } catch (e) { return []; } }`,
+        `function _writeQ(items) { fs.mkdirSync(path.dirname(QUEUE_FILE), { recursive: true }); fs.writeFileSync(QUEUE_FILE, JSON.stringify(items, null, 2), 'utf8'); }`,
+        `function signPayload(secret, payload) { return 'sha256=' + crypto.createHmac('sha256', secret).update(JSON.stringify(payload)).digest('hex'); }`,
+        `function verifySignature(secret, payload, signature) { const expected = signPayload(secret, payload); const a = Buffer.from(String(signature)); const b = Buffer.from(expected); return a.length === b.length && crypto.timingSafeEqual(a, b); }`,
+        `function nextBackoffMs(attempt) { return 100 * Math.pow(2, attempt); }`,
+        `function recordDeliveryAttempt(tenantId, deliveryId, status, attempt = 1) { const q = _readQ().filter(x => x.deliveryId !== deliveryId); q.push({ tenantId, deliveryId, status, attempt, updatedAt: new Date().toISOString() }); _writeQ(q); }`,
+        `function getDeliveries(tenantId) { return _readQ().filter(x => x.tenantId === tenantId); }`,
+        `module.exports = { signPayload, verifySignature, nextBackoffMs, recordDeliveryAttempt, getDeliveries };\n`
+      ].join('\n');
     }
     if (clean === 'server.js' || clean === 'app.js') {
       return `const http = require('http');\nconst PORT = parseInt(process.env.PORT || '3000', 10);\nconst server = http.createServer((req, res) => {\n  if (req.url === '/healthz' || req.url === '/readyz') {\n    res.writeHead(200, { 'Content-Type': 'application/json' });\n    return res.end(JSON.stringify({ status: 'ok', ready: true }));\n  }\n  res.writeHead(200, { 'Content-Type': 'application/json' });\n  res.end(JSON.stringify({ service: 'asef-generated-app' }));\n});\nif (require.main === module) { server.listen(PORT, '0.0.0.0'); }\nmodule.exports = { server };\n`;

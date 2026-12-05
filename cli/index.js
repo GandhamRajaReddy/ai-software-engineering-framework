@@ -234,12 +234,14 @@ function handlePipeline(args = []) {
     case 'approve': {
       const approvalId = args[1];
       if (!approvalId) {
-        console.error('Error: Specify approval ID: asef pipeline approve <approvalId>');
+        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--approver <name>] [--token <hmac>]');
         process.exit(1);
       }
+      const approver = _getFlag(args, '--approver', process.env.ASEF_OPERATOR_ID || process.env.USER || process.env.USERNAME || 'authorized-operator');
+      const token = _getFlag(args, '--token', null);
       const orchestrator = new AutonomousOrchestrator(process.cwd());
-      const rec = orchestrator.approve(approvalId, true, 'cli-operator');
-      console.log(`\n✅ Approved request ${rec.id} (${rec.operation}). Run "asef pipeline resume" to continue.`);
+      const rec = orchestrator.approve(approvalId, true, approver, _getFlag(args, '--comment', ''), { token });
+      console.log(`\n✅ Approved request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef pipeline resume" to continue.`);
       return rec;
     }
 
@@ -498,16 +500,19 @@ async function handleBenchmark(args = []) {
         ephemeralSigningKey
       });
       reports.push(rep);
-      console.log(`   -> ${s}: ${rep.externalEvaluation.totalScore}/100 (${rep.externalEvaluation.passed ? 'PASSED' : 'FAILED'})`);
+      console.log(`   -> ${s}: ${rep.externalEvaluation.totalScore}/100 (${rep.externalEvaluation.classification || (rep.externalEvaluation.passed ? 'PASSED' : 'FAILED')})`);
     }
     const avgScore = Math.round(reports.reduce((acc, r) => acc + r.externalEvaluation.totalScore, 0) / reports.length);
     const allPassed = reports.every(r => r.externalEvaluation.passed);
-    console.log(`\n📊 Benchmark Suite Aggregate Score: ${avgScore}/100 | Overall Verdict: ${allPassed ? 'PASSED' : 'FAILED'}`);
+    const anySimulation = reports.some(r => r.externalEvaluation.isSimulation);
+    const aggVerdict = !allPassed ? 'FAILED' : (anySimulation ? 'SIMULATION_PASS' : 'PRODUCTION_GENERATION_PASS');
+    console.log(`\n📊 Benchmark Suite Aggregate Score: ${avgScore}/100 | Overall Verdict: ${aggVerdict}`);
     return {
       suite: 'all',
       averageScore: avgScore,
+      classification: aggVerdict,
       passed: allPassed,
-      externalEvaluation: { passed: allPassed, totalScore: avgScore },
+      externalEvaluation: { passed: allPassed, totalScore: avgScore, classification: aggVerdict },
       reports
     };
   }
@@ -523,11 +528,17 @@ async function handleBenchmark(args = []) {
     ephemeralSigningKey
   });
 
-  console.log(`\n📊 External Evaluator Score: ${report.externalEvaluation.totalScore}/100`);
+  const evalRes = report.externalEvaluation;
+  console.log(`\n📊 External Evaluator Score: ${evalRes.totalScore}/100`);
+  if (evalRes.layers) {
+    console.log(`   Layer 1 (Static & Security):      ${evalRes.layers.layer1_static_security.score}/${evalRes.layers.layer1_static_security.maxScore}`);
+    console.log(`   Layer 2 (Tests & Behavioral):     ${evalRes.layers.layer2_functional_behavioral.score}/${evalRes.layers.layer2_functional_behavioral.maxScore}`);
+    console.log(`   Layer 3 (Provenance & Deploy):    ${evalRes.layers.layer3_provenance_deployment.score}/${evalRes.layers.layer3_provenance_deployment.maxScore}`);
+  }
   console.log(`   Directory: ${report.targetDir}`);
-  console.log(`   Source Tree Hash: ${report.externalEvaluation.sourceTreeHash}`);
-  console.log(`   Event Chain Valid: ${report.externalEvaluation.eventChainValid} (${report.externalEvaluation.eventCount} events)`);
-  console.log(`   Verdict: ${report.externalEvaluation.passed ? 'PASSED' : 'FAILED'}`);
+  console.log(`   Source Tree Hash: ${evalRes.sourceTreeHash}`);
+  console.log(`   Event Chain Valid: ${evalRes.eventChainValid} (${evalRes.eventCount} events)`);
+  console.log(`   Verdict: ${evalRes.classification || (evalRes.passed ? 'PASSED' : 'FAILED')}${evalRes.isSimulation ? ' (Mock/Simulated Harness - Not Live Production Generation Proof)' : ''}`);
   return report;
 }
 

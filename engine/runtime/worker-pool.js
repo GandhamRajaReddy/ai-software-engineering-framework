@@ -34,9 +34,10 @@ class WorkerPool {
         const currentIndex = nextIndex++;
         const task = tasks[currentIndex];
         let leaseAcquired = false;
+        let claim = null;
 
         if (this.taskRepository) {
-          const claim = this.taskRepository.claimLease(task.id, workerId, task.lease_ttl_ms || 300000);
+          claim = this.taskRepository.claimLease(task.id, workerId, task.lease_ttl_ms || 300000);
           if (!claim.acquired) {
             results[currentIndex] = {
               taskId: task.id,
@@ -48,11 +49,12 @@ class WorkerPool {
           leaseAcquired = true;
         }
 
+        const leaseCtx = claim ? { workerId, fenceToken: claim.fenceToken, lease: claim.lease } : { workerId, fenceToken: null };
         try {
-          results[currentIndex] = await handlerFn(task, workerId);
+          results[currentIndex] = await handlerFn(task, workerId, leaseCtx);
         } finally {
           if (this.taskRepository && leaseAcquired) {
-            this.taskRepository.releaseLease(task.id, workerId);
+            this.taskRepository.releaseLease(task.id, workerId, claim ? claim.fenceToken : null);
           }
         }
       }

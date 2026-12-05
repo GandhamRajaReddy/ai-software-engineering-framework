@@ -134,7 +134,9 @@ class TaskDagPlanner {
       description: 'Implement relational schema, tenant isolation boundaries, and persistence store.',
       assigned_agent: 'senior_builder',
       dependencies: ['TASK-001'],
-      target_files: isNode ? ['src/db/store.js', 'src/db/schema.sql'] : ['app/core/database.py', 'app/models/entities.py'],
+      target_files: isNode
+        ? (profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['src/db/store.js', 'src/db/schema.sql', 'src/queue.js'] : ['src/db/store.js', 'src/db/schema.sql'])
+        : ['app/core/database.py', 'app/models/entities.py'],
       required_inputs: ['02_tech_decision_record.md'],
       expected_artifacts: isNode ? ['src/db/store.js'] : ['app/core/database.py'],
       skills: ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering']

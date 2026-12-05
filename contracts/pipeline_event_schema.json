@@ -47,6 +47,9 @@
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
     },
+    "hmac_signature": {
+      "type": ["string", "null"]
+    },
     "payload": {
       "type": "object"
     }

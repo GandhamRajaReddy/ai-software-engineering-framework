@@ -1,19 +1,24 @@
 /**
  * Durable Task Repository
- * Persists task definitions, execution state, worker leases (with TTL recovery),
- * idempotency keys, and pre-write file SHA-256 baselines for conflict prevention.
+ * Persists task definitions, execution state, locked atomic worker leases with
+ * monotonic fencing tokens, TTL recovery, and SHA-256 file baselines.
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
 
 class TaskRepository {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.stateDir = path.join(this.projectDir, '.asef');
-    this.tasksFile = path.join(this.stateDir, options.filename || 'tasks.json');
+    this.tasksFilename = options.filename || 'tasks.json';
+    this.tasksFile = path.join(this.stateDir, this.tasksFilename);
     this.defaultLeaseTtlMs = options.defaultLeaseTtlMs || 300000; // 5 minutes
+    this.adapter = options.adapter || new JsonFilePersistenceAdapter(this.projectDir, {
+      tasksFilename: this.tasksFilename
+    });
   }
 
   ensureDir() {
@@ -36,26 +41,52 @@ class TaskRepository {
   saveAll(store) {
     this.ensureDir();
     store.updatedAt = new Date().toISOString();
-    const tmp = `${this.tasksFile}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, this.tasksFile);
+    this.adapter.writeJsonAtomic(this.tasksFile, store);
     return store;
   }
 
   upsertTask(taskRecord) {
-    const store = this.loadAll();
-    const existing = store.tasks[taskRecord.id] || {};
-    const merged = {
-      ...existing,
-      ...taskRecord,
-      updatedAt: new Date().toISOString()
-    };
-    // Strip unserializable functions
-    delete merged.execute;
-    delete merged.verify;
-    store.tasks[taskRecord.id] = merged;
-    this.saveAll(store);
-    return merged;
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const existing = store.tasks[taskRecord.id] || {};
+      const merged = {
+        ...existing,
+        ...taskRecord,
+        updatedAt: new Date().toISOString()
+      };
+      delete merged.execute;
+      delete merged.verify;
+      store.tasks[taskRecord.id] = merged;
+      this.saveAll(store);
+      return merged;
+    });
+  }
+
+  /**
+   * Atomically updates task state only if the caller still holds the valid lease & fencing token
+   */
+  upsertTaskWithFence(taskRecord, { workerId, fenceToken } = {}) {
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const existing = store.tasks[taskRecord.id];
+      if (workerId && fenceToken !== undefined && fenceToken !== null) {
+        const leaseCheck = this._checkLeaseObject(taskRecord.id, existing, workerId, fenceToken);
+        if (!leaseCheck.valid) {
+          throw new Error(`[Fencing Violation] ${leaseCheck.reason}`);
+        }
+      }
+
+      const merged = {
+        ...(existing || {}),
+        ...taskRecord,
+        updatedAt: new Date().toISOString()
+      };
+      delete merged.execute;
+      delete merged.verify;
+      store.tasks[taskRecord.id] = merged;
+      this.saveAll(store);
+      return merged;
+    });
   }
 
   getTask(taskId) {
@@ -63,89 +94,132 @@ class TaskRepository {
     return store.tasks[taskId] || null;
   }
 
-  /**
-   * Checks if task already succeeded under the exact idempotency key
-   */
   isIdempotentCompleted(taskId, idempotencyKey) {
     if (!idempotencyKey) return false;
     const task = this.getTask(taskId);
     return Boolean(task && task.status === 'COMPLETED' && task.idempotencyKey === idempotencyKey);
   }
 
-  /**
-   * Transactionally claims a task lease for a specific worker
-   */
-  claimLease(taskId, workerId, leaseTtlMs = this.defaultLeaseTtlMs) {
-    const store = this.loadAll();
-    const task = store.tasks[taskId] || { id: taskId, status: 'READY' };
-    const now = Date.now();
-
-    if (task.lease && task.lease.owner !== workerId && task.lease.expiresAtMs > now) {
+  _checkLeaseObject(taskId, task, workerId, fenceToken) {
+    if (!task || !task.lease) {
+      return { valid: false, reason: `No active lease for task "${taskId}" (worker "${workerId}" rejected)` };
+    }
+    if (task.lease.owner !== workerId) {
       return {
-        acquired: false,
-        reason: `Task "${taskId}" currently leased by worker "${task.lease.owner}" until ${new Date(task.lease.expiresAtMs).toISOString()}`
+        valid: false,
+        reason: `Task "${taskId}" lease owned by "${task.lease.owner}", not "${workerId}"`
       };
     }
-
-    task.lease = {
-      owner: workerId,
-      acquiredAt: new Date(now).toISOString(),
-      expiresAtMs: now + leaseTtlMs,
-      expiresAt: new Date(now + leaseTtlMs).toISOString()
-    };
-    task.updatedAt = new Date(now).toISOString();
-    store.tasks[taskId] = task;
-    this.saveAll(store);
-
-    return { acquired: true, lease: task.lease };
+    if (fenceToken !== undefined && fenceToken !== null && task.lease.fenceToken !== fenceToken) {
+      return {
+        valid: false,
+        reason: `Stale fenceToken ${fenceToken} for task "${taskId}" (current token is ${task.lease.fenceToken})`
+      };
+    }
+    if (task.lease.expiresAtMs <= Date.now()) {
+      return {
+        valid: false,
+        reason: `Worker "${workerId}" lease on task "${taskId}" expired at ${new Date(task.lease.expiresAtMs).toISOString()}`
+      };
+    }
+    return { valid: true, lease: task.lease };
   }
 
   /**
-   * Releases an active lease upon task settlement
+   * Verifies that a worker still holds a valid non-expired lease with matching fencing token
    */
-  releaseLease(taskId, workerId = null) {
-    const store = this.loadAll();
-    const task = store.tasks[taskId];
-    if (!task) return;
-    if (workerId && task.lease && task.lease.owner !== workerId) {
-      return;
-    }
-    task.lease = null;
-    task.updatedAt = new Date().toISOString();
-    store.tasks[taskId] = task;
-    this.saveAll(store);
+  verifyLease(taskId, workerId, fenceToken) {
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      return this._checkLeaseObject(taskId, store.tasks[taskId], workerId, fenceToken);
+    });
+  }
+
+  /**
+   * Atomically claims a task lease with a monotonically increasing fencing token
+   */
+  claimLease(taskId, workerId, leaseTtlMs = this.defaultLeaseTtlMs) {
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const task = store.tasks[taskId] || { id: taskId, status: 'READY', fenceToken: 0 };
+      const now = Date.now();
+
+      if (task.lease && task.lease.owner !== workerId && task.lease.expiresAtMs > now) {
+        return {
+          acquired: false,
+          reason: `Task "${taskId}" currently leased by worker "${task.lease.owner}" until ${new Date(task.lease.expiresAtMs).toISOString()}`
+        };
+      }
+
+      const nextFenceToken = (typeof task.fenceToken === 'number' ? task.fenceToken : 0) + 1;
+      task.fenceToken = nextFenceToken;
+      task.lease = {
+        owner: workerId,
+        fenceToken: nextFenceToken,
+        acquiredAt: new Date(now).toISOString(),
+        expiresAtMs: now + leaseTtlMs,
+        expiresAt: new Date(now + leaseTtlMs).toISOString()
+      };
+      task.updatedAt = new Date(now).toISOString();
+      store.tasks[taskId] = task;
+      this.saveAll(store);
+
+      return { acquired: true, fenceToken: nextFenceToken, lease: task.lease };
+    });
+  }
+
+  /**
+   * Releases an active lease upon task settlement (enforces owner & fenceToken when provided)
+   */
+  releaseLease(taskId, workerId = null, fenceToken = null) {
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const task = store.tasks[taskId];
+      if (!task || !task.lease) return false;
+      if (workerId && task.lease.owner !== workerId) {
+        return false;
+      }
+      if (fenceToken !== null && fenceToken !== undefined && task.lease.fenceToken !== fenceToken) {
+        return false;
+      }
+      task.lease = null;
+      task.updatedAt = new Date().toISOString();
+      store.tasks[taskId] = task;
+      this.saveAll(store);
+      return true;
+    });
   }
 
   /**
    * Reclaims abandoned tasks whose worker leases expired
    */
   reclaimExpiredLeases() {
-    const store = this.loadAll();
-    const now = Date.now();
-    const reclaimed = [];
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const now = Date.now();
+      const reclaimed = [];
 
-    for (const [id, task] of Object.entries(store.tasks)) {
-      if (task.lease && task.lease.expiresAtMs <= now) {
-        const formerOwner = task.lease.owner;
-        task.lease = null;
-        if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
-          task.status = 'READY';
+      for (const [id, task] of Object.entries(store.tasks)) {
+        if (task.lease && task.lease.expiresAtMs <= now) {
+          const formerOwner = task.lease.owner;
+          const staleToken = task.lease.fenceToken;
+          task.lease = null;
+          if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
+            task.status = 'READY';
+          }
+          task.updatedAt = new Date(now).toISOString();
+          reclaimed.push({ taskId: id, formerOwner, staleToken });
         }
-        task.updatedAt = new Date(now).toISOString();
-        reclaimed.push({ taskId: id, formerOwner });
       }
-    }
 
-    if (reclaimed.length > 0) {
-      this.saveAll(store);
-    }
+      if (reclaimed.length > 0) {
+        this.saveAll(store);
+      }
 
-    return reclaimed;
+      return reclaimed;
+    });
   }
 
-  /**
-   * Captures SHA-256 hashes of target files prior to worker execution for optimistic concurrency
-   */
   captureFileBaselines(targetFiles = []) {
     const baselines = {};
     for (const rel of targetFiles) {
@@ -154,15 +228,12 @@ class TaskRepository {
         const content = fs.readFileSync(fullPath);
         baselines[rel] = crypto.createHash('sha256').update(content).digest('hex');
       } else {
-        baselines[rel] = null; // File did not exist before execution
+        baselines[rel] = null;
       }
     }
     return baselines;
   }
 
-  /**
-   * Detects external or parallel modifications against captured file baselines
-   */
   detectFileConflicts(baselines = {}) {
     const conflicts = [];
     for (const [rel, expectedHash] of Object.entries(baselines)) {
@@ -180,10 +251,7 @@ class TaskRepository {
         });
       }
     }
-    return {
-      hasConflicts: conflicts.length > 0,
-      conflicts
-    };
+    return conflicts;
   }
 }
 
