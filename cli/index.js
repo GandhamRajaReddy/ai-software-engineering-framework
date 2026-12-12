@@ -14,7 +14,7 @@ const { ManifestSigner } = require('./manifest-signer');
 const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
-const { runCleanRoomBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
+const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
 function printHelp() {
   console.log(`
@@ -235,14 +235,15 @@ function handlePipeline(args = []) {
     case 'approve': {
       const approvalId = args[1];
       if (!approvalId) {
-        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--dir <dir>] [--approver <name>] [--token <hmac>]');
+        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--dir <dir>] [--approver <name>] [--role <role>] [--token <hmac>]');
         process.exit(1);
       }
       const approver = _getFlag(args, '--approver', process.env.ASEF_OPERATOR_ID || process.env.USER || process.env.USERNAME || 'authorized-operator');
+      const role = _getFlag(args, '--role', 'operator');
       const token = _getFlag(args, '--token', null);
       const grant = !args.includes('--reject');
       const orchestrator = new AutonomousOrchestrator(targetDir);
-      const rec = orchestrator.approve(approvalId, grant, approver, _getFlag(args, '--comment', ''), { token });
+      const rec = orchestrator.approve(approvalId, grant, approver, _getFlag(args, '--comment', ''), { token, role });
       console.log(`\n${grant ? '✅ Approved' : '⛔ Rejected'} request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef pipeline resume" to continue.`);
       return rec;
     }
@@ -500,6 +501,27 @@ async function handleBenchmark(args = []) {
   const allowMock = args.includes('--allow-mock') || backend === 'mock';
   const ephemeralSigningKey = args.includes('--ephemeral-key');
   const dryRunDeployment = args.includes('--dry-run');
+  const recoveryMode = args.includes('--recovery');
+
+  if (recoveryMode) {
+    console.log(`🔄 Running Clean-Room Crash-Recovery Benchmark [Suite: ${suiteArg}, Backend: ${backend}]...`);
+    const report = await runRecoveryBenchmark({
+      suite: suiteArg,
+      backend,
+      targetDir,
+      allowMockFallback: allowMock,
+      allowMockVerification: allowMock,
+      dryRunDeployment,
+      ephemeralSigningKey
+    });
+    console.log(`\n📊 Recovery Benchmark Verdict: ${report.classification}`);
+    console.log(`   Phase 1 Interrupted State: ${report.phase1InterruptedState}`);
+    console.log(`   Phase 2 Resumed State:     ${report.phase2FinalState}`);
+    console.log(`   Crash Recovery Proven:     ${report.crashRecoveryEventRecorded}`);
+    console.log(`   External Evaluator Score:  ${report.externalEvaluation.totalScore}/100`);
+    console.log(`   Directory: ${report.targetDir}`);
+    return report;
+  }
 
   if (suiteArg === 'all') {
     const suiteNames = Object.keys(BENCHMARK_SUITES);

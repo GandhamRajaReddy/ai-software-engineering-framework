@@ -9,6 +9,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { ProviderManager } = require('../resources/provider_management');
+const { sanitizeEnvironment, killProcessTree } = require('./execution-sandbox');
 
 class ProviderExecutionManager {
   constructor(options = {}) {
@@ -208,11 +209,17 @@ class ProviderExecutionManager {
         }
       };
 
+      const allowedProviderKeys = binName === 'claude'
+        ? ['ANTHROPIC_API_KEY']
+        : (binName === 'codex' ? ['OPENAI_API_KEY'] : []);
+      const childEnv = sanitizeEnvironment(process.env, allowedProviderKeys);
       const resolved = this._resolveCliSpawnTarget(binName, cliArgs);
       let child;
       try {
         child = spawn(resolved.executable, resolved.args, {
           cwd: this.projectDir,
+          env: childEnv,
+          detached: process.platform !== 'win32',
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true
@@ -224,14 +231,14 @@ class ProviderExecutionManager {
 
       if (abortSignal) {
         onAbort = () => {
-          try { if (child) child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+          killProcessTree(child);
           safeResolve({ success: false, error: `${label} aborted via cancellation signal` });
         };
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
 
       timer = setTimeout(() => {
-        try { if (child) child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+        killProcessTree(child);
         safeResolve({ success: false, error: `${label} timed out after ${timeoutMs}ms` });
       }, timeoutMs);
 

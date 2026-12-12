@@ -4,9 +4,40 @@
  * argument sanitization, secret scrubbing, timeout enforcement, and output buffering.
  */
 
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+
+/**
+ * Terminates a subprocess and its entire child process tree across Windows and POSIX
+ */
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  const pid = child.pid;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000
+      });
+    } catch (e) { /* ignore */ }
+    try { child.kill('SIGKILL'); } catch (e) { /* ignore */ }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch (e) {
+    try { child.kill('SIGTERM'); } catch (e2) { /* ignore */ }
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (e) {
+      try { child.kill('SIGKILL'); } catch (e2) { /* ignore */ }
+    }
+  }, 500).unref();
+}
 
 const ALLOWED_EXECUTABLES = new Set([
   'npm',
@@ -36,12 +67,16 @@ const ALLOWED_EXECUTABLES = new Set([
 
 const SENSITIVE_ENV_PATTERNS = [
   /api[_-]?key/i,
+  /hmac[_-]?key/i,
+  /signing[_-]?key/i,
+  /^asef_.*_key$/i,
   /secret/i,
   /token/i,
   /password/i,
   /auth/i,
   /credential/i,
-  /private[_-]?key/i
+  /private[_-]?key/i,
+  /database[_-]?url/i
 ];
 
 /**
@@ -229,13 +264,14 @@ function executeInSandbox(command, options = {}) {
       return;
     }
 
-    // Launch subprocess shell-free
+    // Launch subprocess shell-free (detached process group on POSIX so full tree can be reaped cleanly)
     let child;
     try {
       child = spawn(resolved.executable, resolved.args, {
         cwd,
         env: cleanEnv,
         shell: false, // SHELL-FREE INVOCATION
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true
       });
@@ -257,10 +293,7 @@ function executeInSandbox(command, options = {}) {
 
     const onAbort = () => {
       killedByAbort = true;
-      try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
-      setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch (e) { /* ignore */ }
-      }, 1000).unref();
+      killProcessTree(child);
     };
     if (abortSignal) {
       abortSignal.addEventListener('abort', onAbort, { once: true });
@@ -274,10 +307,7 @@ function executeInSandbox(command, options = {}) {
     // Timeout guard
     const timer = setTimeout(() => {
       killedByTimeout = true;
-      child.kill('SIGTERM');
-      setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch (e) { /* ignore */ }
-      }, 2000).unref();
+      killProcessTree(child);
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
@@ -352,5 +382,6 @@ module.exports = {
   sanitizeEnvironment,
   validateExecutable,
   resolveExecutableForSpawn,
+  killProcessTree,
   executeInSandbox
 };

@@ -222,10 +222,14 @@ class ExecutionCoordinator {
       agentId,
       backendRequested: backend,
       backendActual: response.actualBackend || backend,
+      provider: actualProvider,
+      model: response.model || null,
       isMock: Boolean(response.isMock),
       usage,
       costUsd,
       durationMs,
+      promptHash: crypto.createHash('sha256').update(prompt || '').digest('hex'),
+      responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex'),
       promptSnippet: (prompt || '').slice(0, 400),
       responseSnippet: (response.content || '').slice(0, 400),
       success: true
@@ -482,7 +486,7 @@ class ExecutionCoordinator {
     }
 
     const maxReworkCycles = options.maxReworkCycles !== undefined ? options.maxReworkCycles : 2;
-    let reworkDiagnostics = null;
+    let reworkDiagnostics = options.deploymentReworkDiagnostics || null;
     let attemptCycle = 0;
 
     while (attemptCycle <= maxReworkCycles) {
@@ -633,7 +637,7 @@ class ExecutionCoordinator {
             };
           }, {
             abortSignal: abortController ? abortController.signal : null,
-            forceRecompute: attemptCycle > 0,
+            forceRecompute: attemptCycle > 0 || Boolean(options.deploymentReworkDiagnostics),
             initialDiagnostics: reworkDiagnostics,
             workerId,
             fenceToken: leaseCtx ? leaseCtx.fenceToken : null
@@ -843,6 +847,15 @@ class ExecutionCoordinator {
       if (deploymentResult.success) {
         this.lifecycle.transition(PIPELINE_STATES.SMOKE_TESTING, `Live ${target} health probes passed`, 6);
       } else {
+        if (options.canReworkDeployment) {
+          return {
+            success: false,
+            needsRework: true,
+            stage: deploymentResult.stage || 'SMOKE_TESTING',
+            reason: deploymentResult.reason,
+            deploymentResult
+          };
+        }
         this.lifecycle.transition(PIPELINE_STATES.FAILED, `Deployment smoke test failed: ${deploymentResult.reason}`, 6);
         return {
           success: false,

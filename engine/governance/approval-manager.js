@@ -42,24 +42,97 @@ class ApprovalManager {
   }
 
   /**
-   * Computes deterministic HMAC-SHA256 approval authorization token for operator authentication
+   * Computes a claim-bound HMAC-SHA256 operator approval token:
+   * `<base64url(payload)>.<hmacSha256Hex>`
+   * Binds trusted operator identity (sub, role), projectId, operation, scopeKey,
+   * approval decision, expiration (exp), and single-use anti-replay token ID (jti).
    */
-  static signApprovalToken(secret, approvalId, approver, approved = true) {
+  static signApprovalToken(secret, approvalId, approver, approved = true, claims = {}) {
     if (!secret) throw new Error('Approval signing secret is required');
-    return crypto
-      .createHmac('sha256', secret)
-      .update(`${approvalId}:${approver}:${Boolean(approved)}`)
-      .digest('hex');
+    if (!approver || !String(approver).trim()) throw new Error('Approver identity is required for token signing');
+    const now = Date.now();
+    const ttlMs = (claims && claims.ttlMs) || 300000; // 5 minute default token lifetime
+    const payload = {
+      v: 2,
+      jti: (claims && claims.jti) || crypto.randomBytes(8).toString('hex'),
+      sub: String(approver).trim(),
+      role: (claims && claims.role) || 'operator',
+      approvalId,
+      projectId: claims && claims.projectId !== undefined ? claims.projectId : null,
+      operation: claims && claims.operation !== undefined ? claims.operation : null,
+      scopeKey: claims && claims.scopeKey !== undefined ? claims.scopeKey : null,
+      approved: Boolean(approved),
+      iat: now,
+      exp: now + ttlMs
+    };
+    const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', secret).update(encodedPayload).digest('hex');
+    return `${encodedPayload}.${sig}`;
+  }
+
+  static verifyApprovalToken(secret, token, expected = {}) {
+    if (!secret) throw new Error('Approval signing secret is required');
+    if (!token || typeof token !== 'string' || !token.includes('.')) {
+      throw new Error('[Approval Authentication Failed] Invalid cryptographic approval token (malformed token structure).');
+    }
+    const parts = token.split('.');
+    if (parts.length !== 2) {
+      throw new Error('[Approval Authentication Failed] Invalid cryptographic approval token structure.');
+    }
+    const [encodedPayload, sigHex] = parts;
+    const expectedSig = crypto.createHmac('sha256', secret).update(encodedPayload).digest('hex');
+    const sigBuf = Buffer.from(sigHex, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      throw new Error('[Approval Authentication Failed] Invalid cryptographic approval token signature.');
+    }
+
+    let claims;
+    try {
+      claims = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+    } catch (e) {
+      throw new Error('[Approval Authentication Failed] Unreadable token claims payload.');
+    }
+
+    if (!claims.exp || Number(claims.exp) <= Date.now()) {
+      throw new Error('[Approval Authentication Failed] Operator approval token has expired.');
+    }
+    if (!claims.jti || !claims.sub) {
+      throw new Error('[Approval Authentication Failed] Token missing required jti or subject claim.');
+    }
+    if (expected.approver && String(claims.sub).trim() !== String(expected.approver).trim()) {
+      throw new Error(`[Approval Authentication Failed] Token subject "${claims.sub}" does not match approver "${expected.approver}".`);
+    }
+    if (expected.approvalId && claims.approvalId !== expected.approvalId) {
+      throw new Error(`[Approval Authentication Failed] Token approvalId "${claims.approvalId}" does not match "${expected.approvalId}".`);
+    }
+    if (expected.approved !== undefined && Boolean(claims.approved) !== Boolean(expected.approved)) {
+      throw new Error('[Approval Authentication Failed] Token decision claim does not match requested approval action.');
+    }
+    if (claims.projectId && expected.projectId && claims.projectId !== expected.projectId) {
+      throw new Error(`[Approval Authentication Failed] Token projectId "${claims.projectId}" does not match "${expected.projectId}".`);
+    }
+    if (claims.operation && expected.operation && claims.operation !== expected.operation) {
+      throw new Error(`[Approval Authentication Failed] Token operation "${claims.operation}" does not match "${expected.operation}".`);
+    }
+    if (claims.scopeKey !== null && claims.scopeKey !== undefined && expected.scopeKey !== undefined && claims.scopeKey !== expected.scopeKey) {
+      throw new Error(`[Approval Authentication Failed] Token scope "${claims.scopeKey}" does not match "${expected.scopeKey}".`);
+    }
+
+    return claims;
   }
 
   loadAll() {
     if (!fs.existsSync(this.approvalsFile)) {
-      return { approvals: [] };
+      return { approvals: [], usedTokenIds: [] };
     }
     try {
-      return JSON.parse(fs.readFileSync(this.approvalsFile, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.approvalsFile, 'utf8'));
+      if (!Array.isArray(parsed.approvals)) parsed.approvals = [];
+      if (!Array.isArray(parsed.usedTokenIds)) parsed.usedTokenIds = [];
+      return parsed;
     } catch (e) {
-      return { approvals: [] };
+      return { approvals: [], usedTokenIds: [] };
     }
   }
 
@@ -226,23 +299,33 @@ class ApprovalManager {
       }
 
       let authenticated = false;
-      if (this.requireAuthToken) {
+      let tokenClaims = null;
+      if (this.requireAuthToken || (authOptions && authOptions.token)) {
         const token = authOptions && authOptions.token;
         if (!token || typeof token !== 'string') {
           throw new Error(`[Approval Authentication Failed] Signed operator token required to resolve approval '${approvalId}'.`);
         }
-        const expectedToken = ApprovalManager.signApprovalToken(this.approvalSecret, approvalId, approver.trim(), Boolean(approved));
-        const tokBuf = Buffer.from(token, 'utf8');
-        const expBuf = Buffer.from(expectedToken, 'utf8');
-        if (tokBuf.length !== expBuf.length || !crypto.timingSafeEqual(tokBuf, expBuf)) {
-          throw new Error(`[Approval Authentication Failed] Invalid cryptographic approval token for operator "${approver}".`);
+        tokenClaims = ApprovalManager.verifyApprovalToken(this.approvalSecret, token, {
+          approvalId,
+          approver: approver.trim(),
+          approved: Boolean(approved),
+          projectId: record.projectId,
+          operation: record.operation,
+          scopeKey: record.scopeKey
+        });
+        if (!Array.isArray(store.usedTokenIds)) store.usedTokenIds = [];
+        if (store.usedTokenIds.includes(tokenClaims.jti)) {
+          throw new Error(`[Approval Authentication Failed] Approval token replay rejected (jti=${tokenClaims.jti}).`);
         }
+        store.usedTokenIds.push(tokenClaims.jti);
         authenticated = true;
       }
 
       const ttlMs = (authOptions && authOptions.ttlMs) || this.defaultTtlMs;
       record.status = approved ? 'APPROVED' : 'REJECTED';
       record.approver = approver.trim();
+      record.approverRole = (tokenClaims && tokenClaims.role) || (authOptions && authOptions.role) || 'operator';
+      record.tokenJti = tokenClaims ? tokenClaims.jti : null;
       record.comment = comment;
       record.authenticated = authenticated;
       record.resolvedAt = new Date().toISOString();

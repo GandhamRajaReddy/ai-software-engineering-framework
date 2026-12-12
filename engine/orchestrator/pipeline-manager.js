@@ -128,41 +128,62 @@ class AutonomousOrchestrator {
         });
       }
 
-      // 4 & 5. Implementation + Dual-Control Independent Verification (with Rework Loop)
+      // 4 -> 7. Bounded Rework Controller spanning Verification AND Deployment Health
+      const maxDeploymentRework = runOptions.maxReworkCycles !== undefined ? runOptions.maxReworkCycles : 1;
+      let deploymentReworkAttempts = 0;
       let implRes = { success: true };
-      const verificationFresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
-      if (this.lifecycle.getState().currentStageIndex <= 5 || !verificationFresh) {
-        implRes = await coordinator.runImplementationAndVerification(
+      let relRes = null;
+
+      while (true) {
+        const verificationFresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
+        if (this.lifecycle.getState().currentStageIndex <= 5 || !verificationFresh) {
+          implRes = await coordinator.runImplementationAndVerification(
+            problemStatement,
+            architecturePlan,
+            executableTasks,
+            runOptions,
+            this.abortController
+          );
+          if (!implRes.success) {
+            const metrics = coordinator.metrics.finalize();
+            return {
+              success: false,
+              lifecycleState: this.lifecycle.getState().lifecycleState,
+              projectStatus: implRes.awaitingApproval ? 'PLANNED' : 'FAILED',
+              deploymentStatus: 'NOT DEPLOYED',
+              releaseStatus: implRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'FAILED',
+              awaitingApproval: Boolean(implRes.awaitingApproval),
+              approvalId: implRes.approvalId || null,
+              error: implRes.error || implRes.reason,
+              metrics,
+              state: this.lifecycle.getState()
+            };
+          }
+        }
+
+        // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
+        const canReworkDeployment = runOptions.allowDeploymentRework !== false && deploymentReworkAttempts < maxDeploymentRework;
+        relRes = await coordinator.runPackagingDeploymentAndRelease(
           problemStatement,
           architecturePlan,
-          executableTasks,
-          runOptions,
+          { ...runOptions, canReworkDeployment },
           this.abortController
         );
-        if (!implRes.success) {
-          const metrics = coordinator.metrics.finalize();
-          return {
-            success: false,
-            lifecycleState: this.lifecycle.getState().lifecycleState,
-            projectStatus: implRes.awaitingApproval ? 'PLANNED' : 'FAILED',
-            deploymentStatus: 'NOT DEPLOYED',
-            releaseStatus: implRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'FAILED',
-            awaitingApproval: Boolean(implRes.awaitingApproval),
-            approvalId: implRes.approvalId || null,
-            error: implRes.error || implRes.reason,
-            metrics,
-            state: this.lifecycle.getState()
-          };
-        }
-      }
 
-      // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
-      const relRes = await coordinator.runPackagingDeploymentAndRelease(
-        problemStatement,
-        architecturePlan,
-        runOptions,
-        this.abortController
-      );
+        if (!relRes.success && relRes.needsRework && canReworkDeployment) {
+          deploymentReworkAttempts++;
+          coordinator.metrics.recordReworkCycle();
+          this.lifecycle.invalidateStaleVerification(`Deployment health check failed (${relRes.reason}); scheduling rework cycle #${deploymentReworkAttempts}`);
+          this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, `Deployment unhealthy: ${relRes.reason}`, 6);
+          this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing implementation after unhealthy deployment diagnostics', 4);
+          runOptions = {
+            ...runOptions,
+            deploymentReworkDiagnostics: `Stage 6 Deployment/Health Check Failed: ${relRes.reason}`
+          };
+          continue;
+        }
+        break;
+      }
 
       const metrics = coordinator.metrics.finalize();
       const finalState = this.lifecycle.getState();

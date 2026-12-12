@@ -10,7 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const { spawn, spawnSync } = require('child_process');
-const { executeInSandbox, sanitizeEnvironment } = require('../../cli/execution-sandbox');
+const { executeInSandbox, sanitizeEnvironment, killProcessTree } = require('../../cli/execution-sandbox');
 const { computeSourceTreeHash } = require('../../cli/evidence-registry');
 const { HealthChecker } = require('./health-checker');
 const { RollbackManager } = require('./rollback-manager');
@@ -206,7 +206,12 @@ class DeploymentManager {
       }
 
       if (allProbesPassed) {
-        this.rollbackManager.saveHealthySnapshot(deploymentId);
+        this.rollbackManager.saveHealthySnapshot(deploymentId, {
+          sourceTreeHash,
+          imageDigest,
+          imageTag: cleanTag,
+          immutableTag
+        });
       }
 
       let rollbackVerification = null;
@@ -302,6 +307,7 @@ class DeploymentManager {
       };
     }
 
+    const compatibilityReport = this.rollbackManager.checkRollbackCompatibility(prev.deployment_id);
     const dockerReady = await this.isDockerDaemonAvailable();
     if (dockerReady && prev.mode === 'docker-container' && (prev.immutable_tag || prev.image_digest)) {
       const hostPort = port || await DeploymentManager.findFreePort();
@@ -332,6 +338,7 @@ class DeploymentManager {
         restored: runRes.passed && healthPassed,
         restoredDeploymentId: prev.deployment_id,
         workspaceRestored,
+        compatibilityReport,
         mode: 'docker-container',
         healthPassed,
         endpoints
@@ -344,6 +351,7 @@ class DeploymentManager {
         attempted: true,
         restored: false,
         restoredDeploymentId: prev.deployment_id,
+        compatibilityReport,
         healthPassed: false,
         reason: `Healthy snapshot directory missing for ${prev.deployment_id}`
       };
@@ -361,6 +369,7 @@ class DeploymentManager {
       restored: smoke.anyPassed,
       restoredDeploymentId: prev.deployment_id,
       workspaceRestored,
+      compatibilityReport,
       mode: 'local-process-sandbox',
       snapshotDir,
       healthPassed: smoke.anyPassed,
@@ -423,6 +432,7 @@ class DeploymentManager {
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: workDir,
       env: cleanEnv,
+      detached: process.platform !== 'win32',
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
@@ -451,7 +461,7 @@ class DeploymentManager {
       }
     } finally {
       if (!keepRunning) {
-        try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+        killProcessTree(child);
       }
     }
 
@@ -487,7 +497,7 @@ class DeploymentManager {
     }
 
     if (runRes.anyPassed) {
-      this.rollbackManager.saveHealthySnapshot(deploymentId);
+      this.rollbackManager.saveHealthySnapshot(deploymentId, { sourceTreeHash });
     }
 
     let rollbackVerification = null;

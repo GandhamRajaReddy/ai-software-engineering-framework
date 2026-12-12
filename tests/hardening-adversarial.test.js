@@ -3,8 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawn } = require('child_process');
 
 const { EventStore } = require('../engine/persistence/event-store');
+const { PostgresPersistenceAdapter } = require('../engine/persistence/persistence-adapter');
 const { PipelineRepository, PIPELINE_STATES } = require('../engine/persistence/pipeline-repository');
 const { TaskRepository } = require('../engine/persistence/task-repository');
 const { LifecycleController } = require('../engine/orchestrator/lifecycle-controller');
@@ -16,8 +18,9 @@ const { OPERATIONS } = require('../engine/governance/risk-classifier');
 const { TaskRunner } = require('../engine/runtime/task-runner');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { executeInSandbox } = require('../cli/execution-sandbox');
+const { ProviderExecutionManager } = require('../cli/provider-execution-manager');
 const { ExternalBenchmarkEvaluator } = require('../benchmarks/external-evaluator');
-const { runCleanRoomBenchmark } = require('../benchmarks/clean-room-runner');
+const { runCleanRoomBenchmark, runRecoveryBenchmark } = require('../benchmarks/clean-room-runner');
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -335,8 +338,487 @@ test('3-Layer Evaluator Anti-Inflation: Filename-Only Stubs Fail and Mock Runs C
       assert.equal(simRep.externalEvaluation.isSimulation, true);
       assert.equal(simRep.externalEvaluation.productionGenerationPassed, false);
       assert.equal(simRep.externalEvaluation.totalScore, 100, `Suite ${suiteName} score: ${JSON.stringify(simRep.externalEvaluation.layers)}`);
+      assert.ok(simRep.telemetry && simRep.telemetry.finalSourceTreeHash, 'Expected secret-redacted telemetry block');
     } finally {
       fs.rmSync(simDir, { recursive: true, force: true });
     }
+  }
+});
+
+test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclaim, Stale-Worker Rejection & Concurrent Event Appends', async () => {
+  const dir = makeTmpDir('asef-adv-multiproc-');
+  const repoRoot = path.resolve(__dirname, '..');
+  try {
+    const taskRepo = new TaskRepository(dir);
+    taskRepo.upsertTask({ id: 'TASK-MP', status: 'READY', title: 'Multi-process task' });
+
+    const workerScript = path.join(dir, 'mp-worker.js');
+    fs.writeFileSync(workerScript, [
+      "const { TaskRepository } = require(" + JSON.stringify(path.join(repoRoot, 'engine', 'persistence', 'task-repository.js')) + ");",
+      "const { EventStore } = require(" + JSON.stringify(path.join(repoRoot, 'engine', 'persistence', 'event-store.js')) + ");",
+      "const dir = process.argv[2];",
+      "const mode = process.argv[3];",
+      "const workerId = process.argv[4];",
+      "const repo = new TaskRepository(dir);",
+      "const store = new EventStore(dir);",
+      "if (mode === 'claim-hold') {",
+      "  const claim = repo.claimLease('TASK-MP', workerId, 180);",
+      "  console.log(JSON.stringify(claim));",
+      "} else if (mode === 'stale-write') {",
+      "  const token = parseInt(process.argv[5], 10);",
+      "  try {",
+      "    repo.upsertTaskWithFence({ id: 'TASK-MP', status: 'COMPLETED' }, { workerId, fenceToken: token });",
+      "    console.log(JSON.stringify({ staleAllowed: true }));",
+      "    process.exit(0);",
+      "  } catch (e) {",
+      "    console.log(JSON.stringify({ staleBlocked: true, error: e.message }));",
+      "    process.exit(0);",
+      "  }",
+      "} else if (mode === 'append-events') {",
+      "  for (let i = 0; i < 12; i++) {",
+      "    store.append({ type: 'MP_TICK', pipelineState: 'EXECUTING', stageIndex: 4, actor: workerId, payload: { i } });",
+      "  }",
+      "  console.log('APPEND_OK');",
+      "}"
+    ].join('\n'), 'utf8');
+
+    const runProc = (args) => new Promise((resolve, reject) => {
+      const ch = spawn(process.execPath, [workerScript, dir, ...args], { cwd: dir, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      ch.stdout.on('data', d => { out += d.toString(); });
+      ch.stderr.on('data', d => { err += d.toString(); });
+      ch.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(`Worker exited ${code}: ${err}`)));
+    });
+
+    // 1. Two independent OS processes race to claim TASK-MP simultaneously
+    const [outA, outB] = await Promise.all([
+      runProc(['claim-hold', 'proc-worker-1']),
+      runProc(['claim-hold', 'proc-worker-2'])
+    ]);
+    const claim1 = JSON.parse(outA);
+    const claim2 = JSON.parse(outB);
+    assert.equal([claim1.acquired, claim2.acquired].filter(Boolean).length, 1, 'Exactly one OS process must acquire the lease');
+    const winner = claim1.acquired ? { id: 'proc-worker-1', token: claim1.fenceToken } : { id: 'proc-worker-2', token: claim2.fenceToken };
+    const loserId = winner.id === 'proc-worker-1' ? 'proc-worker-2' : 'proc-worker-1';
+
+    // 2. Let winner lease expire, loser process reclaims with bumped fenceToken
+    await new Promise(r => setTimeout(r, 240));
+    taskRepo.reclaimExpiredLeases();
+    const reclaimOut = JSON.parse(await runProc(['claim-hold', loserId]));
+    assert.equal(reclaimOut.acquired, true);
+    assert.ok(reclaimOut.fenceToken > winner.token);
+
+    // 3. Stale winning process tries to mutate task in a separate OS process -> rejected
+    const staleRes = JSON.parse(await runProc(['stale-write', winner.id, String(winner.token)]));
+    assert.equal(staleRes.staleBlocked, true);
+    assert.match(staleRes.error, /Fencing Violation/i);
+
+    // 4. Two concurrent OS processes append 12 events each (24 total) -> valid hash chain 0..23
+    const [a1, a2] = await Promise.all([
+      runProc(['append-events', 'evt-proc-1']),
+      runProc(['append-events', 'evt-proc-2'])
+    ]);
+    assert.equal(a1, 'APPEND_OK');
+    assert.equal(a2, 'APPEND_OK');
+    const chain = new EventStore(dir).verifyIntegrity({ requireNonEmpty: true });
+    assert.equal(chain.valid, true, chain.reason);
+    assert.equal(chain.eventCount, 24);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Crash-Injection Reconciliation: Chronological Event Replay Reconciles Stale Snapshots and Post-Verification Invalidations', () => {
+  const dir = makeTmpDir('asef-adv-crash-boundary-');
+  try {
+    const lc = new LifecycleController(dir);
+    lc.initializePipeline({ projectId: 'crash-boundary' });
+    lc.transition(PIPELINE_STATES.ANALYZING, 'stage 0', 0);
+    lc.markStageCompleted(0, ['00_problem_statement.md']);
+    lc.transition(PIPELINE_STATES.REQUIREMENTS_READY, 'stage 1', 1);
+    lc.markStageCompleted(1, ['01_requirements_spec.md']);
+    lc.transition(PIPELINE_STATES.ARCHITECTURE_READY, 'Selected stack: modern-ts-fullstack', 2);
+
+    // Save stale snapshot BEFORE Stage 2 & Stage 5 events, then simulate crash after writing EventStore
+    const staleSnapshot = JSON.parse(fs.readFileSync(lc.pipelineRepo.stateFile, 'utf8'));
+    lc.markStageCompleted(2, ['02_tech_decision_record.md']);
+    lc.transition(PIPELINE_STATES.PLANNED, 'planned', 3);
+    lc.markStageCompleted(3, ['03_implementation_plan.md']);
+    lc.transition(PIPELINE_STATES.EXECUTING, 'exec', 4);
+    lc.markStageCompleted(4, ['server.js']);
+    lc.transition(PIPELINE_STATES.OUTPUT_GENERATED, 'out', 4);
+    lc.transition(PIPELINE_STATES.VERIFYING, 'verify', 5);
+    lc.markStageCompleted(5, ['05_verification_report.md']);
+    lc.transition(PIPELINE_STATES.VERIFIED, 'verified', 5);
+    lc.invalidateStaleVerification('Injected mutation prior to snapshot write');
+
+    // Overwrite pipeline-state.json back to old stale snapshot -> crash boundary before snapshot flush
+    fs.writeFileSync(lc.pipelineRepo.stateFile, JSON.stringify(staleSnapshot, null, 2), 'utf8');
+
+    const freshController = new LifecycleController(dir);
+    const rec = freshController.recoverIfInterrupted();
+    const reconciledState = freshController.getState();
+    assert.equal(reconciledState.stages[2].status, 'COMPLETED');
+    assert.equal(reconciledState.stages[4].status, 'COMPLETED');
+    // Chronological STALE_VERIFICATION_DETECTED after Stage 5 handoff MUST invalidate Stage 5
+    assert.equal(reconciledState.stages[5].status, 'PENDING');
+    assert.equal(reconciledState.verifiedSourceTreeHash, null);
+    assert.equal(reconciledState.selectedStack, 'modern-ts-fullstack');
+    assert.equal(reconciledState.currentStageIndex, 4);
+    assert.equal(typeof rec.recovered, 'boolean');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contention, Reclaim, Fence Violation & Pipeline/Event Storage', async () => {
+  // Faithful ACID row-locking Pool implementation verifying exact SQL paths, FOR UPDATE, & rollback
+  function createAcidPgPoolHarness() {
+    const tables = { pipelines: new Map(), events: [], leases: new Map() };
+    let lockChain = Promise.resolve();
+
+    class Client {
+      constructor() { this.snapshot = null; this.inTx = false; this.releaseLock = null; }
+      async query(sql, params = []) {
+        const s = sql.trim();
+        if (s === 'BEGIN') {
+          let acquired;
+          const prev = lockChain;
+          lockChain = new Promise(res => { acquired = res; });
+          await prev;
+          this.releaseLock = acquired;
+          this.inTx = true;
+          this.snapshot = {
+            pipelines: new Map(tables.pipelines),
+            events: tables.events.map(e => ({ ...e })),
+            leases: new Map(Array.from(tables.leases.entries()).map(([k, v]) => [k, { ...v }]))
+          };
+          return { rows: [] };
+        }
+        if (s === 'COMMIT') {
+          this.inTx = false;
+          this.snapshot = null;
+          if (this.releaseLock) { const fn = this.releaseLock; this.releaseLock = null; fn(); }
+          return { rows: [] };
+        }
+        if (s === 'ROLLBACK') {
+          if (this.inTx && this.snapshot) {
+            tables.pipelines = this.snapshot.pipelines;
+            tables.events = this.snapshot.events;
+            tables.leases = this.snapshot.leases;
+          }
+          this.inTx = false;
+          this.snapshot = null;
+          if (this.releaseLock) { const fn = this.releaseLock; this.releaseLock = null; fn(); }
+          return { rows: [] };
+        }
+        if (/CREATE TABLE IF NOT EXISTS/i.test(s)) return { rows: [] };
+        if (/SELECT project_id FROM asef_pipelines/i.test(s)) {
+          const row = tables.pipelines.get(params[0]);
+          return { rows: row ? [{ project_id: params[0] }] : [] };
+        }
+        if (/INSERT INTO asef_pipelines/i.test(s)) {
+          tables.pipelines.set(params[0], { project_id: params[0], lifecycle_state: params[1], current_stage_index: params[2], state_json: params[3] });
+          return { rows: [] };
+        }
+        if (/SELECT state_json FROM asef_pipelines/i.test(s)) {
+          const r = tables.pipelines.get(params[0]);
+          return { rows: r ? [{ state_json: r.state_json }] : [] };
+        }
+        if (/FROM asef_events WHERE project_id = \$1 AND idempotency_key/i.test(s)) {
+          const match = tables.events.find(e => e.project_id === params[0] && e.idempotency_key === params[1]);
+          return { rows: match ? [match] : [] };
+        }
+        if (/SELECT sequence, event_hash FROM asef_events/i.test(s)) {
+          const list = tables.events.filter(e => e.project_id === params[0]).sort((a, b) => b.sequence - a.sequence);
+          return { rows: list.length ? [list[0]] : [] };
+        }
+        if (/INSERT INTO asef_events/i.test(s)) {
+          const dupSeq = tables.events.some(e => e.project_id === params[0] && e.sequence === params[1]);
+          if (dupSeq) throw new Error('duplicate key value violates unique constraint "asef_events_project_id_sequence_key"');
+          tables.events.push({
+            project_id: params[0], sequence: params[1], event_id: params[2], type: params[3],
+            pipeline_state: params[4], stage_index: params[5], task_id: params[6], actor: params[7],
+            idempotency_key: params[8], prev_hash: params[9], event_hash: params[10], hmac_signature: params[11], payload: params[12]
+          });
+          return { rows: [] };
+        }
+        if (/FROM asef_events WHERE project_id = \$1 ORDER BY sequence ASC/i.test(s)) {
+          return { rows: tables.events.filter(e => e.project_id === params[0]).sort((a, b) => a.sequence - b.sequence) };
+        }
+        if (/SELECT owner, fence_token, expires_at[\s\S]*FROM asef_task_leases/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          const r = tables.leases.get(key);
+          return { rows: r ? [r] : [] };
+        }
+        if (/INSERT INTO asef_task_leases[\s\S]*DO UPDATE SET owner/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          tables.leases.set(key, { project_id: params[0], task_id: params[1], owner: params[2], fence_token: params[3], expires_at: params[4], status: 'RUNNING', task_json: null });
+          return { rows: [] };
+        }
+        if (/INSERT INTO asef_task_leases[\s\S]*DO UPDATE SET status/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          const prev = tables.leases.get(key) || {};
+          tables.leases.set(key, { ...prev, project_id: params[0], task_id: params[1], owner: params[2], fence_token: params[3], expires_at: params[4], status: params[5], task_json: params[6] });
+          return { rows: [] };
+        }
+        if (/UPDATE asef_task_leases[\s\S]*SET owner = NULL/i.test(s)) {
+          const reclaimed = [];
+          for (const [k, v] of tables.leases.entries()) {
+            if (v.project_id === params[0] && v.owner && Number(v.expires_at) <= Number(params[1])) {
+              v.owner = null;
+              if (v.status === 'RUNNING' || v.status === 'VERIFYING') v.status = 'READY';
+              tables.leases.set(k, v);
+              reclaimed.push({ task_id: v.task_id, fence_token: v.fence_token });
+            }
+          }
+          return { rows: reclaimed };
+        }
+        return { rows: [] };
+      }
+      release() {
+        if (this.releaseLock) { const fn = this.releaseLock; this.releaseLock = null; fn(); }
+      }
+    }
+    return {
+      connect: async () => new Client(),
+      query: async (sql, params) => { const c = new Client(); try { return await c.query(sql, params); } finally { c.release(); } }
+    };
+  }
+
+  const adapter = new PostgresPersistenceAdapter('.', { pool: createAcidPgPoolHarness() });
+  await adapter.ensureSchema();
+
+  // Pipeline state save/load
+  await adapter.savePipelineStateTransactional('pg-proj', { lifecycleState: 'EXECUTING', currentStageIndex: 4 });
+  const loadedState = await adapter.loadPipelineState('pg-proj');
+  assert.equal(loadedState.lifecycleState, 'EXECUTING');
+
+  // Event append + idempotency
+  const e0 = await adapter.appendEventTransactional('pg-proj', { type: 'PIPELINE_CREATED', pipelineState: 'CREATED', idempotencyKey: 'init-1' });
+  const e0Dup = await adapter.appendEventTransactional('pg-proj', { type: 'PIPELINE_CREATED', pipelineState: 'CREATED', idempotencyKey: 'init-1' });
+  assert.equal(e0.duplicate, false);
+  assert.equal(e0Dup.duplicate, true);
+  const events = await adapter.readEvents('pg-proj');
+  assert.equal(events.length, 1);
+
+  // Concurrent workers racing claimLeaseTransactional
+  const [r1, r2] = await Promise.all([
+    adapter.claimLeaseTransactional('pg-proj', 'TASK-PG', 'pg-w1', 40),
+    adapter.claimLeaseTransactional('pg-proj', 'TASK-PG', 'pg-w2', 5000)
+  ]);
+  assert.equal([r1.acquired, r2.acquired].filter(Boolean).length, 1);
+  const pgWinner = r1.acquired ? { id: 'pg-w1', token: r1.fenceToken } : { id: 'pg-w2', token: r2.fenceToken };
+  const pgLoser = pgWinner.id === 'pg-w1' ? 'pg-w2' : 'pg-w1';
+
+  await new Promise(r => setTimeout(r, 60));
+  const reclaimed = await adapter.reclaimExpiredLeasesTransactional('pg-proj');
+  assert.equal(reclaimed.length, 1);
+
+  const rNew = await adapter.claimLeaseTransactional('pg-proj', 'TASK-PG', pgLoser, 5000);
+  assert.equal(rNew.acquired, true);
+  assert.ok(rNew.fenceToken > pgWinner.token);
+
+  await assert.rejects(
+    () => adapter.upsertTaskWithFenceTransactional('pg-proj', { id: 'TASK-PG', status: 'COMPLETED' }, { workerId: pgWinner.id, fenceToken: pgWinner.token }),
+    /Fencing Violation/i
+  );
+  const okUpdate = await adapter.upsertTaskWithFenceTransactional('pg-proj', { id: 'TASK-PG', status: 'COMPLETED' }, { workerId: pgLoser, fenceToken: rNew.fenceToken });
+  assert.equal(okUpdate.status, 'COMPLETED');
+});
+
+test('Claim-Bound Single-Use Approval Tokens & CLI Secret Isolation + Full Process-Tree Cancellation', async () => {
+  const dir = makeTmpDir('asef-adv-claim-tree-');
+  try {
+    const secret = 'claim-bound-operator-secret-key';
+    const approvals = new ApprovalManager(dir, {
+      projectId: 'claim-proj',
+      approvalSecret: secret,
+      requireAuthToken: true,
+      autonomyMode: 'autonomous',
+      approvalPolicy: 'risk-based'
+    });
+
+    const req = await approvals.checkOrRequestApproval(OPERATIONS.DEPLOY_PRODUCTION, { scopeKey: 'prod-eu' });
+    // Token bound to WRONG projectId rejected
+    const wrongProjTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
+      projectId: 'other-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu'
+    });
+    assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: wrongProjTok }), /projectId/i);
+
+    // Token bound to WRONG operation rejected
+    const wrongOpTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
+      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_STAGING, scopeKey: 'prod-eu'
+    });
+    assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: wrongOpTok }), /operation/i);
+
+    // Expired token rejected
+    const expTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
+      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu', ttlMs: -10
+    });
+    assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: expTok }), /expired/i);
+
+    // Valid claim-bound token succeeds ONCE, replay with same jti blocked
+    const goodTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
+      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu', role: 'release-director', ttlMs: 60000
+    });
+    const resolved = approvals.resolveApproval(req.approvalId, true, 'op.alice', 'Ship', { token: goodTok });
+    assert.equal(resolved.authenticated, true);
+    assert.equal(resolved.approverRole, 'release-director');
+    assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', 'Replay', { token: goodTok }), /replay rejected/i);
+
+    // Scrubbing verifies CLI provider sub-environment strips ASEF internal signing/approval secrets
+    const { sanitizeEnvironment } = require('../cli/execution-sandbox');
+    const scrubbedCliEnv = sanitizeEnvironment({
+      PATH: process.env.PATH,
+      ASEF_APPROVAL_SECRET: 'top-secret',
+      ASEF_EVENT_HMAC_KEY: 'hmac-secret',
+      ASEF_SIGNING_KEY: 'priv-key',
+      ANTHROPIC_API_KEY: 'sk-ant-test'
+    }, ['ANTHROPIC_API_KEY']);
+    assert.equal(scrubbedCliEnv.ASEF_APPROVAL_SECRET, undefined);
+    assert.equal(scrubbedCliEnv.ASEF_EVENT_HMAC_KEY, undefined);
+    assert.equal(scrubbedCliEnv.ASEF_SIGNING_KEY, undefined);
+    assert.equal(scrubbedCliEnv.ANTHROPIC_API_KEY, 'sk-ant-test');
+
+    // Cross-platform full process-tree cancellation kills nested grandchild process
+    const pidFile = path.join(dir, 'grandchild.pid');
+    const childScript = path.join(dir, 'gc.js');
+    const parentScript = path.join(dir, 'parent.js');
+    fs.writeFileSync(childScript, `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(function(){}, 10000);`, 'utf8');
+    fs.writeFileSync(parentScript, `const { spawn } = require('child_process'); spawn(process.execPath, [${JSON.stringify(childScript)}], { stdio: 'ignore' }); setInterval(function(){}, 10000);`, 'utf8');
+
+    const ctrl = new AbortController();
+    const waitPid = new Promise((resolve) => {
+      const iv = setInterval(() => {
+        if (fs.existsSync(pidFile)) {
+          clearInterval(iv);
+          ctrl.abort();
+          resolve(parseInt(fs.readFileSync(pidFile, 'utf8'), 10));
+        }
+      }, 40);
+    });
+
+    const treePromise = executeInSandbox('node parent.js', { projectDir: dir, timeoutMs: 15000, abortSignal: ctrl.signal });
+    const [gcPid, sandboxRes] = await Promise.all([waitPid, treePromise]);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(sandboxRes.passed, false);
+    assert.match(sandboxRes.error || '', /aborted/i);
+    let gcAlive = true;
+    try { process.kill(gcPid, 0); } catch (e) { gcAlive = false; }
+    assert.equal(gcAlive, false, `Grandchild PID ${gcPid} must be terminated on cancellation`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Recovery Benchmark', async () => {
+  // 1. Release-level rollback flags V2 schema & env contract modifications while cleaning stray V2 files
+  const rbDir = makeTmpDir('asef-adv-rb-compat-');
+  try {
+    fs.writeFileSync(path.join(rbDir, 'package.json'), JSON.stringify({ name: 'compat-app', version: '1.0.0' }), 'utf8');
+    fs.writeFileSync(path.join(rbDir, 'Dockerfile'), 'FROM node:20-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nEXPOSE 3000\nCMD ["node", "server.js"]\n', 'utf8');
+    fs.writeFileSync(path.join(rbDir, '.env.example'), 'PORT=3000\nDB_URL=postgres://localhost/db\n', 'utf8');
+    fs.mkdirSync(path.join(rbDir, 'db'), { recursive: true });
+    fs.writeFileSync(path.join(rbDir, 'db', 'schema.sql'), 'CREATE TABLE items (id INT PRIMARY KEY);\n', 'utf8');
+    fs.writeFileSync(path.join(rbDir, 'server.js'), "const http=require('http');http.createServer((q,s)=>{s.writeHead(200);s.end('{\"status\":\"ok\"}');}).listen(parseInt(process.env.PORT||'3000',10),'0.0.0.0');", 'utf8');
+
+    const dm = new DeploymentManager(rbDir);
+    const v1 = await dm.deployAndVerify({ projectId: 'compat-app', target: 'staging' });
+    assert.equal(v1.success, true);
+
+    // Mutate schema, env contract, add stray V2 file, and break server.js
+    fs.writeFileSync(path.join(rbDir, 'db', 'schema.sql'), 'CREATE TABLE items (id INT PRIMARY KEY, extra TEXT);\n', 'utf8');
+    fs.writeFileSync(path.join(rbDir, '.env.example'), 'PORT=3000\nDB_URL=postgres://localhost/db\nNEW_KEY=1\n', 'utf8');
+    fs.writeFileSync(path.join(rbDir, 'v2-only-stray.js'), 'module.exports = {};\n', 'utf8');
+    fs.writeFileSync(path.join(rbDir, 'server.js'), "throw new Error('V2 Boom');\n", 'utf8');
+
+    const v2 = await dm.deployAndVerify({ projectId: 'compat-app', target: 'staging' });
+    assert.equal(v2.success, false);
+    assert.equal(v2.record.status, 'ROLLED_BACK');
+    assert.equal(v2.rollbackVerification.compatibilityReport.schemaCompatible, false);
+    assert.equal(v2.rollbackVerification.compatibilityReport.envContractCompatible, false);
+    assert.equal(fs.existsSync(path.join(rbDir, 'v2-only-stray.js')), false, 'Rollback must remove stray files added in failed V2');
+  } finally {
+    fs.rmSync(rbDir, { recursive: true, force: true });
+  }
+
+  // 2. Clean-Room Recovery Benchmark (crash mid-execution -> fresh orchestrator resume -> 3-layer pass)
+  const recDir = makeTmpDir('asef-adv-rec-bench-');
+  try {
+    const recRep = await runRecoveryBenchmark({
+      suite: 'webhook-dispatch',
+      backend: 'mock',
+      allowMockFallback: true,
+      allowMockVerification: true,
+      targetDir: recDir,
+      ephemeralSigningKey: true
+    });
+    assert.equal(recRep.passed, true, `Recovery benchmark failed: ${JSON.stringify(recRep)}`);
+    assert.equal(recRep.classification, 'SIMULATION_RECOVERY_PASS');
+    assert.equal(recRep.crashRecoveryEventRecorded, true);
+    assert.equal(recRep.phase2FinalState, PIPELINE_STATES.COMPLETED);
+    assert.equal(recRep.externalEvaluation.totalScore, 100);
+    assert.ok(recRep.telemetry && Array.isArray(recRep.telemetry.promptAndResponseHashes));
+  } finally {
+    fs.rmSync(recDir, { recursive: true, force: true });
+  }
+
+  // 3. Deployment-to-Rework Loop: Unhealthy Stage 6 triggers Bounded Rework -> fixed server.js -> Stage 6+7 COMPLETED
+  const depReworkDir = makeTmpDir('asef-adv-dep-rework-');
+  try {
+    let srvAttempts = 0;
+    const orch = new AutonomousOrchestrator(depReworkDir, {
+      backend: 'mock',
+      allowMockFallback: true,
+      allowMockVerification: true,
+      maxReworkCycles: 1,
+      executorFn: async ({ stage, task, priorContent }) => {
+        if (stage && stage.index === 4 && task && task.targetFiles && task.targetFiles.includes('server.js')) {
+          srvAttempts++;
+          if (srvAttempts === 1) {
+            return {
+              isMock: false,
+              actualBackend: 'direct-llm',
+              content: [
+                '```filepath:src/auth.js',
+                'function verifyBearer(h){ return typeof h === "string" && h.startsWith("Bearer "); } module.exports = { verifyBearer };',
+                '```',
+                '```filepath:server.js',
+                "throw new Error('Stage 6 Boot Crash');",
+                '```'
+              ].join('\n')
+            };
+          }
+          return {
+            isMock: false,
+            actualBackend: 'direct-llm',
+            content: [
+              '```filepath:src/auth.js',
+              'function verifyBearer(h){ return typeof h === "string" && h.startsWith("Bearer "); } module.exports = { verifyBearer };',
+              '```',
+              '```filepath:server.js',
+              "const http=require('http');http.createServer((q,s)=>{s.writeHead(200);s.end('{\"status\":\"ok\"}');}).listen(parseInt(process.env.PORT||'3000',10),'0.0.0.0');",
+              '```'
+            ].join('\n')
+          };
+        }
+        return { isMock: true, content: priorContent || 'OK' };
+      }
+    });
+    const res = await orch.run({
+      projectId: 'dep-rework-demo',
+      problemStatement: 'Build a minimal REST API service',
+      deploymentTarget: 'staging',
+      ephemeralSigningKey: true
+    });
+    assert.equal(res.success, true, `Expected recovery after Stage 6 rework, got: ${JSON.stringify(res)}`);
+    assert.equal(res.lifecycleState, PIPELINE_STATES.COMPLETED);
+    assert.ok(srvAttempts >= 2, `Expected server.js rework attempt >= 2, got ${srvAttempts}`);
+    const evs = new EventStore(depReworkDir).readAll();
+    assert.ok(evs.some(e => e.type === 'STATE_REWORK_REQUIRED' && /Deployment unhealthy/i.test((e.payload && e.payload.reason) || '')));
+  } finally {
+    fs.rmSync(depReworkDir, { recursive: true, force: true });
   }
 });

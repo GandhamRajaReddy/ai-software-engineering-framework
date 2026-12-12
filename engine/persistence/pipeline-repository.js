@@ -53,7 +53,7 @@ const PIPELINE_TRANSITIONS = {
   ],
   [PIPELINE_STATES.VERIFIED]: [PIPELINE_STATES.PACKAGING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
   [PIPELINE_STATES.PACKAGING]: [PIPELINE_STATES.STAGING_DEPLOYMENT, PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
-  [PIPELINE_STATES.STAGING_DEPLOYMENT]: [PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
+  [PIPELINE_STATES.STAGING_DEPLOYMENT]: [PIPELINE_STATES.SMOKE_TESTING, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
   [PIPELINE_STATES.SMOKE_TESTING]: [PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.REWORK_REQUIRED, PIPELINE_STATES.FAILED, PIPELINE_STATES.BLOCKED],
   [PIPELINE_STATES.RELEASE_APPROVAL]: [PIPELINE_STATES.COMPLETED, PIPELINE_STATES.PACKAGING, PIPELINE_STATES.BLOCKED, PIPELINE_STATES.FAILED],
   [PIPELINE_STATES.BLOCKED]: [PIPELINE_STATES.RELEASE_APPROVAL, PIPELINE_STATES.PACKAGING, PIPELINE_STATES.PLANNED, PIPELINE_STATES.EXECUTING, PIPELINE_STATES.PAUSED, PIPELINE_STATES.FAILED],
@@ -223,6 +223,8 @@ class PipelineRepository {
 
   /**
    * Reconciles snapshot state directly from authoritative EventStore stream after a mid-transaction crash
+   * Strictly replays chronological events so stale snapshots, missed handoffs, and stale-verification
+   * invalidations stay 100% consistent without skipping or repeating completed stages.
    */
   reconcileFromEvents(events = []) {
     if (!Array.isArray(events) || events.length === 0) {
@@ -238,37 +240,117 @@ class PipelineRepository {
         deploymentTarget: createdEvent.payload.deploymentTarget
       } : {};
 
-      const state = fs.existsSync(this.stateFile) ? this.load(baseOpts) : this.createInitialState(baseOpts);
-      let modified = false;
-
-      // Find latest authoritative lifecycle state event
-      const stateEvents = events.filter(e => e.type && e.type.startsWith('STATE_'));
-      if (stateEvents.length > 0) {
-        const latestEv = stateEvents[stateEvents.length - 1];
-        if (latestEv.pipeline_state && latestEv.pipeline_state !== state.lifecycleState) {
-          state.lifecycleState = latestEv.pipeline_state;
-          state.status = this._mapLegacyStatus(latestEv.pipeline_state);
-          modified = true;
+      let snapshotCorruptOrMissing = !fs.existsSync(this.stateFile);
+      let state = null;
+      if (!snapshotCorruptOrMissing) {
+        try {
+          state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+        } catch (e) {
+          snapshotCorruptOrMissing = true;
         }
       }
+      if (!state) {
+        state = this.createInitialState(baseOpts);
+      }
 
-      // Sync completed stages and verified hash from STAGE_HANDOFF events
-      for (const ev of events) {
-        if (ev.type === 'STAGE_HANDOFF' && typeof ev.stage_index === 'number') {
-          const idx = ev.stage_index;
-          if (state.stages[idx] && state.stages[idx].status !== 'COMPLETED') {
-            state.stages[idx].status = 'COMPLETED';
-            state.stages[idx].completedAt = ev.timestamp;
-            if (idx + 1 < STAGES.length && (state.currentStageIndex || 0) < idx + 1) {
-              state.currentStageIndex = idx + 1;
+      let modified = snapshotCorruptOrMissing;
+      let replayedReworkCount = 0;
+
+      const sorted = [...events].sort((a, b) => {
+        if (typeof a.sequence === 'number' && typeof b.sequence === 'number') {
+          return a.sequence - b.sequence;
+        }
+        return String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
+      });
+
+      const knownTransitions = new Set(
+        (state.stateTransitions || []).map(t => `${t.to}@${t.timestamp || ''}`)
+      );
+
+      for (const ev of sorted) {
+        if (ev.type && ev.type.startsWith('STATE_') && ev.pipeline_state) {
+          if (ev.pipeline_state === PIPELINE_STATES.REWORK_REQUIRED) {
+            replayedReworkCount++;
+          }
+          if (ev.pipeline_state === PIPELINE_STATES.PAUSED && state.lifecycleState !== PIPELINE_STATES.PAUSED) {
+            state.pausedFromState = state.lifecycleState;
+          }
+          if (state.lifecycleState !== ev.pipeline_state) {
+            const prevState = state.lifecycleState;
+            state.lifecycleState = ev.pipeline_state;
+            state.status = this._mapLegacyStatus(ev.pipeline_state);
+            const tKey = `${ev.pipeline_state}@${ev.timestamp || ''}`;
+            if (!knownTransitions.has(tKey)) {
+              state.stateTransitions = state.stateTransitions || [];
+              state.stateTransitions.push({
+                from: prevState,
+                to: ev.pipeline_state,
+                timestamp: ev.timestamp || new Date().toISOString(),
+                reason: (ev.payload && ev.payload.reason) || 'Reconciled from EventStore'
+              });
+              knownTransitions.add(tKey);
             }
             modified = true;
           }
-          if (idx === 5 && ev.payload && ev.payload.source_tree_hash && !state.verifiedSourceTreeHash) {
+          if (ev.pipeline_state === PIPELINE_STATES.ARCHITECTURE_READY && ev.payload && ev.payload.reason) {
+            const m = String(ev.payload.reason).match(/Selected stack:\s*(\S+)/i);
+            if (m && state.selectedStack !== m[1]) {
+              state.selectedStack = m[1];
+              modified = true;
+            }
+          }
+        }
+
+        if (ev.type === 'STAGE_HANDOFF' && typeof ev.stage_index === 'number') {
+          const idx = ev.stage_index;
+          if (state.stages[idx]) {
+            if (state.stages[idx].status !== 'COMPLETED') {
+              state.stages[idx].status = 'COMPLETED';
+              state.stages[idx].completedAt = ev.timestamp;
+              modified = true;
+            }
+            if (ev.payload && Array.isArray(ev.payload.artifacts_produced)) {
+              for (const art of ev.payload.artifacts_produced) {
+                if (!state.stages[idx].artifacts.includes(art)) {
+                  state.stages[idx].artifacts.push(art);
+                  modified = true;
+                }
+              }
+            }
+            if (idx + 1 < STAGES.length && (state.currentStageIndex || 0) < idx + 1) {
+              state.currentStageIndex = idx + 1;
+              if (state.stages[idx + 1] && state.stages[idx + 1].status === 'PENDING') {
+                state.stages[idx + 1].status = 'IN_PROGRESS';
+                state.stages[idx + 1].startedAt = state.stages[idx + 1].startedAt || ev.timestamp;
+              }
+              modified = true;
+            }
+          }
+          if (idx === 5 && ev.payload && ev.payload.source_tree_hash && state.verifiedSourceTreeHash !== ev.payload.source_tree_hash) {
             state.verifiedSourceTreeHash = ev.payload.source_tree_hash;
             modified = true;
           }
         }
+
+        if (ev.type === 'STALE_VERIFICATION_DETECTED') {
+          if (state.verifiedSourceTreeHash !== null) {
+            state.verifiedSourceTreeHash = null;
+            modified = true;
+          }
+          if (state.stages[5] && state.stages[5].status !== 'PENDING') {
+            state.stages[5].status = 'PENDING';
+            modified = true;
+          }
+          if ((state.currentStageIndex || 0) > 4) {
+            state.currentStageIndex = 4;
+            modified = true;
+          }
+        }
+      }
+
+      if (replayedReworkCount > (state.reworkCount || 0)) {
+        state.reworkCount = replayedReworkCount;
+        modified = true;
       }
 
       if (modified) {
