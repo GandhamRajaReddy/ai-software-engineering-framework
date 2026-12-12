@@ -88,8 +88,15 @@ class DeploymentManager {
    * Checks whether Docker daemon is alive on this host
    */
   async isDockerDaemonAvailable() {
-    const res = await executeInSandbox('docker info', { projectDir: this.projectDir, timeoutMs: 5000 });
-    return res.passed;
+    const res = await executeInSandbox('docker info --format "{{.OSType}}"', { projectDir: this.projectDir, timeoutMs: 5000 });
+    if (!res.passed) return false;
+    const osType = String(res.stdout || '').trim().toLowerCase();
+    // On Windows hosts running Windows-container Docker daemons (such as windows-latest CI),
+    // Linux-based images (alpine/slim) cannot build natively; route to local-process-sandbox unless Linux containers are active.
+    if (process.platform === 'win32' && osType && osType !== 'linux') {
+      return false;
+    }
+    return true;
   }
 
   /**

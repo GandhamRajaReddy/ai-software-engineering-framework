@@ -293,6 +293,7 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
   }
 
   async syncFromBackingStore(projectId = this.projectId) {
+    if (projectId) this.projectId = projectId;
     if (!this.pool) return null;
     if (!this._schemaEnsured) await this.ensureSchema();
     const state = await this.loadPipelineState(projectId);
@@ -684,10 +685,11 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
 
 function createPersistenceAdapter(projectDir = process.cwd(), options = {}) {
   if (options.adapter) return options.adapter;
-  const backend = options.persistenceBackend || process.env.ASEF_PERSISTENCE || (options.postgresPool ? 'postgresql' : 'json-file');
+  const pool = options.postgresPool || options.pool || null;
+  const backend = options.persistenceBackend || options.adapterType || process.env.ASEF_PERSISTENCE || (pool ? 'postgresql' : 'json-file');
   if (backend === 'postgresql' || backend === 'postgres') {
-    if (options.postgresPool) {
-      return new PostgresPersistenceAdapter(projectDir, { ...options, pool: options.postgresPool });
+    if (pool) {
+      return new PostgresPersistenceAdapter(projectDir, { ...options, pool });
     }
     return PostgresPersistenceAdapter.fromDatabaseUrl(
       options.databaseUrl || process.env.DATABASE_URL,

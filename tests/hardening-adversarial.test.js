@@ -569,12 +569,16 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
           return { rows: list.length ? [list[0]] : [] };
         }
         if (/INSERT INTO asef_events/i.test(s)) {
+          if (/ON CONFLICT \(event_id\) DO NOTHING/i.test(s) && tables.events.some(e => e.event_id === params[2])) {
+            return { rows: [] };
+          }
           const dupSeq = tables.events.some(e => e.project_id === params[0] && e.sequence === params[1]);
           if (dupSeq) throw new Error('duplicate key value violates unique constraint "asef_events_project_id_sequence_key"');
           tables.events.push({
             project_id: params[0], sequence: params[1], event_id: params[2], type: params[3],
             pipeline_state: params[4], stage_index: params[5], task_id: params[6], actor: params[7],
-            idempotency_key: params[8], prev_hash: params[9], event_hash: params[10], hmac_signature: params[11], payload: params[12]
+            idempotency_key: params[8], prev_hash: params[9], event_hash: params[10], hmac_signature: params[11], payload: params[12],
+            created_at: new Date().toISOString()
           });
           return { rows: [] };
         }
@@ -682,6 +686,47 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
   );
   const okUpdate = await adapter.upsertTaskWithFenceTransactional('pg-proj', { id: 'TASK-PG', status: 'COMPLETED' }, { workerId: pgLoser, fenceToken: rNew.fenceToken });
   assert.equal(okUpdate.status, 'COMPLETED');
+
+  // Orchestrator end-to-end integration using createPersistenceAdapter({ adapterType: 'postgres', pool })
+  const { createPersistenceAdapter } = require('../engine/persistence/persistence-adapter');
+  const pgPool = createAcidPgPoolHarness();
+  const dirA = makeTmpDir('asef-pg-orch-a-');
+  const dirB = makeTmpDir('asef-pg-orch-b-');
+  try {
+    const adapterCheck = createPersistenceAdapter(dirA, { adapterType: 'postgres', pool: pgPool });
+    assert.equal(adapterCheck.kind, 'postgresql');
+    const orchA = new AutonomousOrchestrator(dirA, {
+      backend: 'mock',
+      allowMockFallback: true,
+      allowMockVerification: true,
+      adapterType: 'postgres',
+      pool: pgPool
+    });
+    const orchRes = await orchA.run({
+      projectId: 'pg-orch-sim',
+      problemStatement: 'Build a minimal REST API service',
+      deploymentTarget: 'staging',
+      ephemeralSigningKey: true,
+      dryRunDeployment: true
+    });
+    assert.equal(orchRes.success, true);
+    assert.equal(orchRes.lifecycleState, PIPELINE_STATES.COMPLETED);
+
+    const orchB = new AutonomousOrchestrator(dirB, {
+      backend: 'mock',
+      allowMockFallback: true,
+      allowMockVerification: true,
+      adapterType: 'postgres',
+      pool: pgPool
+    });
+    await orchB.lifecycle.syncFromAdapter('pg-orch-sim');
+    assert.equal(orchB.getStatus().lifecycleState, PIPELINE_STATES.COMPLETED);
+    const pgEvs = await orchB.lifecycle.adapter.readEvents('pg-orch-sim');
+    assert.ok(pgEvs.some(e => e.type === 'STATE_COMPLETED'));
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
 });
 
 test('Claim-Bound Single-Use Approval Tokens & CLI Secret Isolation + Full Process-Tree Cancellation', async () => {
@@ -749,16 +794,19 @@ test('Claim-Bound Single-Use Approval Tokens & CLI Secret Isolation + Full Proce
     const waitPid = new Promise((resolve) => {
       const iv = setInterval(() => {
         if (fs.existsSync(pidFile)) {
-          clearInterval(iv);
-          ctrl.abort();
-          resolve(parseInt(fs.readFileSync(pidFile, 'utf8'), 10));
+          const rawPid = fs.readFileSync(pidFile, 'utf8').trim();
+          if (/^\d+$/.test(rawPid)) {
+            clearInterval(iv);
+            ctrl.abort();
+            resolve(parseInt(rawPid, 10));
+          }
         }
       }, 40);
     });
 
     const treePromise = executeInSandbox('node parent.js', { projectDir: dir, timeoutMs: 15000, abortSignal: ctrl.signal });
     const [gcPid, sandboxRes] = await Promise.all([waitPid, treePromise]);
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, 250));
     assert.equal(sandboxRes.passed, false);
     assert.match(sandboxRes.error || '', /aborted/i);
     let gcAlive = true;
