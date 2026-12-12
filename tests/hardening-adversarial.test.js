@@ -396,7 +396,8 @@ test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclai
       "const repo = new TaskRepository(dir);",
       "const store = new EventStore(dir);",
       "if (mode === 'claim-hold') {",
-      "  const claim = repo.claimLease('TASK-MP', workerId, 180);",
+      "  const ttl = parseInt(process.argv[5] || '1200', 10);",
+      "  const claim = repo.claimLease('TASK-MP', workerId, ttl);",
       "  console.log(JSON.stringify(claim));",
       "} else if (mode === 'stale-write') {",
       "  const token = parseInt(process.argv[5], 10);",
@@ -437,7 +438,7 @@ test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclai
     const loserId = winner.id === 'proc-worker-1' ? 'proc-worker-2' : 'proc-worker-1';
 
     // 2. Let winner lease expire, loser process reclaims with bumped fenceToken
-    await new Promise(r => setTimeout(r, 240));
+    await new Promise(r => setTimeout(r, 1350));
     taskRepo.reclaimExpiredLeases();
     const reclaimOut = JSON.parse(await runProc(['claim-hold', loserId]));
     assert.equal(reclaimOut.acquired, true);
