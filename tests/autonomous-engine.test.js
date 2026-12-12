@@ -408,7 +408,7 @@ test('Autonomous Software Factory: Clean-Room Webhook Dispatch Benchmark with Re
 
     // Verify independent 3-Layer ExternalBenchmarkEvaluator passed all dimensions including behavioral probes
     assert.equal(report.externalEvaluation.passed, true, `External eval failed: ${JSON.stringify(report.externalEvaluation)}`);
-    assert.equal(report.externalEvaluation.classification, 'PRODUCTION_GENERATION_PASS');
+    assert.equal(report.externalEvaluation.classification, 'SIMULATION_PASS');
     assert.equal(report.externalEvaluation.externalTestExitCode, 0);
     assert.equal(report.externalEvaluation.eventChainValid, true);
     assert.ok(report.externalEvaluation.layers.layer2_functional_behavioral.score >= 35, 'Expected Layer 2 behavioral acceptance >= 35');
@@ -445,6 +445,7 @@ test('Autonomous Software Factory: Production Target Enforces Human Approval Gat
   const dir = makeTmpDir('asef-prod-gate-');
   try {
     const orchestrator = new AutonomousOrchestrator(dir, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -534,6 +535,7 @@ test('Autonomous Orchestrator: Integration Checkpoint Triggers Rework and Contex
     };
 
     const orchestrator = new AutonomousOrchestrator(dir, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       maxReworkCycles: 1
@@ -641,6 +643,7 @@ test('Autonomy Modes & DeploymentManager: Assisted Mode Gates Stage 4, Crash Res
     // 2. Assisted autonomy halts at BLOCKED awaiting confirmation before Stage 4 execution
     fs.rmSync(path.join(dir, 'Dockerfile'), { force: true });
     const orchestrator = new AutonomousOrchestrator(dir, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,

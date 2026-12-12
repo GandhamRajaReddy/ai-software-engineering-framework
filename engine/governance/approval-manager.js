@@ -167,14 +167,13 @@ class ApprovalManager {
     if (!fs.existsSync(this.approvalsFile)) {
       return { approvals: [], usedTokenIds: [] };
     }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.approvalsFile, 'utf8'));
-      if (!Array.isArray(parsed.approvals)) parsed.approvals = [];
-      if (!Array.isArray(parsed.usedTokenIds)) parsed.usedTokenIds = [];
-      return parsed;
-    } catch (e) {
-      return { approvals: [], usedTokenIds: [] };
+    const store = JSON.parse(fs.readFileSync(this.approvalsFile, 'utf8'));
+    if (!Array.isArray(store?.approvals) ||
+        (store.usedTokenIds !== undefined && !Array.isArray(store.usedTokenIds))) {
+      throw new Error('Approval state is malformed.');
     }
+    store.usedTokenIds ??= [];
+    return store;
   }
 
   saveAll(data) {
@@ -194,19 +193,30 @@ class ApprovalManager {
   /**
    * Checks whether an explicit approval record is valid, unscoped mismatch-free, and unexpired
    */
+  _signRecord(record) {
+    const claims = [
+      record.id, record.projectId, record.operation, record.scopeKey, record.status,
+      record.approver, record.approverRole, record.tokenJti, record.expiresAtMs
+    ];
+    return crypto.createHmac('sha256', this.approvalSecret).update(JSON.stringify(claims)).digest('hex');
+  }
+
   _isApprovalRecordValid(rec, operation, details = {}) {
-    if (!rec || rec.status !== 'APPROVED') return false;
-    if (rec.operation !== operation) return false;
-    if (rec.projectId && (details.projectId || this.projectId) && rec.projectId !== (details.projectId || this.projectId)) {
+    if (!rec || rec.status !== 'APPROVED' || rec.operation !== operation) return false;
+    if (rec.projectId !== (details.projectId || this.projectId) || rec.scopeKey !== (details.scopeKey || null)) return false;
+    if (!Number.isFinite(rec.expiresAtMs) || rec.expiresAtMs <= Date.now()) return false;
+    if (!rec.approver || NON_HUMAN_AGENT_IDS.has(String(rec.approver).trim().toLowerCase())) return false;
+    try {
+      ApprovalManager.assertRoleAuthorized(operation, rec.approverRole);
+    } catch {
       return false;
     }
-    if (details.scopeKey && rec.scopeKey && rec.scopeKey !== details.scopeKey) {
-      return false;
-    }
-    if (rec.expiresAtMs && rec.expiresAtMs <= Date.now()) {
-      return false;
-    }
-    return true;
+    if (!this.requireAuthToken) return true;
+    if (!this.approvalSecret || !rec.authenticated || !rec.tokenJti ||
+        !/^[a-f0-9]{64}$/.test(rec.recordSignature || '')) return false;
+    return crypto.timingSafeEqual(
+      Buffer.from(rec.recordSignature, 'hex'), Buffer.from(this._signRecord(rec), 'hex')
+    );
   }
 
   /**
@@ -300,6 +310,11 @@ class ApprovalManager {
         requestRecord.approverRole = (tokenClaims && tokenClaims.role) || (response && response.role) || 'operator';
         requestRecord.tokenJti = tokenClaims ? tokenClaims.jti : null;
         requestRecord.authenticated = verifiedAuthenticated;
+        if (tokenClaims) {
+          requestRecord.expiresAtMs = Math.min(requestRecord.expiresAtMs, tokenClaims.exp);
+          requestRecord.expiresAt = new Date(requestRecord.expiresAtMs).toISOString();
+          requestRecord.recordSignature = this._signRecord(requestRecord);
+        }
         store.approvals.push(requestRecord);
         this.saveAll(store);
       });
@@ -317,10 +332,11 @@ class ApprovalManager {
     const returnedId = this.adapter.withLock(() => {
       const store = this.loadAll();
       const pendingExisting = store.approvals.find(
-        a => a.operation === operation &&
+        a => a.projectId === requestRecord.projectId &&
+             a.operation === operation &&
              a.status === 'PENDING' &&
              (!a.expiresAtMs || a.expiresAtMs > Date.now()) &&
-             (!details.scopeKey || a.scopeKey === details.scopeKey)
+             a.scopeKey === requestRecord.scopeKey
       );
       if (pendingExisting) {
         return pendingExisting.id;
@@ -394,6 +410,7 @@ class ApprovalManager {
         authenticated = true;
       }
 
+      if (record.status !== 'PENDING') throw new Error(`Approval request '${approvalId}' is already resolved.`);
       const ttlMs = (authOptions && authOptions.ttlMs) || this.defaultTtlMs;
       const resolvedRole = (tokenClaims && tokenClaims.role) || (authOptions && authOptions.role) || 'operator';
       if (approved) {
@@ -406,7 +423,8 @@ class ApprovalManager {
       record.comment = comment;
       record.authenticated = authenticated;
       record.resolvedAt = new Date().toISOString();
-      record.expiresAtMs = Date.now() + ttlMs;
+      record.expiresAtMs = Math.min(record.expiresAtMs, Date.now() + ttlMs, tokenClaims?.exp ?? Infinity);
+      if (tokenClaims) record.recordSignature = this._signRecord(record);
       record.expiresAt = new Date(record.expiresAtMs).toISOString();
       record.approvalDigest = crypto.createHash('sha256')
         .update(`${record.id}:${record.projectId}:${record.operation}:${record.approver}:${record.status}:${record.resolvedAt}`)

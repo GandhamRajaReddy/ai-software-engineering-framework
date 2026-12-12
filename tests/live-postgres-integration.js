@@ -171,6 +171,7 @@ async function runSuite() {
     // 4. Full AutonomousOrchestrator pipeline execution with PostgresPersistenceAdapter sync/flush
     const orchProjectId = `pg-orch-${Date.now()}`;
     const orch1 = new AutonomousOrchestrator(dir1, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -189,6 +190,7 @@ async function runSuite() {
 
     // Sync into brand-new clean directory directly from PostgreSQL
     const orch2 = new AutonomousOrchestrator(dir2, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -201,6 +203,8 @@ async function runSuite() {
     assert.equal(syncedState.lifecycleState, PIPELINE_STATES.COMPLETED);
     const pgEvents = await orch2.lifecycle.adapter.readEvents(orchProjectId);
     assert.ok(pgEvents.some(e => e.type === 'STATE_COMPLETED'), 'Postgres must hold STATE_COMPLETED event');
+    assert.deepEqual(orch2.lifecycle.eventStore.readAll(), pgEvents);
+    assert.equal(orch2.lifecycle.eventStore.verifyIntegrity({ requireNonEmpty: true }).valid, true);
 
     // Cleanup test rows
     await pool.query('DELETE FROM asef_events WHERE project_id IN ($1, $2)', [projectId, orchProjectId]);

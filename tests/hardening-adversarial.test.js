@@ -141,6 +141,7 @@ test('Stale Verification Rejection on Resume: Source Mutation After Stage 5 Forc
   try {
     let verifyStageRuns = 0;
     const orchestrator = new AutonomousOrchestrator(dir, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -174,8 +175,10 @@ test('Stale Verification Rejection on Resume: Source Mutation After Stage 5 Forc
       }
     });
 
-    assert.equal(second.success, true);
-    assert.equal(second.lifecycleState, PIPELINE_STATES.COMPLETED);
+    assert.equal(second.awaitingApproval, true);
+    assert.equal(second.lifecycleState, PIPELINE_STATES.BLOCKED);
+    assert.notEqual(second.approvalId, first.approvalId);
+    assert.notEqual(second.state.verifiedSourceTreeHash, hashBeforeMutation);
     const events = new EventStore(dir).readAll();
     const staleEvents = events.filter(e => e.type === 'STALE_VERIFICATION_DETECTED');
     assert.ok(staleEvents.length >= 1, 'Expected STALE_VERIFICATION_DETECTED event when source mutated after Stage 5');
@@ -299,7 +302,7 @@ test('Deployment Rollback Verification: Failing Staging V2 Automatically Restore
       "srv.listen(parseInt(process.env.PORT || '3000', 10), '0.0.0.0');"
     ].join('\n'), 'utf8');
 
-    const dm = new DeploymentManager(dir);
+    const dm = new DeploymentManager(dir, { localOnly: true });
     const v1 = await dm.deployAndVerify({ projectId: 'rb-demo', target: 'staging' });
     assert.equal(v1.success, true);
     assert.equal(v1.record.status, 'HEALTHY');
@@ -579,7 +582,7 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
             project_id: params[0], sequence: params[1], event_id: params[2], type: params[3],
             pipeline_state: params[4], stage_index: params[5], task_id: params[6], actor: params[7],
             idempotency_key: params[8], prev_hash: params[9], event_hash: params[10], hmac_signature: params[11], payload: params[12],
-            created_at: new Date().toISOString()
+            event_record: params[13], created_at: params[14]
           });
           return { rows: [] };
         }
@@ -697,6 +700,7 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
     const adapterCheck = createPersistenceAdapter(dirA, { adapterType: 'postgres', pool: pgPool });
     assert.equal(adapterCheck.kind, 'postgresql');
     const orchA = new AutonomousOrchestrator(dirA, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -714,6 +718,7 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
     assert.equal(orchRes.lifecycleState, PIPELINE_STATES.COMPLETED);
 
     const orchB = new AutonomousOrchestrator(dirB, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,
@@ -812,6 +817,11 @@ test('Claim-Bound Single-Use Approval Tokens & CLI Secret Isolation + Full Proce
     assert.match(sandboxRes.error || '', /aborted/i);
     let gcAlive = true;
     try { process.kill(gcPid, 0); } catch (e) { gcAlive = false; }
+    if (gcAlive && process.platform === 'linux') {
+      // A container init may leave a dead process as a zombie until it reaps the exit status.
+      const status = fs.readFileSync(`/proc/${gcPid}/stat`, 'utf8');
+      gcAlive = status.slice(status.lastIndexOf(')') + 2, status.lastIndexOf(')') + 3) !== 'Z';
+    }
     assert.equal(gcAlive, false, `Grandchild PID ${gcPid} must be terminated on cancellation`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -829,7 +839,7 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
     fs.writeFileSync(path.join(rbDir, 'db', 'schema.sql'), 'CREATE TABLE items (id INT PRIMARY KEY);\n', 'utf8');
     fs.writeFileSync(path.join(rbDir, 'server.js'), "const http=require('http');http.createServer((q,s)=>{s.writeHead(200);s.end('{\"status\":\"ok\"}');}).listen(parseInt(process.env.PORT||'3000',10),'0.0.0.0');", 'utf8');
 
-    const dm = new DeploymentManager(rbDir);
+    const dm = new DeploymentManager(rbDir, { localOnly: true });
     const v1 = await dm.deployAndVerify({ projectId: 'compat-app', target: 'staging' });
     assert.equal(v1.success, true);
 
@@ -883,30 +893,10 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
     assert.equal(recRep.externalEvaluation.totalScore, 100);
     assert.ok(recRep.telemetry && Array.isArray(recRep.telemetry.promptAndResponseHashes));
 
-    // Direct-llm recovery without provider credentials must fail closed cleanly (never forge isMock=false success)
-    const savedAnthropic = process.env.ANTHROPIC_API_KEY;
-    const savedOpenAI = process.env.OPENAI_API_KEY;
-    const savedGemini = process.env.GEMINI_API_KEY;
-    delete process.env.ANTHROPIC_API_KEY;
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.GEMINI_API_KEY;
-    const recFailDir = makeTmpDir('asef-adv-rec-failclosed-');
-    try {
-      const failRep = await runRecoveryBenchmark({
-        suite: 'webhook-dispatch',
-        backend: 'direct-llm',
-        allowMockFallback: false,
-        targetDir: recFailDir,
-        ephemeralSigningKey: true
-      });
-      assert.equal(failRep.passed, false, 'Unauthenticated direct-llm recovery must fail closed without mock fallback');
-      assert.equal(failRep.classification, 'FAILED');
-    } finally {
-      if (savedAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = savedAnthropic;
-      if (savedOpenAI !== undefined) process.env.OPENAI_API_KEY = savedOpenAI;
-      if (savedGemini !== undefined) process.env.GEMINI_API_KEY = savedGemini;
-      fs.rmSync(recFailDir, { recursive: true, force: true });
-    }
+    await assert.rejects(
+      runRecoveryBenchmark({ suite: 'webhook-dispatch', backend: 'direct-llm' }),
+      /requires? an isolated acceptance evaluator/i
+    );
   } finally {
     fs.rmSync(recDir, { recursive: true, force: true });
   }
@@ -916,6 +906,7 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
   try {
     let srvAttempts = 0;
     const orch = new AutonomousOrchestrator(depReworkDir, {
+      trustedFixture: true,
       backend: 'mock',
       allowMockFallback: true,
       allowMockVerification: true,

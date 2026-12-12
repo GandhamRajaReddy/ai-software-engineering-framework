@@ -22,11 +22,9 @@ const ALLOWED_EXTENSIONLESS_FILES = new Set([
 ]);
 
 const PROTECTED_PATHS = [
-  /^\.git(\/|\\|$)/,
-  /^node_modules(\/|\\|$)/,
-  /(?:^|[/\\])\.env(\.(?!example$).*|$)/,
-  /^bin[/\\]asef\.js$/,
-  /^\.asef[/\\]evidence-registry\.json$/ // Evidence registry is append-only via evidence manager
+  /(?:^|\/)(?:\.git|node_modules|\.asef)(?:\/|$)/i,
+  /(?:^|\/)\.env(\.(?!example(?:\/|$)).*|\/|$)/i,
+  /^bin\/asef\.js$/i
 ];
 
 const DISALLOWED_EXTENSIONS = new Set([
@@ -55,46 +53,40 @@ function validatePathContainment(relPath, projectDir) {
     throw new Error('Relative path must be a non-empty string');
   }
 
-  // Normalize path separators
-  const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const resolvedProject = path.resolve(projectDir);
-  const resolvedTarget = path.resolve(resolvedProject, normalizedRel);
+  const segments = relPath.replace(/\\/g, '/').split('/');
+  if (segments.some(segment => segment === '..')) {
+    throw new Error(`Path Traversal Blocked: "${relPath}" contains a parent path segment`);
+  }
+  if (!segments[0] || segments.some(segment => /[:\x00-\x1f]|[. ]$/.test(segment) && segment !== '.')) {
+    throw new Error(`Invalid relative artifact path "${relPath}"`);
+  }
+  const normalizedRel = segments.filter(segment => segment && segment !== '.').join('/');
+  if (!normalizedRel) throw new Error('Target must name a file within the project');
+  const resolvedProject = fs.realpathSync(projectDir);
+  const resolvedTarget = path.join(resolvedProject, ...normalizedRel.split('/'));
 
-  // 1. Root containment check
-  const projectWithSep = resolvedProject.endsWith(path.sep) ? resolvedProject : resolvedProject + path.sep;
-  if (!resolvedTarget.startsWith(projectWithSep) && resolvedTarget !== resolvedProject) {
-    throw new Error(`Path Traversal Blocked: Target path "${relPath}" escapes project root "${resolvedProject}"`);
+  if (PROTECTED_PATHS.some(pattern => pattern.test(normalizedRel))) {
+    throw new Error(`Protected Path Violation: Writing to protected system path "${normalizedRel}" is forbidden`);
   }
 
-  // 2. Protected path check
-  for (const pattern of PROTECTED_PATHS) {
-    if (pattern.test(normalizedRel)) {
-      throw new Error(`Protected Path Violation: Writing to protected system path "${normalizedRel}" is forbidden`);
-    }
-  }
-
-  // 3. Extension allowlist/blocklist check
   const ext = path.extname(normalizedRel).toLowerCase();
   if (DISALLOWED_EXTENSIONS.has(ext)) {
     throw new Error(`Dangerous File Extension Blocked: Extension "${ext}" is forbidden by security policy`);
   }
 
-  // 4. Symlink escape check
-  let checkDir = path.dirname(resolvedTarget);
-  while (checkDir.length >= resolvedProject.length) {
-    if (fs.existsSync(checkDir)) {
-      try {
-        const real = fs.realpathSync(checkDir);
-        if (!real.startsWith(resolvedProject)) {
-          throw new Error(`Symlink Traversal Blocked: Directory "${checkDir}" points to external target "${real}"`);
-        }
-      } catch (e) {
-        // Directory may not exist yet, continue
-      }
+  let current = resolvedProject;
+  const components = normalizedRel.split('/');
+  for (const [index, component] of components.entries()) {
+    current = path.join(current, component);
+    const entry = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!entry) break;
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symlink Traversal Blocked: "${current}" is a symbolic link`);
     }
-    const parent = path.dirname(checkDir);
-    if (parent === checkDir) break;
-    checkDir = parent;
+    const isFile = index === components.length - 1;
+    if (isFile ? !entry.isFile() || entry.nlink !== 1 : !entry.isDirectory()) {
+      throw new Error(`Invalid artifact path component "${current}"`);
+    }
   }
 
   return {
@@ -111,6 +103,13 @@ function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metad
     metadata.leaseGuard();
   }
   const { relativePath, absolutePath } = validatePathContainment(relPath, projectDir);
+
+  if (metadata.allowedPaths && !metadata.allowedPaths.has(relativePath)) {
+    throw new Error(`Write blocked: "${relativePath}" is outside the task file set.`);
+  }
+  if (metadata.forbiddenPaths?.has(relativePath)) {
+    throw new Error(`Cross-task write blocked: "${relativePath}" is owned by another task.`);
+  }
 
   // Optimistic concurrency guard: if expectedBaseHashes is provided, verify disk state didn't diverge
   if (metadata.expectedBaseHashes && Object.prototype.hasOwnProperty.call(metadata.expectedBaseHashes, relativePath)) {
@@ -180,12 +179,9 @@ function collectArtifactsSafely(content, defaultTargetArtifact, projectDir = pro
       (!languageTags.has(relPath.toLowerCase()) || extractedViaInnerComment || ALLOWED_EXTENSIONLESS_FILES.has(baseName)) &&
       (relPath.includes('.') || ALLOWED_EXTENSIONLESS_FILES.has(baseName));
     if (isFilePath) {
-      if (metadata.forbiddenPaths && metadata.forbiddenPaths.has(relPath)) {
-        console.warn(`[Artifact Integrity Warning] Skipped cross-task write to "${relPath}" owned by peer batch task.`);
-        continue;
-      }
       try {
-        const record = writeArtifactSafely(relPath, fileContent, projectDir, metadata);
+        const { relativePath } = validatePathContainment(relPath, projectDir);
+        const record = writeArtifactSafely(relativePath, fileContent, projectDir, metadata);
         collected.push(record);
       } catch (err) {
         console.warn(`[Artifact Integrity Warning] Skipped unsafe artifact "${relPath}": ${err.message}`);

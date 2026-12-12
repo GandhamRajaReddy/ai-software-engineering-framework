@@ -8,17 +8,41 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { scanDirectory } = require('../../cli/skillspector-scanner');
 const { detectDrift } = require('../../cli/drift-detector');
 const { recordEvidence, computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-registry');
 const { AntiHallucinationEnforcer } = require('../../anti_hallucination/runtime_enforcement');
 
+function getTestSummary(stdout, stderr) {
+  const output = `${stdout || ''}\n${stderr || ''}`;
+  const nodeSummary = Object.fromEntries(
+    Array.from(output.matchAll(/^(?:#|ℹ) (tests|pass|fail|cancelled|skipped|todo) (\d+)\s*$/gm),
+      ([, key, count]) => [key, Number(count)])
+  );
+  if (nodeSummary.tests !== undefined) {
+    const { tests, pass, fail, cancelled, skipped, todo } = nodeSummary;
+    if ([tests, pass, fail, cancelled, skipped, todo].every(Number.isSafeInteger) &&
+        tests > 0 && pass === tests && fail === 0 && cancelled === 0 && skipped === 0 && todo === 0) {
+      return { format: 'node-test', total: tests, passed: pass };
+    }
+    return null;
+  }
+
+  const unit = output.match(/^Ran (\d+) tests? in .*\r?\n\s*OK\s*$/m);
+  const pytest = output.match(/^(?:=+\s*)?(\d+) passed in [\d.]+s(?:\s*=+)?\s*$/m);
+  const total = Number((unit || pytest)?.[1] || 0);
+  return total > 0 ? { format: unit ? 'unittest' : 'pytest', total, passed: total } : null;
+}
+
 class IndependentVerifier {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.verifierAgentId = options.verifierAgentId || 'test_lead';
     this.agentRegistry = options.agentRegistry || null;
+    this.runnerIdentity = options.runnerIdentity || null;
+    this.executeCommand = options.executeCommand || executeInSandbox;
   }
 
   _hasPytestInstalled(pyBin) {
@@ -114,6 +138,7 @@ class IndependentVerifier {
     expectedFiles = [],
     strictMode = true,
     isMock = false,
+    allowMock = false,
     loadedSkills = [],
     abortSignal = null
   } = {}) {
@@ -200,22 +225,26 @@ class IndependentVerifier {
     let evidenceRecord = null;
 
     if (cmd && cmd !== 'none') {
-      testExec = await executeInSandbox(cmd, {
+      testExec = await this.executeCommand(cmd, {
         projectDir: this.projectDir,
         cwd: this.projectDir,
         timeoutMs: 120000,
         abortSignal
       });
 
+      const summary = getTestSummary(testExec.stdout, testExec.stderr);
+      const sourceUnchanged = diagnostics.sourceTreeHash === computeSourceTreeHash(this.projectDir);
+      const passed = testExec.passed && Boolean(summary) && sourceUnchanged;
+
       evidenceRecord = recordEvidence(this.projectDir, {
         type: 'TEST_EXECUTION',
         command: cmd,
         exitCode: testExec.exitCode,
-        passed: testExec.passed,
+        passed,
         durationMs: testExec.durationMs,
         isMock: Boolean(isMock),
         reviewer: this.verifierAgentId,
-        summary: testExec.passed
+        summary: passed
           ? `Independent test execution passed cleanly (${cmd}, Exit 0)`
           : `Independent test execution failed (Exit ${testExec.exitCode})`,
         provenance: {
@@ -225,6 +254,8 @@ class IndependentVerifier {
           loadedSkills
         },
         details: {
+          testSummary: summary,
+          runnerIdentity: this.runnerIdentity,
           stdoutSnippet: (testExec.stdout || '').slice(0, 2000),
           stderrSnippet: (testExec.stderr || '').slice(0, 2000)
         }
@@ -233,34 +264,20 @@ class IndependentVerifier {
       diagnostics.checks.tests = {
         command: cmd,
         exitCode: testExec.exitCode,
-        passed: testExec.passed,
+        passed,
         durationMs: testExec.durationMs,
         stdout: (testExec.stdout || '').slice(0, 1500),
         stderr: (testExec.stderr || '').slice(0, 1500)
       };
 
       if (!testExec.passed) {
-        diagnostics.reworkReasons.push(
-          `Test command "${cmd}" failed with Exit Code ${testExec.exitCode}: ${(testExec.stderr || testExec.stdout).slice(0, 800)}`
-        );
-      } else {
-        // Enforce Test Lead rule: reject zero-test / skipped-runner false positives
-        const combinedOut = `${testExec.stdout || ''}\n${testExec.stderr || ''}`;
-        const zeroTestsExecuted =
-          /tests\s+0\b/i.test(combinedOut) ||
-          /Tests:\s*0\s+total/i.test(combinedOut) ||
-          /collected 0 items/i.test(combinedOut) ||
-          /ran 0 tests/i.test(combinedOut) ||
-          /no tests ran/i.test(combinedOut) ||
-          /skipping running files/i.test(combinedOut);
-        if (zeroTestsExecuted) {
-          diagnostics.reworkReasons.push(
-            `Test command "${cmd}" exited 0 but executed 0 tests (false-green rejected by Test Lead policy).`
-          );
-        }
+        const output = testExec.stderr || testExec.stdout || testExec.error || '';
+        diagnostics.reworkReasons.push(`Test command "${cmd}" failed with Exit Code ${testExec.exitCode}: ${output.slice(0, 800)}`);
+      } else if (!summary) {
+        diagnostics.reworkReasons.push(`Test command "${cmd}" executed 0 tests or did not report a complete passing test run.`);
       }
-
-      if (strictMode && isMock) {
+      if (!sourceUnchanged) diagnostics.reworkReasons.push('Project inputs changed during verification.');
+      if (strictMode && isMock && !allowMock) {
         diagnostics.reworkReasons.push('Strict verification rejects mock-backed execution evidence for production release.');
       }
     } else if (strictMode) {
@@ -287,42 +304,32 @@ class IndependentVerifier {
       };
     }
 
-    const expectedFiles = task.targetFiles || task.expected_artifacts || [];
-    if (expectedFiles.length > 0 && taskResult && Array.isArray(taskResult.collectedFiles)) {
-      const grounding = AntiHallucinationEnforcer.verifyFilesystemGrounding(this.projectDir, taskResult.collectedFiles);
-      if (!grounding.valid) {
-        return {
-          passed: false,
-          error: `Filesystem grounding failed for task "${task.id}": ${grounding.reason}`
-        };
+    const expectedFiles = task.expected_artifacts || task.targetFiles || [];
+    const collectedFiles = taskResult?.collectedFiles || [];
+    for (const rel of new Set([...expectedFiles, ...collectedFiles])) {
+      let full;
+      try {
+        full = validatePathContainment(rel, this.projectDir).absolutePath;
+      } catch (error) {
+        return { passed: false, error: error.message };
       }
-    }
-
-    // Check completeness of newly written task files
-    const targetChecks = (taskResult && Array.isArray(taskResult.collectedFiles))
-      ? taskResult.collectedFiles
-      : expectedFiles;
-
-    for (const rel of targetChecks) {
-      const full = path.resolve(this.projectDir, rel);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        const content = fs.readFileSync(full, 'utf8');
-        const comp = AntiHallucinationEnforcer.verifyOutputCompleteness(content);
-        if (!comp.valid) {
-          return {
-            passed: false,
-            error: `Output completeness failed in ${rel}: ${comp.reason}`
-          };
-        }
+      if (!fs.existsSync(full)) {
+        return { passed: false, error: `Required task output "${rel}" is missing for "${task.id}".` };
+      }
+      const content = fs.readFileSync(full, 'utf8');
+      const comp = AntiHallucinationEnforcer.verifyOutputCompleteness(content);
+      if (!comp.valid) {
+        return { passed: false, error: `Output completeness failed in ${rel}: ${comp.reason}` };
       }
     }
 
     // If task declares an explicit verification command, run it in sandbox
     if (task.verification_command) {
-      const testRes = await executeInSandbox(task.verification_command, {
+      const testRes = await this.executeCommand(task.verification_command, {
         projectDir: this.projectDir,
         cwd: this.projectDir,
-        timeoutMs: 60000
+        timeoutMs: 60000,
+        abortSignal: options.abortSignal
       });
       if (!testRes.passed) {
         return {

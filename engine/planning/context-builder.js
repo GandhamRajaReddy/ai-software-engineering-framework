@@ -1,3 +1,4 @@
+const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 /**
  * Token-Budgeted Context Builder
  * Eliminates cross-stage context amnesia by assembling compressed, grounded context:
@@ -91,7 +92,12 @@ class ContextBuilder {
     let used = 0;
     for (const rel of candidates) {
       if (used >= maxChars) break;
-      const full = path.resolve(this.projectDir, rel);
+      let full;
+      try {
+        full = validatePathContainment(rel, this.projectDir).absolutePath;
+      } catch {
+        continue;
+      }
       const relCheck = path.relative(this.projectDir, full);
       if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
       if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;

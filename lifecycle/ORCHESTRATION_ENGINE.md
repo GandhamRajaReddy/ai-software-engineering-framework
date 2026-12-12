@@ -2,9 +2,9 @@
 
 > **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
 > **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
-> **Status:** Active & Production Hardened (72 Automated Framework Tests Passing)
+> **Support:** Isolated Node.js generation and verification, plus trusted fixture benchmarks
 
-The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into one coherent, automated, and tamper-proof development lifecycle.
+The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into a single development lifecycle.
 
 ---
 
@@ -110,12 +110,18 @@ node bin/asef.js pipeline rollback 2
 - Reverts to Stage 2 (`02_ARCHITECTURE`) if tests fail or assumptions require architectural re-evaluation.
 - Resets downstream stages to `PENDING` to prevent stale contract execution.
 
-### 5. Autonomous End-to-End Factory Run & Clean-Room Benchmarks
+### 5. Isolated Generation and Verification
+
+Configure a trusted Node Docker image by digest as described in the repository README.
+
 ```bash
-node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging --backend direct-llm
-node bin/asef.js benchmark --suite all
+node bin/asef.js create --dir ./product --problem "Build a minimal Node.js HTTP API" --target none
+node bin/asef.js benchmark --backend mock --suite all
 ```
-- Runs the modular `engine/` control plane (`persistence/`, `planning/`, `registries/`, `governance/`, `runtime/`, `verification/`, `deployment/`, `observability/`) with file-locked `JsonFilePersistenceAdapter` (plus `PostgresPersistenceAdapter`), monotonic lease fencing tokens, stale-verification hash invalidation on resume, deny-by-default tool authorization, verified rollback snapshots, and a 3-layer behavioral `ExternalBenchmarkEvaluator` classifying runs strictly as `PRODUCTION_GENERATION_PASS`, `SIMULATION_PASS`, or `FAILED`.
+
+The controller snapshots the source for each isolated test command. Host state and credentials stay outside that snapshot. The runner uses an unprivileged container, a read-only source mount, a private network namespace with no external network, and disposable scratch storage. The verified workspace can be inspected locally. Staging and production remain blocked until a persistent deployment adapter and an independent acceptance authority can attest the same artifact.
+
+The local JSON journal supports crash recovery. PostgreSQL preserves serialized event records for hash verification, but distributed scheduling remains unsupported until task leases and task state are authoritative in SQL. Historical SQL rows without serialized events require recovery from intact JSONL history.
 
 ### 6. Checkpoint Pause, Approval & Resume
 ```bash

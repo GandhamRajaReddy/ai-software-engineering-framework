@@ -7,6 +7,7 @@
 const {
   printHelp,
   handleInit,
+  handleDoctor,
   handleEvaluateStack,
   handleVerify,
   handleScanSkill,
@@ -44,10 +45,14 @@ switch (command) {
 
   case 'pipeline':
   case 'orchestrate':
-    Promise.resolve(handlePipeline(args.slice(1))).catch(err => {
+    Promise.resolve().then(() => handlePipeline(args.slice(1))).catch(err => {
       console.error(err.message || err);
       process.exit(1);
     });
+    break;
+
+  case 'doctor':
+    process.exitCode = handleDoctor() ? 0 : 1;
     break;
 
   case 'init':

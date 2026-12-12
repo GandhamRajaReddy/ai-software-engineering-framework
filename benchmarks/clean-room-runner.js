@@ -82,7 +82,15 @@ async function runCleanRoomBenchmark(options = {}) {
   const suiteKey = options.suite || 'webhook-dispatch';
   const suite = BENCHMARK_SUITES[suiteKey] || BENCHMARK_SUITES['webhook-dispatch'];
   const requestedBackend = options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
-  const isSimulation = requestedBackend === 'mock' || Boolean(options.allowMockFallback && typeof options.executorFn !== 'function');
+  const isSimulation = typeof options.executorFn === 'function' || requestedBackend === 'mock' || Boolean(options.allowMockFallback && typeof options.executorFn !== 'function');
+
+  if (typeof options.executorFn !== 'function' && requestedBackend !== 'mock') {
+    throw new Error('Live benchmarks require an isolated acceptance evaluator. The built-in benchmark currently supports fixtures.');
+  }
+  if (typeof options.executorFn !== 'function' && options.targetDir &&
+      fs.existsSync(options.targetDir) && fs.readdirSync(options.targetDir).length > 0) {
+    throw new Error('A mock benchmark requires an empty output directory.');
+  }
 
   const targetDir = options.targetDir
     ? path.resolve(options.targetDir)
@@ -92,6 +100,7 @@ async function runCleanRoomBenchmark(options = {}) {
 
   const orchestrator = new AutonomousOrchestrator(targetDir, {
     backend: requestedBackend,
+    trustedFixture: requestedBackend === 'mock' || typeof options.executorFn === 'function',
     allowMockFallback: Boolean(options.allowMockFallback),
     executorFn: options.executorFn
   });
@@ -187,7 +196,15 @@ async function runRecoveryBenchmark(options = {}) {
   const suiteKey = options.suite || 'webhook-dispatch';
   const suite = BENCHMARK_SUITES[suiteKey] || BENCHMARK_SUITES['webhook-dispatch'];
   const requestedBackend = options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
-  const isSimulation = requestedBackend === 'mock' || Boolean(options.allowMockFallback && typeof options.executorFn !== 'function');
+  const isSimulation = typeof options.executorFn === 'function' || requestedBackend === 'mock' || Boolean(options.allowMockFallback && typeof options.executorFn !== 'function');
+
+  if (typeof options.executorFn !== 'function' && requestedBackend !== 'mock') {
+    throw new Error('Live benchmarks require an isolated acceptance evaluator. The built-in benchmark currently supports fixtures.');
+  }
+  if (typeof options.executorFn !== 'function' && options.targetDir &&
+      fs.existsSync(options.targetDir) && fs.readdirSync(options.targetDir).length > 0) {
+    throw new Error('A mock benchmark requires an empty output directory.');
+  }
 
   const targetDir = options.targetDir
     ? path.resolve(options.targetDir)
@@ -358,6 +375,7 @@ if (require.main === module) {
   if ((modeFlag === '--_worker-phase1' || modeFlag === '--_worker-phase2') && optsPath) {
     const opts = JSON.parse(fs.readFileSync(optsPath, 'utf8'));
     const orch = new AutonomousOrchestrator(opts.targetDir, {
+      trustedFixture: opts.backend === 'mock',
       backend: opts.backend,
       allowMockFallback: opts.allowMockFallback
     });

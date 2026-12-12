@@ -1,5 +1,5 @@
 # Stage 1: Build, install dependencies & test
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -10,7 +10,7 @@ COPY server.js ./
 RUN npm test
 
 # Stage 2: Production hardened runtime image
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -29,7 +29,7 @@ COPY --chown=node:node server.js ./server.js
 EXPOSE 3000
 
 # Built-in readiness health check
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/api/readyz || exit 1
+HEALTHCHECK --interval=5s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -Y off --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/readyz || exit 1
 
 CMD ["node", "server.js"]

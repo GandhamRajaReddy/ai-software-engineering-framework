@@ -246,8 +246,9 @@ test('Schema Validator: Validates runtime records against formal JSON schemas', 
   assert.strictEqual(evidenceRes.valid, true);
 });
 
-test('Orchestration Engine: Task DAG Execution with file locks and dual control enforcement', async () => {
-  const root = path.join(__dirname, '..');
+test('Orchestration Engine: Task DAG Execution with file locks and dual control enforcement', async t => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'asef-dag-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const engine = new OrchestrationEngine(root);
 
   // Task DAG execution with independent tasks

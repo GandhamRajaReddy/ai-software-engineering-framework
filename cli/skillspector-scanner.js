@@ -1,5 +1,5 @@
 /**
- * NVIDIA SkillSpector-Compliant Security Scanner
+ * ASEF Static Security Scanner
  * Static analysis engine for AI agent skills, system prompts, tools, and MCP configs.
  * Detects prompt injection, data exfiltration, command execution, privilege escalation, and tool poisoning.
  */
@@ -176,12 +176,12 @@ function scanDirectory(dirPath, extensions = ['.md', '.json', '.js', '.ts', '.py
 }
 
 function formatReportMarkdown(scanResult) {
-  let md = `# SkillSpector Security Audit Report\n\n`;
-  md += `> **Audit Engine:** NVIDIA SkillSpector Static Analysis Protocol v1.0\n`;
-  md += `> **Status:** ${scanResult.passed ? '✅ PASSED (Safe to load)' : '❌ BLOCKED (Security Vulnerabilities Detected)'}\n`;
-  md += `> **Files Scanned:** ${scanResult.scannedFiles || 1}\n\n`;
+  let md = `# ASEF Static Security Check Report\n\n`;
+  md += `> **Audit Engine:** ASEF local pattern checks\n`;
+  md += `> **Status:** ${scanResult.passed ? '✅ No blocking pattern matches' : '❌ Blocking pattern matches'}\n`;
+  md += `> **Files Scanned:** ${scanResult.scannedFiles ?? 1}\n\n`;
 
-  md += `## Vulnerability Summary\n\n`;
+  md += `## Pattern Match Summary\n\n`;
   md += `| Severity | Count | Gate Policy |\n`;
   md += `|:---------|:-----:|:------------|\n`;
   md += `| 🔴 **CRITICAL** | ${scanResult.summary.critical} | Hard Block (0 Allowed) |\n`;
@@ -189,7 +189,7 @@ function formatReportMarkdown(scanResult) {
   md += `| 🟡 **MEDIUM** | ${scanResult.summary.medium} | Warning (Review Required) |\n\n`;
 
   if (scanResult.summary.totalFindings === 0) {
-    md += `✅ **No malicious patterns, prompt injections, or unverified exfiltration vectors found.** All scanned skills and tool contracts comply with NVIDIA SkillSpector safety guidelines.\n`;
+    md += `No configured patterns matched in the scanned files.\n`;
   } else {
     md += `## Detailed Findings\n\n`;
     const filesWithIssues = (scanResult.fileReports || [scanResult]).filter(r => r.findings.length > 0);

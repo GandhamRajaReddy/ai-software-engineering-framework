@@ -27,3 +27,16 @@ npm start
 ```bash
 docker compose up -d
 ```
+
+The dashboard signs in with a tenant ID, a user ID, and that tenant's API key.
+The token is held in page memory for the current session.
+
+For production configuration, set a private `JWT_SECRET` of at least 32 bytes
+and an `ASEF_TENANT_REGISTRY_JSON` object. Each tenant entry has an `apiKey`
+of at least 32 bytes and an explicit `users` list. Supply `POSTGRES_PASSWORD`
+and a matching `DATABASE_URL` pointing at the Compose service `db` on port
+5432. URL-encode the password when constructing the database URL.
+
+Run `docker compose -f 06_deployment_config/docker-compose.yml up -d --build`
+from this example directory. The Compose configuration binds the dashboard
+to loopback. For external access, terminate TLS at your deployment's ingress.

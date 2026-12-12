@@ -29,11 +29,13 @@ class TaskDagPlanner {
 
       const prereqMatch = body.match(/Prerequisites:\*{0,2}\s*([^\r\n]+)/i);
       let dependencies = [];
-      if (prereqMatch && !/none/i.test(prereqMatch[1])) {
+      if (prereqMatch && !/^none[.* ]*$/i.test(prereqMatch[1].trim())) {
         dependencies = prereqMatch[1]
           .split(',')
-          .map(s => s.replace(/[\[\]`*\s]/g, '').trim())
-          .filter(s => /^[A-Z0-9_-]+$/.test(s));
+          .map(s => s.replace(/[\[\]`*\s]/g, '').trim());
+        if (dependencies.some(id => !/^[A-Z0-9_-]+$/.test(id))) {
+          throw new Error(`Invalid dependency list for task ${taskId}`);
+        }
       }
 
       const filesMatch = body.match(/Files:\*{0,2}\s*([^\r\n]+)/i);
@@ -71,23 +73,17 @@ class TaskDagPlanner {
       };
 
       const validation = this.schemaValidator.validate(candidate, 'task_definition_schema.json');
-      if (validation.valid) {
-        tasks.push({
-          ...candidate,
-          id: candidate.task_id,
-          name: candidate.title,
-          assignedAgent: candidate.assigned_agent,
-          dependsOn: candidate.dependencies,
-          targetFiles: candidate.target_files
-        });
+      if (!validation.valid) {
+        throw new Error(`Invalid task ${taskId}: ${validation.errors.join('; ')}`);
       }
-    }
-
-    // Filter out any dependencies referencing non-existent tasks
-    const validIds = new Set(tasks.map(t => t.id));
-    for (const t of tasks) {
-      t.dependsOn = t.dependsOn.filter(dep => validIds.has(dep) && dep !== t.id);
-      t.dependencies = [...t.dependsOn];
+      tasks.push({
+        ...candidate,
+        id: candidate.task_id,
+        name: candidate.title,
+        assignedAgent: candidate.assigned_agent,
+        dependsOn: candidate.dependencies,
+        targetFiles: candidate.target_files
+      });
     }
 
     return tasks;

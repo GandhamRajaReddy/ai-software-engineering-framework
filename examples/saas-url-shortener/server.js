@@ -85,8 +85,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    req.setEncoding('utf8');
+    req.on('data', chunk => {
+      if (res.writableEnded) return;
+      body += chunk;
+      if (Buffer.byteLength(body) > 8192) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Credentials payload too large' }));
+      }
+    });
     req.on('end', () => {
+      if (res.writableEnded) return;
       try {
         const payload = JSON.parse(body || '{}');
         const tenantId = (payload.tenantId || payload.tid || '').trim();

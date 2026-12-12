@@ -34,14 +34,21 @@ class UnifiedLLMClient {
       chains.sort((a, b) => (a.id === preferred ? -1 : b.id === preferred ? 1 : 0));
     }
 
+    const signal = this._getSignal(options);
+    options = { ...options, signal };
+    let attempts = 0;
     for (const p of chains) {
+      signal.throwIfAborted();
       if (!p.key) continue;
+      if (attempts >= (options.maxProviderAttempts || chains.length)) break;
+      attempts++;
       const startTime = Date.now();
       try {
         const res = await p.fn();
         res.latencyMs = Date.now() - startTime;
         return res;
       } catch (err) {
+        signal.throwIfAborted();
         errors.push({ provider: p.id, error: err.message });
       }
     }
@@ -50,11 +57,9 @@ class UnifiedLLMClient {
   }
 
   _getSignal(options) {
-    const timeoutMs = options.timeoutMs || this.defaultTimeoutMs;
-    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-      return AbortSignal.timeout(timeoutMs);
-    }
-    return undefined;
+    if (options.signal) return options.signal;
+    const timeout = AbortSignal.timeout(options.timeoutMs || this.defaultTimeoutMs);
+    return options.abortSignal ? AbortSignal.any([options.abortSignal, timeout]) : timeout;
   }
 
   async _callAnthropic(messages, options) {
@@ -115,6 +120,7 @@ class UnifiedLLMClient {
       },
       body: JSON.stringify({
         model: options.model || process.env.OPENAI_MODEL || 'gpt-4o',
+        max_completion_tokens: options.maxTokens || 8192,
         messages,
         temperature: options.temperature !== undefined ? options.temperature : 0.2
       }),
@@ -150,6 +156,7 @@ class UnifiedLLMClient {
       },
       body: JSON.stringify({
         model: options.model || 'llama-3.3-70b-versatile',
+        max_tokens: options.maxTokens || 8192,
         messages,
         temperature: options.temperature !== undefined ? options.temperature : 0.2
       }),
@@ -188,6 +195,7 @@ class UnifiedLLMClient {
 
     const modelName = options.model || process.env.GEMINI_MODEL || 'gemini-2.0-flash';
     const body = {
+      generationConfig: { maxOutputTokens: options.maxTokens || 8192 },
       contents: contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: systemMsg ? systemMsg.content : '' }] }]
     };
     if (systemMsg && contents.length > 0) {
@@ -234,6 +242,7 @@ class UnifiedLLMClient {
       },
       body: JSON.stringify({
         model: options.model || 'meta-llama/llama-3.3-70b-instruct:free',
+        max_tokens: options.maxTokens || 8192,
         messages,
         temperature: options.temperature !== undefined ? options.temperature : 0.2
       }),

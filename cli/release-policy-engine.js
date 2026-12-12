@@ -25,7 +25,7 @@ const GATES = [
 /**
  * Evaluates all 7 Release Gates purely based on physical files and immutable evidence
  */
-function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
+function evaluateReleasePolicy(projectDir = process.cwd()) {
   const resolvedDir = path.resolve(projectDir);
   const gateResults = [];
   let totalScore = 0;
@@ -71,7 +71,8 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
   let testPassed = false;
   let testEvidenceMsg = '';
 
-  if (testEvidence.valid && testEvidence.record) {
+  const counts = testEvidence.record?.details?.testSummary;
+  if (testEvidence.valid && Number.isSafeInteger(counts?.total) && counts.total > 0 && counts.passed === counts.total) {
     testPassed = true;
     testEvidenceMsg = `Fresh test evidence verified (Command: "${testEvidence.record.command}", Exit Code 0, Commit: ${testEvidence.record.sourceCommit || 'uncommitted'}, Hash: ${testEvidence.record.sourceHash.slice(0, 8)}).`;
   } else if (testEvidence.stale) {
@@ -81,21 +82,7 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
   } else if (testEvidence.failed) {
     testEvidenceMsg = `BLOCKED: Test execution failed with exit code ${testEvidence.record.exitCode}.`;
   } else {
-    // Check if a verification report document with raw test output exists as fallback
-    const reportPath = path.join(resolvedDir, '05_verification_report.md');
-    if (fs.existsSync(reportPath)) {
-      const reportContent = fs.readFileSync(reportPath, 'utf8');
-      const hasExitCode0 = /exit code:?\s*0/i.test(reportContent) || /test result:?.*0 failed/i.test(reportContent);
-      const isNotPlaceholder = !/\[insert test output\]/i.test(reportContent);
-      if (hasExitCode0 && isNotPlaceholder) {
-        testPassed = true;
-        testEvidenceMsg = `Test verification documented in 05_verification_report.md with confirmed Exit Code 0.`;
-      } else {
-        testEvidenceMsg = `05_verification_report.md exists but lacks proof of test exit code 0.`;
-      }
-    } else {
-      testEvidenceMsg = 'No test execution evidence found in registry or verification report.';
-    }
+    testEvidenceMsg = 'No fresh executable test result with a positive, complete test count was recorded.';
   }
 
   gateResults.push({
@@ -165,32 +152,10 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
   // -------------------------------------------------------------
   // GATE 5: Independent Review & Surgical Scope (10%)
   // -------------------------------------------------------------
-  let reviewPassed = false;
-  let reviewEvidence = 'Independent code review document missing (05_verification/code_review.md).';
-
-  const reviewFiles = [
-    '05_verification/code_review.md',
-    '05_verification_report.md'
-  ];
-  const foundReview = reviewFiles.find(f => fs.existsSync(path.join(resolvedDir, f)));
-
-  if (foundReview) {
-    const reviewContent = fs.readFileSync(path.join(resolvedDir, foundReview), 'utf8');
-    const hasApproval = /(status:\s*\*?\*?\s*approved|verdict:\s*\*?\*?\s*approved|reviewed by|\*\*status:\*\*\s*approved)/i.test(reviewContent);
-    const hasScopeAudit = /(surgical scope|lines changed|patch audit)/i.test(reviewContent);
-
-    if (hasApproval) {
-      reviewPassed = true;
-      reviewEvidence = `Independent review verified in ${foundReview} (Approval confirmed${hasScopeAudit ? ', surgical scope checked' : ''}).`;
-    } else {
-      reviewEvidence = `${foundReview} exists but does not contain an explicit APPROVED status.`;
-    }
-  }
-
   gateResults.push({
     ...GATES[4],
-    passed: reviewPassed,
-    evidence: reviewEvidence
+    passed: false,
+    evidence: 'An authenticated, digest-bound independent review is required.'
   });
 
   // -------------------------------------------------------------
@@ -209,9 +174,11 @@ function evaluateReleasePolicy(projectDir = process.cwd(), options = {}) {
     const hasNonRoot = /^USER\s+(?!root\b)[a-zA-Z0-9_-]+/im.test(dockerContent);
     const hasHealth = /HEALTHCHECK/i.test(dockerContent) || fs.existsSync(composePath);
 
-    if (hasFrom && hasNonRoot) {
+    if (hasFrom && hasNonRoot && hasHealth) {
       deployPassed = true;
       deployEvidence = `Production Dockerfile verified (Multi-stage build, Non-root USER configured${hasHealth ? ', health probe present' : ''}).`;
+    } else if (hasFrom && hasNonRoot) {
+      deployEvidence = 'Dockerfile lacks a health check.';
     } else if (hasFrom && !hasNonRoot) {
       deployEvidence = `Dockerfile found, but runs as ROOT user. Non-root user required for production release.`;
     } else {

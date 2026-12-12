@@ -167,7 +167,8 @@ class JsonFilePersistenceAdapter extends PersistenceAdapter {
     if (!fs.existsSync(filePath)) {
       return { events: [], truncatedTrailingLine: false };
     }
-    const raw = fs.readFileSync(filePath, 'utf8');
+    const bytes = fs.readFileSync(filePath);
+    const raw = bytes.toString('utf8');
     const lines = raw.split(/\r?\n/);
     // Remove purely empty trailing newline segments after the last real line
     while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
@@ -185,7 +186,7 @@ class JsonFilePersistenceAdapter extends PersistenceAdapter {
       try {
         events.push(JSON.parse(line));
       } catch (err) {
-        const isFinalLine = i === lines.length - 1;
+        const isFinalLine = i === lines.length - 1 && !raw.endsWith('\n');
         if (isFinalLine) {
           // Tolerate torn incomplete trailing line from abrupt process crash
           truncatedTrailingLine = true;
@@ -195,11 +196,28 @@ class JsonFilePersistenceAdapter extends PersistenceAdapter {
       }
     }
 
-    return { events, truncatedTrailingLine };
+    return {
+      events,
+      truncatedTrailingLine,
+      durableBytes: truncatedTrailingLine ? bytes.lastIndexOf(10) + 1 : bytes.length,
+      needsDelimiter: !truncatedTrailingLine && events.length > 0 && !raw.endsWith('\n')
+    };
   }
 
   appendEventRecord(record, filePath = this.eventsFile) {
-    appendLineDurableSync(filePath, JSON.stringify(record));
+    // Called while EventStore holds the writer lock.
+    const boundary = this.readEventsStrict(filePath);
+    if (boundary.truncatedTrailingLine) {
+      const fd = fs.openSync(filePath, 'r+');
+      try {
+        fs.ftruncateSync(fd, boundary.durableBytes);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const prefix = boundary.needsDelimiter ? '\n' : '';
+    appendLineDurableSync(filePath, prefix + JSON.stringify(record));
     return record;
   }
 
@@ -337,6 +355,7 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
         UNIQUE (project_id, sequence),
         UNIQUE (project_id, idempotency_key)
       );
+      ALTER TABLE asef_events ADD COLUMN IF NOT EXISTS event_record TEXT;
       CREATE TABLE IF NOT EXISTS asef_task_leases (
         project_id TEXT NOT NULL,
         task_id TEXT NOT NULL,
@@ -414,15 +433,15 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
       await client.query('BEGIN');
       await this._acquireProjectTxLock(client, `event:${projectId}`);
       await client.query(
-        `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload, event_record, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          ON CONFLICT (event_id) DO NOTHING`,
         [
           projectId, record.sequence, record.event_id, record.type, record.pipeline_state,
           record.stage_index !== undefined ? record.stage_index : null,
           record.task_id || null, record.actor || 'orchestrator',
           record.idempotency_key || null, record.prev_hash || null, record.event_hash,
-          record.hmac_signature || null, JSON.stringify(record.payload || {})
+          record.hmac_signature || null, JSON.stringify(record.payload || {}), JSON.stringify(record), record.timestamp
         ]
       );
       await client.query('COMMIT');
@@ -438,11 +457,11 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
     const crypto = require('crypto');
     if (eventInput.idempotencyKey) {
       const dup = await client.query(
-        'SELECT event_id, sequence, prev_hash, event_hash, type, pipeline_state, stage_index, task_id, actor, idempotency_key, hmac_signature, payload FROM asef_events WHERE project_id = $1 AND idempotency_key = $2',
+        'SELECT event_id, sequence, prev_hash, event_hash, type, pipeline_state, stage_index, task_id, actor, idempotency_key, hmac_signature, payload, event_record FROM asef_events WHERE project_id = $1 AND idempotency_key = $2',
         [projectId, eventInput.idempotencyKey]
       );
       if (dup.rows && dup.rows.length > 0) {
-        return { duplicate: true, event: dup.rows[0] };
+        return { duplicate: true, event: this._restoreEvent(dup.rows[0]) };
       }
     }
 
@@ -473,17 +492,19 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
       ? crypto.createHmac('sha256', eventInput.hmacKey).update(eventHash).digest('hex')
       : null;
 
+    const record = { ...bodyForHash, event_hash: eventHash };
+    if (hmacSig) record.hmac_signature = hmacSig;
     await client.query(
-      `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload, event_record, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         projectId, sequence, eventId, bodyForHash.type, bodyForHash.pipeline_state,
         bodyForHash.stage_index, bodyForHash.task_id, bodyForHash.actor,
         bodyForHash.idempotency_key, prevHash, eventHash, hmacSig,
-        JSON.stringify(bodyForHash.payload)
+        JSON.stringify(bodyForHash.payload), JSON.stringify(record), record.timestamp
       ]
     );
-    return { duplicate: false, event: { ...bodyForHash, event_hash: eventHash, hmac_signature: hmacSig } };
+    return { duplicate: false, event: record };
   }
 
   async loadPipelineState(projectId) {
@@ -514,14 +535,23 @@ class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
   async readEvents(projectId) {
     if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
     const res = await this.pool.query(
-      'SELECT event_id, sequence, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload, created_at FROM asef_events WHERE project_id = $1 ORDER BY sequence ASC',
+      'SELECT event_id, sequence, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload, created_at, event_record FROM asef_events WHERE project_id = $1 ORDER BY sequence ASC',
       [projectId]
     );
-    return (res.rows || []).map(r => ({
-      ...r,
-      timestamp: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
-      payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload
-    }));
+    return (res.rows || []).map(row => this._restoreEvent(row));
+  }
+
+  _restoreEvent(row) {
+    if (!row.event_record) {
+      throw new Error(`Event ${row.event_id} lacks the original serialized record. Restore it from an intact JSONL backup.`);
+    }
+    const event = JSON.parse(row.event_record);
+    const { event_hash: hash, hmac_signature: signature, ...body } = event;
+    const recomputed = require('node:crypto').createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    if (event.event_id !== row.event_id || hash !== row.event_hash || recomputed !== hash) {
+      throw new Error(`Serialized event ${row.event_id} failed integrity validation.`);
+    }
+    return event;
   }
 
   /**

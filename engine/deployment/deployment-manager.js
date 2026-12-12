@@ -18,6 +18,7 @@ const { RollbackManager } = require('./rollback-manager');
 class DeploymentManager {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
+    this.localOnly = Boolean(options.localOnly);
     this.rollbackManager = options.rollbackManager || new RollbackManager(this.projectDir, options);
   }
 
@@ -88,6 +89,7 @@ class DeploymentManager {
    * Checks whether Docker daemon is alive on this host
    */
   async isDockerDaemonAvailable() {
+    if (this.localOnly) return false;
     const res = await executeInSandbox('docker info --format "{{.OSType}}"', { projectDir: this.projectDir, timeoutMs: 5000 });
     if (!res.passed) return false;
     const osType = String(res.stdout || '').trim().toLowerCase();

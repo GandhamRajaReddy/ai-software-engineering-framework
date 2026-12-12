@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
 
 function _isPidAlive(pid) {
@@ -42,11 +43,11 @@ class TaskRepository {
     if (!fs.existsSync(this.tasksFile)) {
       return { updatedAt: new Date().toISOString(), tasks: {} };
     }
-    try {
-      return JSON.parse(fs.readFileSync(this.tasksFile, 'utf8'));
-    } catch (e) {
-      return { updatedAt: new Date().toISOString(), tasks: {} };
+    const store = JSON.parse(fs.readFileSync(this.tasksFile, 'utf8'));
+    if (!store?.tasks || Array.isArray(store.tasks) || typeof store.tasks !== 'object') {
+      throw new Error('Task state is malformed.');
     }
+    return store;
   }
 
   saveAll(store) {
@@ -273,9 +274,9 @@ class TaskRepository {
   }
 
   captureFileBaselines(targetFiles = []) {
-    const baselines = {};
+    const baselines = Object.create(null);
     for (const rel of targetFiles) {
-      const fullPath = path.resolve(this.projectDir, rel);
+      const fullPath = validatePathContainment(rel, this.projectDir).absolutePath;
       if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
         const content = fs.readFileSync(fullPath);
         baselines[rel] = crypto.createHash('sha256').update(content).digest('hex');
@@ -289,7 +290,7 @@ class TaskRepository {
   detectFileConflicts(baselines = {}) {
     const conflicts = [];
     for (const [rel, expectedHash] of Object.entries(baselines)) {
-      const fullPath = path.resolve(this.projectDir, rel);
+      const fullPath = validatePathContainment(rel, this.projectDir).absolutePath;
       const exists = fs.existsSync(fullPath) && fs.statSync(fullPath).isFile();
       const actualHash = exists
         ? crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex')

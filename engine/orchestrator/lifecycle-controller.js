@@ -167,7 +167,7 @@ class LifecycleController {
     });
   }
 
-  isVerificationFresh(allowMockVerification = false) {
+  isVerificationFresh(allowMockVerification = false, runnerIdentity = null) {
     const state = this.getState();
     const stage5Done = Boolean(state.stages && state.stages[5] && state.stages[5].status === 'COMPLETED');
     if (!stage5Done) return false;
@@ -175,9 +175,10 @@ class LifecycleController {
     if (!state.verifiedSourceTreeHash || state.verifiedSourceTreeHash !== currentHash) {
       return false;
     }
-    if (!allowMockVerification) {
+    if (!allowMockVerification || runnerIdentity) {
       const ev = getValidEvidence(this.projectDir, 'TEST_EXECUTION');
-      if (!ev.valid) return false;
+      if (!ev.valid && !(allowMockVerification && ev.isMock && ev.record?.passed)) return false;
+      if (runnerIdentity && ev.record?.details?.runnerIdentity !== runnerIdentity) return false;
     }
     return true;
   }

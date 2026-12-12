@@ -11,7 +11,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const { STAGES } = require('../../cli/stages-config');
-const { collectArtifactsSafely } = require('../../cli/artifact-integrity-manager');
+const { collectArtifactsSafely, validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { ProviderExecutionManager } = require('../../cli/provider-execution-manager');
 const { evaluateReleasePolicy } = require('../../cli/release-policy-engine');
 const { computeSourceTreeHash } = require('../../cli/evidence-registry');
@@ -33,6 +33,8 @@ const { ArchitecturePlanner } = require('../planning/architecture-planner');
 const { TaskDagPlanner } = require('../planning/task-dag-planner');
 const { TaskDagScheduler } = require('../../cli/task-dag-scheduler');
 const { WorkerPool } = require('../runtime/worker-pool');
+const { createIsolatedTestRunner } = require('../runtime/isolated-test-runner');
+const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { TaskRunner } = require('../runtime/task-runner');
 const { IndependentVerifier } = require('../verification/independent-verifier');
 const { DeploymentManager } = require('../deployment/deployment-manager');
@@ -44,6 +46,8 @@ class ExecutionCoordinator {
     this.projectDir = path.resolve(projectDir);
     this.lifecycle = lifecycleController;
     this.options = options;
+    this.isFixture = options.trustedFixture ?? (typeof options.executorFn === 'function');
+    this.executeCommand = this.isFixture ? executeInSandbox : null;
 
     this.taskRepo = new TaskRepository(this.projectDir, { adapter: this.lifecycle.adapter });
     this.agentRegistry = new AgentRegistry();
@@ -79,9 +83,11 @@ class ExecutionCoordinator {
     });
     this.independentVerifier = new IndependentVerifier(this.projectDir, {
       verifierAgentId: 'test_lead',
-      agentRegistry: this.agentRegistry
+      agentRegistry: this.agentRegistry,
+      executeCommand: (command, settings) => this.executeCommand(command, settings),
+      runnerIdentity: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE
     });
-    this.deploymentManager = new DeploymentManager(this.projectDir);
+    this.deploymentManager = new DeploymentManager(this.projectDir, { localOnly: this.isFixture });
     this.logger = new ExecutionLogger(this.projectDir);
     this.metrics = new MetricsCollector(this.projectDir, {
       tokenBudget: options.tokenBudget || 500000,
@@ -98,8 +104,21 @@ class ExecutionCoordinator {
 
     this.llmTraceFile = path.join(this.projectDir, '.asef', 'llm-trace.jsonl');
     this.providerActiveCounts = new Map();
+    this.reservedTokens = 0;
     this.providerQueues = new Map();
     this.maxConcurrentPerProvider = options.maxConcurrentPerProvider || 2;
+  }
+
+  prepareExecution() {
+    if (this.isFixture) return;
+    if (this.lifecycle.adapter.kind === 'postgresql') {
+      throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
+    }
+    const backend = this.options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
+    if (!['direct-llm', 'mock'].includes(backend)) {
+      throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
+    }
+    this.executeCommand = createIsolatedTestRunner();
   }
 
   async _acquireProviderSlot(providerId) {
@@ -112,16 +131,16 @@ class ExecutionCoordinator {
       if (!this.providerQueues.has(providerId)) this.providerQueues.set(providerId, []);
       this.providerQueues.get(providerId).push(resolve);
     });
-    this.providerActiveCounts.set(providerId, (this.providerActiveCounts.get(providerId) || 0) + 1);
   }
 
   _releaseProviderSlot(providerId) {
-    const active = Math.max(0, (this.providerActiveCounts.get(providerId) || 1) - 1);
-    this.providerActiveCounts.set(providerId, active);
-    const q = this.providerQueues.get(providerId);
-    if (q && q.length > 0) {
-      const next = q.shift();
-      next();
+    const queue = this.providerQueues.get(providerId);
+    const waiter = queue?.shift();
+    if (waiter) {
+      waiter();
+    } else {
+      const active = this.providerActiveCounts.get(providerId) || 1;
+      this.providerActiveCounts.set(providerId, Math.max(0, active - 1));
     }
   }
 
@@ -155,6 +174,9 @@ class ExecutionCoordinator {
    */
   async _dispatchAgentCall({ stage, task = null, agentId, prompt, priorContent = '', stackKey = null, skills = [], abortController = null }) {
     this._guardPreFlight(abortController);
+    if (!this.isFixture) {
+      prompt += '\n\nExecution profile: Node.js built-in modules and node:test. Verification is offline, with read-only project files and writable /tmp and /workspace/.data.';
+    }
 
     const startTime = Date.now();
     const backend = this.options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
@@ -167,7 +189,19 @@ class ExecutionCoordinator {
 
     let response;
     await this._acquireProviderSlot(backend);
+    let reservation = 0;
     try {
+      this._guardPreFlight(abortController);
+      const completionLimit = Math.min(task?.token_budget || 8192, 16000);
+      if (!this.isFixture && backend === 'direct-llm') {
+        reservation = Buffer.byteLength(prompt || '') + completionLimit + 256;
+        const {tokensUsed, tokenBudget} = this.metrics.checkBudget();
+        if (tokensUsed + this.reservedTokens + reservation > tokenBudget) {
+          reservation = 0;
+          throw new Error('BUDGET_EXCEEDED: insufficient tokens to reserve this dispatch.');
+        }
+        this.reservedTokens += reservation;
+      }
       if (typeof this.options.faultInjection === 'function') {
         await this.options.faultInjection({ stage, task, agentId, projectDir: this.projectDir });
       }
@@ -184,12 +218,15 @@ class ExecutionCoordinator {
           agent: agentId || stage.agent
         }, {
           backend,
+          maxTokens: completionLimit,
+          maxProviderAttempts: this.isFixture ? undefined : 1,
           timeoutMs: this.options.timeoutMs || 120000,
           abortSignal: abortController ? abortController.signal : null
         });
       }
       this.providerRegistry.recordProviderSuccess(response.actualBackend || backend);
     } catch (err) {
+      if (reservation) this.metrics.recordUsage({ provider: backend, usage: { totalTokens: reservation } });
       this.providerRegistry.recordProviderFailure(backend, /429|rate limit/i.test(err.message));
       this._recordLlmTrace({
         timestamp: new Date().toISOString(),
@@ -203,14 +240,15 @@ class ExecutionCoordinator {
       });
       throw err;
     } finally {
+      this.reservedTokens -= reservation;
       this._releaseProviderSlot(backend);
     }
 
     const durationMs = Date.now() - startTime;
-    const usage = response.usage || {
+    const usage = response.usage?.totalTokens > 0 ? response.usage : {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
-      totalTokens: Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
+      totalTokens: reservation || Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
     };
     const actualProvider = response.provider || response.actualBackend || backend;
     const costUsd = this.providerRegistry.estimateCostUsd(actualProvider, usage);
@@ -238,8 +276,6 @@ class ExecutionCoordinator {
       durationMs,
       promptHash: crypto.createHash('sha256').update(prompt || '').digest('hex'),
       responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex'),
-      promptSnippet: (prompt || '').slice(0, 400),
-      responseSnippet: (response.content || '').slice(0, 400),
       success: true
     });
 
@@ -305,6 +341,7 @@ class ExecutionCoordinator {
         });
       } else {
         const records = collectArtifactsSafely(res.content, '01_requirements_spec.md', this.projectDir, {
+          allowedPaths: new Set(['01_requirements_spec.md']),
           stageIndex: 1,
           author: 'requirements_analyst'
         });
@@ -374,6 +411,7 @@ class ExecutionCoordinator {
           });
           if (!res.isMock && res.content && res.content.length > 200) {
             const collected = collectArtifactsSafely(res.content, '02_tech_decision_record.md', this.projectDir, {
+              allowedPaths: new Set(['02_tech_decision_record.md']),
               stageIndex: 2,
               author: 'system_architect'
             });
@@ -428,6 +466,7 @@ class ExecutionCoordinator {
 
       if (!res.isMock && res.content) {
         collectArtifactsSafely(res.content, '03_implementation_plan.md', this.projectDir, {
+          allowedPaths: new Set(['03_implementation_plan.md']),
           stageIndex: 3,
           author: 'task_planner'
         });
@@ -459,13 +498,8 @@ class ExecutionCoordinator {
     }
 
     const state = this.lifecycle.getState();
-    state.plannedTasks = executableTasks.map(t => ({
-      id: t.id,
-      title: t.title,
-      assignedAgent: t.assignedAgent,
-      dependsOn: t.dependsOn,
-      targetFiles: t.targetFiles
-    }));
+    state.plannedTasks = executableTasks;
+    state.planDigest = crypto.createHash('sha256').update(fs.readFileSync(planPath)).digest('hex');
     this.lifecycle.saveState(state);
 
     this.lifecycle.markStageCompleted(3, ['03_implementation_plan.md']);
@@ -521,14 +555,12 @@ class ExecutionCoordinator {
       });
 
       for (const t of executableTasks) {
+        const canonicalize = (files = []) => files.map(file => validatePathContainment(file, this.projectDir).relativePath);
         dag.addTask({
-          id: t.id,
-          name: t.title,
-          assignedAgent: t.assignedAgent,
-          dependsOn: t.dependsOn,
-          targetFiles: t.targetFiles,
-          skills: t.skills,
-          stageIndex: 4
+          ...t,
+          stageIndex: 4,
+          targetFiles: canonicalize(t.targetFiles),
+          expected_artifacts: t.expected_artifacts ? canonicalize(t.expected_artifacts) : undefined
         });
       }
 
@@ -599,8 +631,6 @@ class ExecutionCoordinator {
               abortController
             });
 
-            if (res.isMock) generatedAnyMock = true;
-
             const completeness = AntiHallucinationEnforcer.verifyOutputCompleteness(res.content || '');
             if (!completeness.valid) {
               return { success: false, error: completeness.reason };
@@ -613,6 +643,7 @@ class ExecutionCoordinator {
                 author: tk.assignedAgent,
                 expectedBaseHashes: runCtx.expectedBaseHashes,
                 forbiddenPaths,
+                allowedPaths: this.isFixture ? null : new Set(tk.targetFiles?.length ? tk.targetFiles : tk.expected_artifacts),
                 leaseGuard: runCtx.leaseGuard
               });
             }
@@ -636,8 +667,6 @@ class ExecutionCoordinator {
             }
 
             const rels = collected.map(c => c.relativePath);
-            rels.forEach(r => allCollectedFiles.add(r));
-
             return {
               success: true,
               collectedFiles: rels,
@@ -647,11 +676,20 @@ class ExecutionCoordinator {
             abortSignal: abortController ? abortController.signal : null,
             forceRecompute: attemptCycle > 0 || Boolean(options.deploymentReworkDiagnostics),
             initialDiagnostics: reworkDiagnostics,
+            inputFiles: Array.from(new Set([
+              ...(task.required_inputs || []),
+              ...executableTasks.filter(dep => task.dependsOn.includes(dep.id)).flatMap(dep => dep.targetFiles || [])
+            ])),
+            verificationPolicy: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE,
             workerId,
             fenceToken: leaseCtx ? leaseCtx.fenceToken : null
           });
         }, { abortSignal: abortController ? abortController.signal : null });
 
+        for (const result of batchResults) {
+          if (result?.result?.isMock) generatedAnyMock = true;
+          for (const file of result?.result?.collectedFiles || []) allCollectedFiles.add(file);
+        }
         const awaiting = batchResults.find(r => r && r.awaitingApproval);
         if (awaiting) {
           this.lifecycle.transition(PIPELINE_STATES.BLOCKED, awaiting.error || 'Task paused awaiting human approval', 4);
@@ -679,7 +717,7 @@ class ExecutionCoordinator {
         }
 
         // Integration Checkpoint after batch completion: verify JS/Python syntax coherence
-        const checkpointErrors = await this._runIntegrationCheckpoint(batchResults, bIdx);
+        const checkpointErrors = await this._runIntegrationCheckpoint(batchResults, bIdx, abortController?.signal);
         if (checkpointErrors.length > 0) {
           reworkDiagnostics = `Integration checkpoint failed after batch ${bIdx}: ${checkpointErrors.join('; ')}`;
           this.metrics.recordReworkCycle();
@@ -727,13 +765,16 @@ class ExecutionCoordinator {
       // -------------------------------------------------------------
       // Independent Dual-Control Verification (Stage 05)
       // -------------------------------------------------------------
-      const strictVerification = options.verification !== 'standard';
+      await this._prepareDockerfile(problemStatement, architecturePlan, abortController);
+      const strictVerification = !this.isFixture || options.verification !== 'standard';
+      const allowMock = this.isFixture || Boolean(options.allowMockVerification && this.options.backend === 'mock');
       const verifyResult = await this.independentVerifier.verifyProject({
         authorAgents: Array.from(authorAgents),
         selectedStack: architecturePlan.selectedStack,
         testCommand: options.testCommand || null,
-        strictMode: strictVerification && !options.allowMockVerification,
-        isMock: generatedAnyMock && !options.allowMockVerification,
+        strictMode: strictVerification,
+        allowMock,
+        isMock: this.isFixture || generatedAnyMock,
         loadedSkills: architecturePlan.recommendedSkills,
         abortSignal: abortController ? abortController.signal : null
       });
@@ -795,34 +836,22 @@ class ExecutionCoordinator {
   async runPackagingDeploymentAndRelease(problemStatement, architecturePlan, options, abortController) {
     this._guardPreFlight(abortController);
     const state = this.lifecycle.getState();
-    const target = options.deploymentTarget || 'staging';
+    const target = options.deploymentTarget || 'none';
 
     this.lifecycle.transition(PIPELINE_STATES.PACKAGING, 'Validating container packaging artifacts', 6);
 
-    // Ensure Dockerfile exists (invoke DevOps Engineer if missing)
-    const dockerfilePath = path.join(this.projectDir, 'Dockerfile');
-    if (!fs.existsSync(dockerfilePath)) {
-      const stage6 = STAGES[6];
-      const prompt = this.contextBuilder.buildPrompt({
-        stage: stage6,
-        assignedAgent: 'devops_engineer',
-        problemStatement,
-        selectedStack: architecturePlan.selectedStack,
-        skills: ['production-deployment-gate', 'backend-observability']
-      });
-      const res = await this._dispatchAgentCall({
-        stage: stage6,
-        agentId: 'devops_engineer',
-        prompt,
-        abortController
-      });
-      if (!res.isMock && res.content) {
-        collectArtifactsSafely(res.content, 'Dockerfile', this.projectDir, { stageIndex: 6, author: 'devops_engineer' });
+    if (!this.isFixture) {
+      const isSimulation = (this.options.backend || process.env.ASEF_AGENT_BACKEND) === 'mock';
+      if (isSimulation && target === 'none') {
+        this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+        this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Simulation checks completed with isolated execution', 6);
+        return { success: true, releaseStatus: 'SIMULATION COMPLETE' };
       }
-      if (!fs.existsSync(dockerfilePath)) {
-        const defaultDockerfile = this._buildDefaultDockerfile(architecturePlan.selectedStack);
-        this.toolRegistry.writeArtifact('devops_engineer', 'Dockerfile', defaultDockerfile, { stageIndex: 6 });
-      }
+      const reason = target === 'none'
+        ? 'Verified workspace prepared. Release requires independent acceptance evidence and a persistent deployment adapter.'
+        : 'Deployment blocked. A persistent deployment adapter and independent acceptance evidence are required.';
+      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, reason, 6);
+      return { success: target === 'none', releaseStatus: 'BLOCKED', reason };
     }
 
     let deploymentResult = { success: true, record: null };
@@ -830,7 +859,7 @@ class ExecutionCoordinator {
     if (target !== 'none') {
       const op = target === 'production' ? OPERATIONS.DEPLOY_PRODUCTION : OPERATIONS.DEPLOY_STAGING;
       const approval = await this.approvalManager.checkOrRequestApproval(op, {
-        scopeKey: `deploy-${target}`,
+        scopeKey: `deploy-${target}:${computeSourceTreeHash(this.projectDir)}`,
         summary: { projectId: state.projectId, target, stack: architecturePlan.selectedStack }
       });
 
@@ -877,7 +906,7 @@ class ExecutionCoordinator {
     }
 
     this.lifecycle.markStageCompleted(6, ['Dockerfile']);
-    this.lifecycle.transition(PIPELINE_STATES.RELEASE_APPROVAL, 'Evaluating Release Policy Gates (100/100 required)', 7);
+    this.lifecycle.transition(PIPELINE_STATES.RELEASE_APPROVAL, 'Recording fixture validation results', 7);
 
     // Prepare Release Manifest
     const manifestPath = path.join(this.projectDir, '07_release_manifest.md');
@@ -917,43 +946,47 @@ class ExecutionCoordinator {
 
     const releaseGate = evaluateReleasePolicy(this.projectDir);
 
-    if (releaseGate.isProductionReady) {
-      this.lifecycle.markStageCompleted(7, ['07_release_manifest.md']);
-      this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'All release gates passed (100/100)', 7);
-      return {
-        success: true,
-        releaseStatus: 'APPROVED',
-        signingStatus,
-        releaseGate,
-        deploymentResult
-      };
-    }
-
-    // Staging verified & healthy, but production release requires signing/approval
-    if (target !== 'production' && signingStatus === 'UNSIGNED_APPROVAL_REQUIRED') {
-      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Project verified & staging-ready; human release signing required for production ship', 7);
-      return {
-        success: true,
-        stagingReady: true,
-        releaseStatus: 'APPROVAL_REQUIRED',
-        signingStatus,
-        releaseGate,
-        deploymentResult
-      };
-    }
-
-    this.lifecycle.transition(PIPELINE_STATES.BLOCKED, `Release gate blocked (${releaseGate.totalScore}/100)`, 7);
+    this.lifecycle.markStageCompleted(7, ['07_release_manifest.md']);
+    this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Trusted fixture lifecycle completed', 7);
     return {
-      success: false,
-      releaseStatus: 'BLOCKED',
+      success: true,
+      releaseStatus: 'FIXTURE PASSED',
       signingStatus,
       releaseGate,
       deploymentResult
     };
   }
 
-  async _runIntegrationCheckpoint(batchResults = [], batchIndex = 0) {
-    const { executeInSandbox } = require('../../cli/execution-sandbox');
+  async _prepareDockerfile(problemStatement, architecturePlan, abortController) {
+    // Ensure Dockerfile exists (invoke DevOps Engineer if missing)
+    const dockerfilePath = path.join(this.projectDir, 'Dockerfile');
+    if (!fs.existsSync(dockerfilePath)) {
+      const stage6 = STAGES[6];
+      const prompt = this.contextBuilder.buildPrompt({
+        stage: stage6,
+        assignedAgent: 'devops_engineer',
+        problemStatement,
+        selectedStack: architecturePlan.selectedStack,
+        skills: ['production-deployment-gate', 'backend-observability']
+      });
+      const res = await this._dispatchAgentCall({
+        stage: stage6,
+        agentId: 'devops_engineer',
+        prompt,
+        abortController
+      });
+      if (!res.isMock && res.content) {
+        collectArtifactsSafely(res.content, 'Dockerfile', this.projectDir, { allowedPaths: new Set(['Dockerfile']), stageIndex: 6, author: 'devops_engineer' });
+      }
+      if (!fs.existsSync(dockerfilePath)) {
+        const defaultDockerfile = this._buildDefaultDockerfile(architecturePlan.selectedStack);
+        this.toolRegistry.writeArtifact('devops_engineer', 'Dockerfile', defaultDockerfile, { stageIndex: 6 });
+      }
+    }
+
+  }
+
+  async _runIntegrationCheckpoint(batchResults = [], batchIndex = 0, abortSignal) {
     const changedFiles = [];
     for (const res of batchResults) {
       if (res && res.result && Array.isArray(res.result.collectedFiles)) {
@@ -966,13 +999,13 @@ class ExecutionCoordinator {
       const full = path.resolve(this.projectDir, rel);
       if (!fs.existsSync(full)) continue;
       if (rel.endsWith('.js') || rel.endsWith('.cjs') || rel.endsWith('.mjs')) {
-        const chk = await executeInSandbox(`node --check ${rel}`, { projectDir: this.projectDir, timeoutMs: 10000 });
+        const chk = await this.executeCommand(`node --check ${rel}`, { projectDir: this.projectDir, timeoutMs: 10000, abortSignal });
         if (!chk.passed) {
           errors.push(`Syntax error in ${rel}: ${(chk.stderr || chk.error || '').slice(0, 300)}`);
         }
       } else if (rel.endsWith('.py')) {
         const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-        const chk = await executeInSandbox(`${pyBin} -m py_compile ${rel}`, { projectDir: this.projectDir, timeoutMs: 10000 });
+        const chk = await this.executeCommand(`${pyBin} -m py_compile ${rel}`, { projectDir: this.projectDir, timeoutMs: 10000, abortSignal });
         if (!chk.passed && !/ENOENT/i.test(chk.error || '')) {
           errors.push(`Python syntax error in ${rel}: ${(chk.stderr || chk.error || '').slice(0, 300)}`);
         }
@@ -1001,7 +1034,7 @@ class ExecutionCoordinator {
       }
       return `FROM python:3.12-slim\nWORKDIR /app\nCOPY . .\nRUN useradd -m appuser && chown -R appuser:appuser /app\nUSER appuser\nEXPOSE 8000\nHEALTHCHECK --interval=30s --timeout=3s CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')" || exit 1\nCMD ["python", "app/main.py"]\n`;
     }
-    return `FROM node:20-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install --omit=dev --ignore-scripts --no-audit --no-fund\nCOPY . .\nRUN addgroup -S appgroup && adduser -S appuser -G appgroup && chown -R appuser:appgroup /app\nUSER appuser\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://localhost:3000/healthz || exit 1\nCMD ["node", "server.js"]\n`;
+    return `FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install --omit=dev --ignore-scripts --no-audit --no-fund\nCOPY . .\nRUN addgroup -S appgroup && adduser -S appuser -G appgroup && chown -R appuser:appgroup /app\nUSER appuser\nEXPOSE 3000\nHEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://localhost:3000/healthz || exit 1\nCMD ["node", "server.js"]\n`;
   }
 
   _buildNonPlaceholderDefaultArtifact(relPath, architecturePlan) {

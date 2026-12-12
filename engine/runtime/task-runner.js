@@ -41,17 +41,6 @@ class TaskRunner {
     const stageIndex = task.stageIndex !== undefined ? task.stageIndex : 4;
     const idempotencyKey = task.idempotency_key || `${task.id}-stage-${stageIndex}`;
 
-    // 1. Idempotency short-circuit on resumed/replayed pipelines
-    if (this.taskRepository && !options.forceRecompute && this.taskRepository.isIdempotentCompleted(task.id, idempotencyKey)) {
-      return {
-        taskId: task.id,
-        assignedAgent: task.assignedAgent,
-        status: TASK_STATES.COMPLETED,
-        success: true,
-        idempotentReplay: true
-      };
-    }
-
     let retryCount = 0;
     let lastError = null;
     let lastResult = null;
@@ -68,6 +57,44 @@ class TaskRunner {
         }
       }
     };
+
+    const updateTask = (changes) => {
+      this.taskRepository?.upsertTaskWithFence({ id: task.id, ...changes }, { workerId, fenceToken });
+    };
+
+    const expectedFiles = task.expected_artifacts || task.targetFiles || [];
+    const inputs = options.inputFiles || task.required_inputs || [];
+    const canReuse = this.taskRepository && this.independentVerifier && !task.verify && expectedFiles.length > 0;
+    const definitionHash = canReuse ? crypto.createHash('sha256').update(JSON.stringify({
+      version: 1,
+      id: task.id,
+      stageIndex,
+      title: task.name || task.title,
+      description: task.description,
+      agent: task.assignedAgent,
+      skills: task.skills,
+      dependencies: task.dependsOn,
+      expectedFiles,
+      verificationCommand: task.verification_command,
+      policy: options.verificationPolicy
+    })).digest('hex') : null;
+
+    if (canReuse && !options.forceRecompute && !options.abortSignal?.aborted) {
+      assertActiveLease();
+      const saved = this.taskRepository.getTask(task.id);
+      if (saved?.status === TASK_STATES.COMPLETED && saved.definitionHash === definitionHash &&
+          saved.idempotencyKey === idempotencyKey && saved.inputHashes && saved.outputHashes &&
+          Object.values(saved.outputHashes).every(Boolean) &&
+          Object.keys(saved.outputHashes).length > 0 &&
+          this.taskRepository.detectFileConflicts(saved.inputHashes).length === 0 &&
+          this.taskRepository.detectFileConflicts(saved.outputHashes).length === 0) {
+        return {
+          taskId: task.id, assignedAgent: task.assignedAgent, status: TASK_STATES.COMPLETED,
+          success: true, idempotentReplay: true,
+          result: { collectedFiles: Object.keys(saved.outputHashes), isMock: saved.isMock }
+        };
+      }
+    }
 
     while (retryCount <= this.maxRetries) {
       const startTime = Date.now();
@@ -90,11 +117,10 @@ class TaskRunner {
         }
 
         // Check deadline / cancellation
-        if (options.abortSignal && options.abortSignal.aborted) {
-          throw new Error('Task aborted via cancellation signal');
-        }
+        options.abortSignal?.throwIfAborted();
         assertActiveLease();
 
+        const inputHashes = canReuse ? this.taskRepository.captureFileBaselines(inputs) : null;
         const output = await executeFn(task, {
           attempt: retryCount + 1,
           reworkDiagnostics: lastDiagnostics,
@@ -104,10 +130,11 @@ class TaskRunner {
           leaseGuard: assertActiveLease
         });
 
+        options.abortSignal?.throwIfAborted();
+        assertActiveLease();
         if (output && output.awaitingApproval) {
           if (this.taskRepository) {
-            this.taskRepository.upsertTask({
-              id: task.id,
+            updateTask({
               status: TASK_STATES.AWAITING_APPROVAL,
               lastError: output.error || 'Awaiting human approval'
             });
@@ -131,13 +158,13 @@ class TaskRunner {
 
         // Output generated -> never skip directly to COMPLETED! Must pass VERIFYING!
         if (this.taskRepository) {
-          this.taskRepository.upsertTask({ id: task.id, status: TASK_STATES.OUTPUT_GENERATED });
+          updateTask({ status: TASK_STATES.OUTPUT_GENERATED });
         }
 
         // Independent verification
         this._emit('TASK_VERIFYING', task, stageIndex, { attempt: retryCount + 1 });
         if (this.taskRepository) {
-          this.taskRepository.upsertTask({ id: task.id, status: TASK_STATES.VERIFYING });
+          updateTask({ status: TASK_STATES.VERIFYING });
         }
 
         let verifyRes = { passed: true };
@@ -148,6 +175,8 @@ class TaskRunner {
         }
 
         const verified = verifyRes !== false && (!verifyRes || (verifyRes.passed !== false && verifyRes.success !== false));
+        options.abortSignal?.throwIfAborted();
+        assertActiveLease();
         if (!verified) {
           const reason = (verifyRes && (verifyRes.error || verifyRes.reason)) || `Verification rejected task ${task.id}`;
           this._emit('TASK_REJECTED', task, stageIndex, { reason, attempt: retryCount + 1 });
@@ -167,6 +196,12 @@ class TaskRunner {
             idempotencyKey,
             retryCount,
             provenanceHash,
+            definitionHash,
+            inputHashes,
+            outputHashes: canReuse ? this.taskRepository.captureFileBaselines(
+              Array.from(new Set([...expectedFiles, ...(output.collectedFiles || [])]))
+            ) : null,
+            isMock: Boolean(output.isMock),
             completedAt: new Date().toISOString()
           }, { workerId, fenceToken });
         }
@@ -187,7 +222,13 @@ class TaskRunner {
           verificationReport: verifyRes
         };
       } catch (err) {
+        if (options.abortSignal?.aborted) throw new Error('PIPELINE_ABORTED: task cancelled.');
         lastError = err.message;
+        try {
+          assertActiveLease();
+        } catch (leaseError) {
+          lastError = leaseError.message;
+        }
         lastDiagnostics = lastDiagnostics || lastError;
 
         // Immediately fail stale/fenced workers without mutating repository or retrying under invalid lease
@@ -207,8 +248,7 @@ class TaskRunner {
         if (retryCount < this.maxRetries) {
           retryCount++;
           if (this.taskRepository) {
-            this.taskRepository.upsertTask({
-              id: task.id,
+            updateTask({
               status: TASK_STATES.RETRY_WAIT,
               retryCount,
               lastError
@@ -218,8 +258,7 @@ class TaskRunner {
           await new Promise(r => setTimeout(r, backoff));
         } else {
           if (this.taskRepository) {
-            this.taskRepository.upsertTask({
-              id: task.id,
+            updateTask({
               status: TASK_STATES.FAILED,
               retryCount,
               lastError

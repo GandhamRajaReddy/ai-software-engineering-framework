@@ -19,7 +19,7 @@
 [![Version](https://img.shields.io/badge/version-1.0.0-blueviolet.svg?style=for-the-badge&logo=rocket)](.)
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![Build Status](https://img.shields.io/badge/tests-100%25%20passing-brightgreen.svg?style=for-the-badge)](.)
-[![Security](https://img.shields.io/badge/security-NVIDIA%20SkillSpector%20Audited-76B900.svg?style=for-the-badge&logo=nvidia)](.)
+
 [![Agent Compatibility](https://img.shields.io/badge/compatible%20with-Claude%20Code%20%7C%20Cursor%20%7C%20Antigravity%20%7C%20Windsurf-blue.svg?style=for-the-badge)](.)
 [![Author](https://img.shields.io/badge/author-Gandham%20Raja%20Reddy-ff6b6b.svg?style=for-the-badge)](https://github.com/GandhamRajaReddy)
 
@@ -74,7 +74,7 @@ flowchart TD
     
     subgraph S5 ["05 Verification"]
         V1["The Iron Law: Fresh Test Output (Exit 0)"]
-        V2["NVIDIA SkillSpector & Strix Security Audit"]
+        V2["Static security checks and independent audit"]
         V3["Filesystem & Symbol Grounding Check"]
     end
     
@@ -120,28 +120,30 @@ Paste this prompt into **Claude Code**, **Cursor**, **Antigravity**, or **Windsu
 
 ---
 
-## 🎛️ The Orchestration Engine (Autonomous Control Plane)
+## Orchestration Engine
 
-The **Autonomous Orchestration Engine** (`engine/` & `cli/orchestration-engine.js`) binds skills, specialist agents, JSON contract schemas, durable `.asef/` event sourcing, governance approval policies, and independent dual-control verification gates into an automated state machine:
+ASEF connects problem intake, requirements, architecture, a dependency-ordered task plan, specialist prompts, artifact writes, and verification. Use a new workspace for each run.
+
+A reproducible simulation exercises the same isolated Node verification path without model-provider credentials.
 
 ```bash
-# Autonomous end-to-end build, verification, and staging deployment
-node bin/asef.js create --problem "Build a multi-tenant REST API service" --mode autonomous --target staging
-
-# Run clean-room benchmark suite (`webhook-dispatch`, `standard-saas`, `ai-application`, or `all`)
-node bin/asef.js benchmark --suite all
-
-# Start, inspect, pause, approve, resume, or rollback a structured development pipeline
-node bin/asef.js pipeline start --problem "Build a privacy-first URL shortener" --stack "modern-ts-fullstack"
-node bin/asef.js pipeline status
-node bin/asef.js pipeline advance
-node bin/asef.js pipeline pause
-node bin/asef.js pipeline approve <approvalId> [--approver <operator>] [--token <hmac>]
-node bin/asef.js pipeline resume
-node bin/asef.js pipeline rollback 2
+export ASEF_RUNNER_IMAGE=node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+docker pull "$ASEF_RUNNER_IMAGE"
+node bin/asef.js create --dir ./simulation-workspace --backend mock --target none \
+  --problem "Build a minimal Node.js HTTP JSON API with health checks"
 ```
 
-See the [Orchestration Engine Documentation](lifecycle/ORCHESTRATION_ENGINE.md) for full architecture details.
+For model-backed generation, configure a supported provider and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
+
+`--target none` produces a workspace for inspection and verification. Staging and production targets remain blocked pending an independent acceptance authority and a persistent deployment adapter. Distributed orchestration also remains blocked while SQL owns only part of the workflow. The built-in benchmark uses trusted fixtures and reports simulation results.
+
+```bash
+node bin/asef.js benchmark --backend mock --suite all
+npm run test:package
+npm run test:isolation
+```
+
+See the [orchestration engine documentation](lifecycle/ORCHESTRATION_ENGINE.md) for the controller and task model.
 
 ---
 
@@ -167,7 +169,7 @@ node bin/asef.js evaluate-stack --proposed mern --acid true --seo true --rps 200
 | #3 | Python Batteries-Included (Django 5, DRF, PostgreSQL, Celery) | 68/100 | Admin dashboard, ORM security defaults, background jobs |
 | #4 | Go High-Throughput (Go Gin, PostgreSQL, Redis) | 69/100 | Sub-millisecond p99 latency & <20MB RAM footprint |
 | #5 | Java Enterprise (Spring Boot 3, Spring Data JPA, Docker) | 65/100 | Enterprise dependency injection & Virtual Threads |
-| #6 | MERN Stack (MongoDB, Express, React SPA, Node.js) | 41/100 | Rapid JSON prototyping, but lacks ACID & fails SEO |
+| #6 | MERN Stack (MongoDB, Express, React SPA, Node.js) | 41/100 | Document modeling and client-side rendering trade-offs |
 ```
 
 ---
@@ -243,9 +245,9 @@ Detects missing database models, unimplemented API routes, and placeholder short
 
 ---
 
-## 🔒 NVIDIA SkillSpector Security Scanner
+## Local Skill Security Checks
 
-Before executing or installing any agent skill, tool, or MCP server, run the built-in SkillSpector scanner:
+The bundled scanner uses seven local pattern checks. Use the official NVIDIA SkillSpector separately when its scan report is required.
 ```bash
 node bin/asef.js scan-skill skills/
 ```

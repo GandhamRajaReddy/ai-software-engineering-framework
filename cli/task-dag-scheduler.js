@@ -54,7 +54,10 @@ class TaskDagScheduler {
   addTask(task) {
     if (!task.id) throw new Error('Task must have a unique id');
 
+    if (this.tasks.has(task.id)) throw new Error(`Duplicate task id: ${task.id}`);
+
     const taskObj = {
+      ...task,
       id: task.id,
       name: task.name || task.title || task.id,
       stageIndex: task.stageIndex !== undefined ? task.stageIndex : 4,

@@ -8,6 +8,7 @@
  */
 
 const fs = require('fs');
+const crypto = require('node:crypto');
 const path = require('path');
 const { LifecycleController, PIPELINE_STATES } = require('./lifecycle-controller');
 const { ExecutionCoordinator } = require('./execution-coordinator');
@@ -69,9 +70,13 @@ class AutonomousOrchestrator {
       deploymentTarget: config.deploymentTarget || state.deploymentTarget || 'staging'
     };
 
+    const isFixture = runOptions.trustedFixture ?? (typeof runOptions.executorFn === 'function');
+    const allowMockVerification = isFixture || Boolean(runOptions.allowMockVerification && runOptions.backend === 'mock');
+    const runnerIdentity = isFixture ? null : process.env.ASEF_RUNNER_IMAGE;
+
     if (state.lifecycleState === PIPELINE_STATES.PAUSED || state.lifecycleState === PIPELINE_STATES.BLOCKED || state.lifecycleState === PIPELINE_STATES.FAILED) {
       // Transition back cleanly without bypassing hash-bound Stage 5 verification
-      let stage5Fresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
+      let stage5Fresh = this.lifecycle.isVerificationFresh(allowMockVerification, runnerIdentity);
       if (state.currentStageIndex >= 6 && !stage5Fresh) {
         this.lifecycle.invalidateStaleVerification('Source tree mutated or verification evidence became stale prior to resume');
         stage5Fresh = false;
@@ -81,7 +86,7 @@ class AutonomousOrchestrator {
         ? PIPELINE_STATES.PACKAGING
         : (latestAfterInvalidate.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED : (latestAfterInvalidate.pausedFromState || PIPELINE_STATES.ANALYZING));
       this.lifecycle.transition(resumeState, `Resuming pipeline from ${state.lifecycleState} state`);
-    } else if (state.currentStageIndex >= 6 && !this.lifecycle.isVerificationFresh(runOptions.allowMockVerification)) {
+    } else if (state.currentStageIndex >= 6 && !this.lifecycle.isVerificationFresh(allowMockVerification, runnerIdentity)) {
       this.lifecycle.invalidateStaleVerification('Source tree mutated after Stage 5 verification');
       this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, 'Verification invalidated due to source modification', 5);
       this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing verification after source change', 4);
@@ -101,6 +106,7 @@ class AutonomousOrchestrator {
     let executableTasks = [];
 
     try {
+      coordinator.prepareExecution();
       // 1. Problem Ingestion & Requirements
       if (state.currentStageIndex <= 1) {
         await coordinator.runAnalysisAndRequirements(problemStatement, runOptions, this.abortController);
@@ -117,18 +123,27 @@ class AutonomousOrchestrator {
         });
       }
 
+      if (!coordinator.isFixture && !['mern', 'modern-ts-fullstack'].includes(architecturePlan.selectedStack)) {
+        throw new Error(`Unsupported isolated stack "${architecturePlan.selectedStack}". The current runtime supports Node.js.`);
+      }
+
       // 3. Planning & Executable Task DAG
       if (this.lifecycle.getState().currentStageIndex <= 3) {
         executableTasks = await coordinator.runPlanning(problemStatement, architecturePlan, this.abortController);
       } else {
         const planPath = path.join(this.projectDir, '03_implementation_plan.md');
         const planMarkdown = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-        executableTasks = coordinator.dagPlanner.buildExecutableDag({
-          planMarkdown,
-          profile: architecturePlan.profile,
-          architecture: architecturePlan,
-          deploymentTarget: runOptions.deploymentTarget
-        });
+        const planDigest = crypto.createHash('sha256').update(planMarkdown).digest('hex');
+        if (state.planDigest === planDigest && Array.isArray(state.plannedTasks) && state.plannedTasks.length > 0) {
+          executableTasks = state.plannedTasks;
+        } else {
+          executableTasks = coordinator.dagPlanner.buildExecutableDag({
+            planMarkdown,
+            profile: architecturePlan.profile,
+            architecture: architecturePlan,
+            deploymentTarget: runOptions.deploymentTarget
+          });
+        }
       }
 
       // 4 -> 7. Bounded Rework Controller spanning Verification AND Deployment Health
@@ -137,7 +152,10 @@ class AutonomousOrchestrator {
       let relRes = null;
 
       while (true) {
-        const verificationFresh = this.lifecycle.isVerificationFresh(runOptions.allowMockVerification);
+        const verificationFresh = this.lifecycle.isVerificationFresh(
+          coordinator.isFixture || Boolean(runOptions.allowMockVerification && runOptions.backend === 'mock'),
+          coordinator.isFixture ? null : process.env.ASEF_RUNNER_IMAGE
+        );
         if (this.lifecycle.getState().currentStageIndex <= 5 || !verificationFresh) {
           implRes = await coordinator.runImplementationAndVerification(
             problemStatement,
@@ -195,8 +213,14 @@ class AutonomousOrchestrator {
         success: relRes.success,
         lifecycleState: finalState.lifecycleState,
         projectStatus: implRes.success ? 'VERIFIED' : 'FAILED',
-        deploymentStatus: relRes.deploymentResult && relRes.deploymentResult.success ? `${runOptions.deploymentTarget.toUpperCase()} READY` : 'NOT DEPLOYED',
-        releaseStatus: relRes.releaseStatus || (relRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'BLOCKED'),
+        deploymentStatus: relRes.deploymentResult?.success && relRes.deploymentResult.record && coordinator.isFixture
+          ? 'FIXTURE SMOKE CHECK'
+          : 'NOT DEPLOYED',
+        releaseStatus: coordinator.isFixture && relRes.releaseStatus === 'APPROVED'
+          ? 'FIXTURE PASSED'
+          : relRes.releaseStatus || (relRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'BLOCKED'),
+        message: relRes.success ? relRes.reason : undefined,
+        error: relRes.success ? undefined : relRes.reason,
         awaitingApproval: Boolean(relRes.awaitingApproval),
         approvalId: relRes.approvalId || null,
         architecture: {

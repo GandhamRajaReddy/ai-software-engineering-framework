@@ -2,19 +2,17 @@ services:
   app:
     build:
       context: ..
-      dockerfile: 06_deployment_config/Dockerfile
+      dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      - NODE_ENV=production
-      - DATABASE_URL=postgres://appuser:securepassword@db:5432/swiftlink
-      - REDIS_URL=redis://redis:6379
-      - JWT_SECRET=super-secret-production-key-minimum-32-chars
+      NODE_ENV: production
+      DATABASE_URL: "${DATABASE_URL:?Set the database URL}"
+      JWT_SECRET: "${JWT_SECRET:?Set a private JWT signing secret}"
+      ASEF_TENANT_REGISTRY_JSON: "${ASEF_TENANT_REGISTRY_JSON:?Set the authorized tenant registry}"
     depends_on:
       db:
-        condition: service_healthy
-      redis:
         condition: service_healthy
 
   db:
@@ -22,27 +20,15 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: securepassword
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set the database password}"
       POSTGRES_DB: swiftlink
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U appuser -d swiftlink"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   pgdata:
-  redisdata:

@@ -4,6 +4,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('node:child_process');
+const { createIsolatedTestRunner } = require('../engine/runtime/isolated-test-runner');
 const { evaluateStack } = require('./stack-evaluator');
 const { scanDirectory, scanFile, formatReportMarkdown } = require('./skillspector-scanner');
 const { runVerificationCommand, verifyFilesystemGrounding, formatVerificationReport } = require('./verification-engine');
@@ -13,6 +15,7 @@ const { OrchestrationEngine, STAGES } = require('./orchestration-engine');
 const { ManifestSigner } = require('./manifest-signer');
 const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
+const { validatePathContainment } = require('./artifact-integrity-manager');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
@@ -26,10 +29,10 @@ function printHelp() {
 Usage: asef <command> [options]
 
 Core Autonomous Factory Command:
-  create --problem "..."            Build, verify, and stage a software product end-to-end
+  create --problem "..." --dir <path> Build and verify a product in an isolated workspace
     [--mode autonomous|supervised|assisted]
     [--target staging|production|local|none]
-    [--backend direct-llm|claude-code|codex|mock]
+    [--backend direct-llm|mock]
     [--stack <name>] [--dir <targetDir>] [--dry-run] [--ephemeral-key]
   benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
 
@@ -41,15 +44,16 @@ Core Workflow Commands (Orchestration Engine):
   pipeline pause                    Pause active pipeline execution safely at checkpoint
   pipeline approve <approvalId>     Grant human approval for a pending gated operation
   pipeline rollback <stageIndex>    Rollback to an earlier stage with safe context recovery
-  pipeline auto-run                 Automated end-to-end verification across all 7 stages
+  pipeline auto-run                 Run the isolated create workflow
 
 Tool & Audit Commands:
   init [targetDir]                  Scaffold the 6-stage lifecycle & contracts in a project
   evaluate-stack [options]          Evaluate user-proposed stack vs optimal architecture
   verify [testCommand]              Execute tests and collect audit-grade verification evidence
-  scan-skill <path>                 Scan skills, MCP configs, or prompts with NVIDIA SkillSpector
+  scan-skill <path>                 Run local static checks on skills, MCP configs, or prompts
   drift-detect [specFile]           Detect architectural drift between design spec and source code
   gate-check [projectDir]           Audit project against the 7 production readiness release gates
+  doctor                            Check local isolated execution prerequisites
   version                           Print version information
 
 Options for evaluate-stack:
@@ -74,6 +78,8 @@ function handleInit(targetDir = '.') {
   const resolved = path.resolve(process.cwd(), targetDir);
   console.log(`🚀 Initializing AI Software Engineering Framework in: ${resolved}`);
 
+  fs.mkdirSync(resolved, { recursive: true });
+  const frameworkRoot = path.resolve(__dirname, '..');
   const dirsToCreate = [
     'lifecycle',
     'contracts',
@@ -83,22 +89,51 @@ function handleInit(targetDir = '.') {
     'resources'
   ];
 
-  for (const d of dirsToCreate) {
-    const full = path.join(resolved, d);
-    if (!fs.existsSync(full)) {
-      fs.mkdirSync(full, { recursive: true });
-      console.log(`  + Created directory: ${d}/`);
+  function copyStarter(relative) {
+    const source = path.join(frameworkRoot, relative);
+    const info = fs.lstatSync(source);
+    if (info.isDirectory()) {
+      for (const entry of fs.readdirSync(source)) copyStarter(path.join(relative, entry));
+      return;
+    }
+    if (!info.isFile()) return;
+    const { absolutePath } = validatePathContainment(relative, resolved);
+    if (!fs.existsSync(absolutePath)) {
+      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+      fs.copyFileSync(source, absolutePath, fs.constants.COPYFILE_EXCL);
     }
   }
 
+  for (const entry of ['AI_ENTRYPOINT.md', 'SYSTEM_PROMPT.md', ...dirsToCreate]) {
+    copyStarter(entry);
+  }
+
   // Create starter active context
-  const activeContextPath = path.join(resolved, 'ACTIVE_CONTEXT.md');
+  const activeContextPath = validatePathContainment('ACTIVE_CONTEXT.md', resolved).absolutePath;
   if (!fs.existsSync(activeContextPath)) {
     fs.writeFileSync(activeContextPath, `# Project Active Context\n\n> Current Stage: 00_PROBLEM_INGESTION\n> Active Agent: Orchestrator\n> Status: In Progress\n`);
     console.log(`  + Created ACTIVE_CONTEXT.md`);
   }
 
   console.log(`\n✅ Framework initialization complete. Read AI_ENTRYPOINT.md to begin.`);
+}
+
+function handleDoctor() {
+  const nodeReady = Number(process.versions.node.split('.')[0]) >= 22;
+  const image = process.env.ASEF_RUNNER_IMAGE;
+  let runner = 'Set ASEF_RUNNER_IMAGE to a trusted Node image pinned by digest.';
+  let imageReady = false;
+  try {
+    createIsolatedTestRunner(image);
+    const probe = spawnSync('docker', ['image', 'inspect', image], { stdio: 'ignore', timeout: 5000 });
+    imageReady = probe.status === 0;
+    runner = imageReady ? 'Local runner image is available.' : 'Start Docker and pull the configured runner image.';
+  } catch (error) {
+    runner = error.message;
+  }
+  console.log(`Node ${process.version}: ${nodeReady ? 'supported' : 'requires Node 22 or newer'}`);
+  console.log(runner);
+  return nodeReady && imageReady;
 }
 
 function handleEvaluateStack(args) {
@@ -133,7 +168,7 @@ function handleScanSkill(targetPath) {
     process.exit(1);
   }
   const full = path.resolve(process.cwd(), targetPath);
-  console.log(`🛡️ Running SkillSpector Security Scan on: ${full}`);
+  console.log(`🛡️ Running local static security checks on: ${full}`);
 
   let result;
   if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
@@ -173,8 +208,13 @@ function handleGateCheck(projectDir = '.') {
 
 function handlePipeline(args = []) {
   const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
-  const engine = new OrchestrationEngine(targetDir);
   const subCommand = args[0] ? args[0].toLowerCase() : 'status';
+
+  if (subCommand === 'auto-run') return handleCreate(args.slice(1));
+  if (subCommand === 'execute' || subCommand === 'run-stage') {
+    throw new Error('Standalone stage execution is disabled. Use create in an isolated workspace.');
+  }
+  const engine = ['resume', 'approve', 'pause'].includes(subCommand) ? null : new OrchestrationEngine(targetDir);
 
   switch (subCommand) {
     case 'start': {
@@ -265,39 +305,6 @@ function handlePipeline(args = []) {
         _printFactorySummary(res, { isSimulation: backend === 'mock' });
         if (!res.success && !res.awaitingApproval && !res.stagingReady) {
           process.exit(1);
-        }
-        return res;
-      });
-    }
-
-    case 'execute':
-    case 'run-stage': {
-      const stageIdx = args[1] !== undefined && !args[1].startsWith('--') ? parseInt(args[1], 10) : null;
-      const backend = args.includes('--backend') ? args[args.indexOf('--backend') + 1] : 'direct-llm';
-      console.log(`\n🤖 Dispatching stage execution to Agent Adapter [Backend: ${backend}]...`);
-      return engine.executeStageWithAgent(stageIdx, { backend }).then(res => {
-        console.log(`\n✅ Agent Execution Complete!`);
-        console.log(`📁 Artifacts Produced: ${res.collectedFiles.join(', ')}`);
-        if (res.executionRecord.commitHash) {
-          console.log(`🌱 Git Commit: ${res.executionRecord.commitHash} on branch ${res.executionRecord.branchName}`);
-        }
-        return res;
-      });
-    }
-
-    case 'auto-run': {
-      let problem = '';
-      if (args.includes('--problem')) {
-        problem = args[args.indexOf('--problem') + 1] || '';
-      }
-      const backend = args.includes('--backend') ? args[args.indexOf('--backend') + 1] : (process.env.ASEF_AGENT_BACKEND || 'direct-llm');
-      console.log(`\n🚀 Starting Automated End-to-End SDLC Run [Backend: ${backend}]...`);
-      return engine.autoRun(problem, { backend }).then(res => {
-        if (res.success) {
-          console.log(`\n🎉 Automated Lifecycle Completed Successfully! Score: 100/100`);
-          console.log(`🖼️  Visuals Generated: ${res.visuals.images.length} assets in ${res.visuals.outputDir}`);
-        } else {
-          console.error(`\n⛔ Automated Run Halted at Stage ${res.failedAtStage}`);
         }
         return res;
       });
@@ -446,6 +453,7 @@ function _printFactorySummary(res, meta = {}) {
   if (res.approvalId) {
     console.log(`PENDING APPROVAL ID: ${res.approvalId}`);
   }
+  if (res.message) console.log(res.message);
   if (res.error) {
     console.error(`ERROR: ${res.error}`);
   }
@@ -458,13 +466,15 @@ async function handleCreate(args = []) {
     process.exit(1);
   }
   const mode = _getFlag(args, '--mode', 'autonomous');
-  const target = _getFlag(args, '--target', 'staging');
+  const target = _getFlag(args, '--target', 'none');
   const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
-  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
-  const allowMock = args.includes('--allow-mock') || backend === 'mock';
-
-  if (!fs.existsSync(targetDir)) {
-    fs.mkdirSync(targetDir, { recursive: true });
+  const output = _getFlag(args, '--dir', null);
+  if (!output) throw new Error('Specify a new or empty workspace with --dir.');
+  const targetDir = path.resolve(output);
+  const allowMock = backend === 'mock';
+  fs.mkdirSync(targetDir, { recursive: true });
+  if (fs.readdirSync(targetDir).length > 0) {
+    throw new Error('The output workspace is not empty. Use pipeline resume for an existing run.');
   }
 
   const orchestrator = new AutonomousOrchestrator(targetDir, {
@@ -584,6 +594,7 @@ async function handleBenchmark(args = []) {
 module.exports = {
   printHelp,
   handleInit,
+  handleDoctor,
   handleEvaluateStack,
   handleVerify,
   handleScanSkill,

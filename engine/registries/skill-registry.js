@@ -1,7 +1,7 @@
 /**
  * Enhanced Runtime Skill Registry
  * Bridges cli/skill-registry.js with stack/stage/capability metadata classification
- * and pre-execution NVIDIA SkillSpector prompt-safety screening.
+ * and pre-execution local static prompt-safety screening.
  */
 
 const { SkillRegistry: BaseSkillRegistry } = require('../../cli/skill-registry');
@@ -53,16 +53,27 @@ class EngineSkillRegistry extends BaseSkillRegistry {
     return out;
   }
 
-  /**
-   * Overrides context assembly to enforce SkillSpector screening before prompt injection
-   */
-  assembleSkillContext(requestedSkillNames = [], tokenBudget = 3000) {
-    const safeNames = requestedSkillNames.filter(name => {
-      const sk = this.skillsCache.get(name);
-      return !sk || sk.securityClean !== false;
-    });
-    return super.assembleSkillContext(safeNames, tokenBudget);
+  resolveSkillBundle(requestedSkillNames = []) {
+    const approved = new Map();
+    const isSafe = (name, ancestors, bundle) => {
+      const skill = this.skillsCache.get(name);
+      if (!skill?.securityClean || ancestors.has(name)) return false;
+      if (bundle.has(name)) return true;
+      ancestors.add(name);
+      const safe = skill.dependencies.every(dependency => isSafe(dependency, ancestors, bundle));
+      ancestors.delete(name);
+      if (safe) bundle.set(name, skill);
+      return safe;
+    };
+
+    for (const name of requestedSkillNames) {
+      const bundle = new Map();
+      if (!isSafe(name, new Set(), bundle)) continue;
+      for (const [skillName, skill] of bundle) approved.set(skillName, skill);
+    }
+    return Array.from(approved.values());
   }
+
 }
 
 module.exports = {

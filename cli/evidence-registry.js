@@ -12,10 +12,8 @@ const { execSync } = require('child_process');
 
 const EVIDENCE_FILE = path.join('.asef', 'evidence-registry.json');
 
-const CODE_EXTENSIONS = new Set([
-  '.js', '.jsx', '.ts', '.tsx', '.py', '.go', '.java', '.json',
-  '.sql', '.html', '.css', '.rs', '.cs', '.cpp', '.c', '.h'
-]);
+// Controller-generated reports are views; release input evidence must not depend on them.
+const CONTROLLER_REPORTS = new Set(['ACTIVE_PIPELINE.md', '05_verification_report.md', '07_release_manifest.md']);
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -25,8 +23,6 @@ const IGNORED_DIRS = new Set([
   '.pytest_cache',
   '.venv',
   'node_modules',
-  'dist',
-  'build',
   'coverage',
   '.cache'
 ]);
@@ -34,39 +30,42 @@ const IGNORED_DIRS = new Set([
 /**
  * Computes deterministic SHA-256 tree hash of all project source code files
  */
-function computeSourceTreeHash(projectDir = process.cwd()) {
+function getBuildInputManifest(projectDir = process.cwd()) {
+  const root = path.resolve(projectDir);
   const fileHashes = [];
 
   function walk(dir) {
     if (!fs.existsSync(dir)) return;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
 
-    // Sort entries deterministically
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => (a.name < b.name ? -1 : Number(a.name > b.name)));
 
     for (const entry of entries) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
+      if (IGNORED_DIRS.has(entry.name) || (dir === root && CONTROLLER_REPORTS.has(entry.name))) continue;
 
       const fullPath = path.join(dir, entry.name);
+      const relPath = path.relative(root, fullPath).split(path.sep).join('/');
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (CODE_EXTENSIONS.has(ext)) {
-          const content = fs.readFileSync(fullPath);
-          const hash = crypto.createHash('sha256').update(content).digest('hex');
-          const relPath = path.relative(projectDir, fullPath).replace(/\\/g, '/');
-          fileHashes.push(`${relPath}:${hash}`);
-        }
+        const hash = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+        const executable = Boolean(fs.statSync(fullPath).mode & 0o100);
+        fileHashes.push([relPath, 'file', executable, hash]);
+      } else if (entry.isSymbolicLink()) {
+        fileHashes.push([relPath, 'symlink', fs.readlinkSync(fullPath)]);
+      } else {
+        throw new Error(`Unsupported build input type: "${relPath}"`);
       }
     }
   }
 
-  walk(path.resolve(projectDir));
+  walk(root);
 
-  // Compute aggregate tree hash
-  const combined = fileHashes.join('\n');
-  return crypto.createHash('sha256').update(combined).digest('hex');
+  return fileHashes;
+}
+
+function computeSourceTreeHash(projectDir = process.cwd()) {
+  return crypto.createHash('sha256').update(JSON.stringify(getBuildInputManifest(projectDir))).digest('hex');
 }
 
 /**
@@ -243,6 +242,7 @@ function getValidEvidence(projectDir, evidenceType) {
 module.exports = {
   EVIDENCE_FILE,
   computeSourceTreeHash,
+  getBuildInputManifest,
   getGitCommitHash,
   getEnvironmentFingerprint,
   loadRegistry,

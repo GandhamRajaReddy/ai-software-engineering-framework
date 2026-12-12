@@ -135,18 +135,19 @@ test('Artifact Integrity: Blocks dangerous executable extensions (.exe, .bat, .p
 // ----------------------------------------------------------------------
 // 3. Evidence Registry & Source Binding Tests
 // ----------------------------------------------------------------------
-test('Evidence Registry: Computes deterministic source tree hash', () => {
-  const projectDir = path.join(__dirname, '..');
+test('Evidence Registry: Computes deterministic source tree hash', t => {
+  const projectDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'asef-hash-'));
+  t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(projectDir, 'index.js'), 'module.exports = true;');
+  fs.writeFileSync(path.join(projectDir, 'Dockerfile'), 'FROM scratch');
   const hash1 = computeSourceTreeHash(projectDir);
-  const hash2 = computeSourceTreeHash(projectDir);
-
-  assert.strictEqual(typeof hash1, 'string');
-  assert.strictEqual(hash1.length, 64);
-  assert.strictEqual(hash1, hash2, 'Hash must be deterministic');
+  assert.match(hash1, /^[a-f0-9]{64}$/);
+  assert.equal(hash1, computeSourceTreeHash(projectDir));
 });
 
-test('Evidence Registry: Quarantines mock evidence from satisfying production release', () => {
-  const testDir = path.join(__dirname, '..');
+test('Evidence Registry: Quarantines mock evidence from satisfying production release', t => {
+  const testDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'asef-mock-evidence-'));
+  t.after(() => fs.rmSync(testDir, { recursive: true, force: true }));
   
   // Record mock evidence
   recordEvidence(testDir, {

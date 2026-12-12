@@ -288,32 +288,25 @@ class ProviderExecutionManager {
     }
 
     try {
-      // Resolve UnifiedLLMClient from ASEF framework root first, then projectDir fallback
-      const frameworkClientPath = path.resolve(__dirname, '..', 'resources', 'free_llm_apis', 'unified_llm_client.js');
-      const localClientPath = path.join(this.projectDir, 'resources', 'free_llm_apis', 'unified_llm_client.js');
-      const clientPath = fs.existsSync(frameworkClientPath) ? frameworkClientPath : localClientPath;
-      if (fs.existsSync(clientPath)) {
-        const { UnifiedLLMClient } = require(clientPath);
-        const client = new UnifiedLLMClient({ timeoutMs: options.timeoutMs || 120000 });
-        const messages = [
-          { role: 'system', content: `You are specialist persona "${stage.agent}". Output clean complete files formatted with \`\`\`filepath:relative/path.ext.` },
-          { role: 'user', content: prompt }
-        ];
-        const response = await (client.chatCompletion ? client.chatCompletion(messages, options) : client.complete(messages, options));
-        const content = response.content || (response.choices && response.choices[0] && response.choices[0].message ? response.choices[0].message.content : '');
-        return {
-          success: true,
-          content,
-          provider: response.provider || 'direct-llm',
-          model: response.model || null,
-          usage: response.usage || null
-        };
-      }
+      const { UnifiedLLMClient } = require('../resources/free_llm_apis/unified_llm_client');
+      const client = new UnifiedLLMClient({ timeoutMs: options.timeoutMs || 120000 });
+      const messages = [
+        { role: 'system', content: `You are specialist persona "${stage.agent}". Output clean complete files formatted with \`\`\`filepath:relative/path.ext.` },
+        { role: 'user', content: prompt }
+      ];
+      const response = await (client.chatCompletion ? client.chatCompletion(messages, options) : client.complete(messages, options));
+      const content = response.content || (response.choices && response.choices[0] && response.choices[0].message ? response.choices[0].message.content : '');
+      return {
+        success: true,
+        content,
+        provider: response.provider || 'direct-llm',
+        model: response.model || null,
+        usage: response.usage || null
+      };
     } catch (e) {
       return { success: false, error: `Direct LLM client error: ${e.message}` };
     }
 
-    return { success: false, error: 'UnifiedLLMClient not available or failed' };
   }
 
   /**

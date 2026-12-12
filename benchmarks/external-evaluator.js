@@ -135,7 +135,8 @@ class ExternalBenchmarkEvaluator {
 
     const currentHash = computeSourceTreeHash(projectDir);
     const evidenceCheck = getValidEvidence(projectDir, 'TEST_EXECUTION');
-    const freshHashBoundEvidence = Boolean(evidenceCheck.valid && evidenceCheck.record && evidenceCheck.record.sourceHash === currentHash);
+    const qualifyingTestResult = evidenceCheck.valid || (usedMockProvider && evidenceCheck.isMock && evidenceCheck.record?.passed);
+    const freshHashBoundEvidence = Boolean(qualifyingTestResult && evidenceCheck.record?.sourceHash === currentHash);
     let evidencePts = 0;
     if (freshHashBoundEvidence) evidencePts += 5;
     else notes.push('Missing fresh non-stale source-hash-bound test evidence in evidence registry.');

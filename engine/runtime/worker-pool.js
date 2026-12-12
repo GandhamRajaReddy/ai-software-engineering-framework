@@ -4,6 +4,8 @@
  * deadline timeouts, transactional lease claiming, and expired lease recovery.
  */
 
+const { randomUUID } = require('node:crypto');
+
 class WorkerPool {
   constructor(options = {}) {
     this.concurrencyLimit = Math.max(1, options.concurrencyLimit || 2);
@@ -23,12 +25,13 @@ class WorkerPool {
       this.taskRepository.reclaimExpiredLeases();
     }
 
+    const batchId = randomUUID();
     const runWorker = async (workerIdx) => {
-      const workerId = `worker-${workerIdx}-${process.pid}`;
+      const workerId = `worker-${workerIdx}-${process.pid}-${batchId}`;
 
       while (nextIndex < tasks.length) {
         if (abortSignal && abortSignal.aborted) {
-          throw new Error('Pipeline execution aborted via cancellation signal');
+          throw new Error('PIPELINE_ABORTED: worker batch cancelled.');
         }
 
         const currentIndex = nextIndex++;
@@ -65,7 +68,9 @@ class WorkerPool {
       workers.push(runWorker(i));
     }
 
-    await Promise.all(workers);
+    const settled = await Promise.allSettled(workers);
+    const failure = settled.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
     return results;
   }
 }

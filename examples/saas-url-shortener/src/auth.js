@@ -8,19 +8,43 @@
 const crypto = require('crypto');
 
 const isProduction = process.env.NODE_ENV === 'production';
-if (isProduction && !process.env.JWT_SECRET) {
-  throw new Error('FATAL: JWT_SECRET must be explicitly configured in production environment.');
+const DEVELOPMENT_SECRET = 'swiftlink-enterprise-dev-secret-key-32-chars-min!';
+const JWT_SECRET = process.env.JWT_SECRET || DEVELOPMENT_SECRET;
+const SAMPLE_SECRETS = new Set([DEVELOPMENT_SECRET, 'super-secret-production-key-minimum-32-chars']);
+if (isProduction && (Buffer.byteLength(JWT_SECRET) < 32 || SAMPLE_SECRETS.has(JWT_SECRET))) {
+  throw new Error('FATAL: Production JWT_SECRET must be at least 32 bytes and must replace sample values.');
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'swiftlink-enterprise-dev-secret-key-32-chars-min!';
+function loadProductionTenantRegistry() {
+  let registry;
+  try {
+    registry = JSON.parse(process.env.ASEF_TENANT_REGISTRY_JSON || '');
+  } catch {
+    throw new Error('FATAL: Production requires ASEF_TENANT_REGISTRY_JSON.');
+  }
+  if (!registry || Array.isArray(registry) || typeof registry !== 'object' || !Object.keys(registry).length) {
+    throw new Error('FATAL: The tenant registry must contain at least one tenant.');
+  }
+  for (const tenant of Object.values(registry)) {
+    if (!tenant || typeof tenant.apiKey !== 'string' || Buffer.byteLength(tenant.apiKey) < 32 ||
+        tenant.apiKey === 'ci-tenant-api-key-secure-secret-token' ||
+        !Array.isArray(tenant.users) || !tenant.users.length ||
+        tenant.users.some(user => typeof user !== 'string' || !user.trim())) {
+      throw new Error('FATAL: Each production tenant requires a private API key and an explicit user list.');
+    }
+  }
+  return registry;
+}
 
-// Registered tenant directory with server-side identity & API key validation
+const productionTenantRegistry = isProduction ? loadProductionTenantRegistry() : null;
 function getTenantRegistry() {
+  if (productionTenantRegistry) return productionTenantRegistry;
   if (process.env.ASEF_TENANT_REGISTRY_JSON) {
     try {
-      return JSON.parse(process.env.ASEF_TENANT_REGISTRY_JSON);
-    } catch (e) {
-      // Fallback if invalid JSON
+      const registry = JSON.parse(process.env.ASEF_TENANT_REGISTRY_JSON);
+      if (registry && typeof registry === 'object' && !Array.isArray(registry)) return registry;
+    } catch {
+      // Use the development fixture registry when local configuration is malformed.
     }
   }
   return {
@@ -66,7 +90,8 @@ function checkTokenRateLimit(ip = '127.0.0.1', maxRequests = 30, windowMs = 6000
  * Server-side credential authentication and tenant membership resolution
  */
 function authenticateCredentials({ tenantId, userId, apiKey, clientSecret }) {
-  if (!tenantId || typeof tenantId !== 'string') {
+  if (!tenantId || typeof tenantId !== 'string' || typeof userId !== 'string' ||
+      typeof (apiKey || clientSecret || '') !== 'string') {
     return { authenticated: false, error: 'tenantId is required to resolve tenant identity.' };
   }
 
@@ -75,15 +100,16 @@ function authenticateCredentials({ tenantId, userId, apiKey, clientSecret }) {
   const providedKey = (apiKey || clientSecret || '').trim();
 
   const registry = getTenantRegistry();
-  const tenantConfig = registry[tid];
+  const tenantConfig = Object.hasOwn(registry, tid) ? registry[tid] : null;
 
   // In production, strictly require registered tenant and valid API key
   if (isProduction) {
-    if (!tenantConfig) {
-      return { authenticated: false, error: `Tenant '${tid}' is not registered or unauthorized.` };
+    if (!tenantConfig || !tenantConfig.users.includes(uid) || !providedKey) {
+      return { authenticated: false, error: 'Invalid tenant credentials.' };
     }
-    if (!providedKey || !crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(tenantConfig.apiKey))) {
-      return { authenticated: false, error: `Invalid API key credentials for tenant '${tid}'.` };
+    const hash = (value) => crypto.createHash('sha256').update(value).digest();
+    if (!crypto.timingSafeEqual(hash(providedKey), hash(tenantConfig.apiKey))) {
+      return { authenticated: false, error: 'Invalid tenant credentials.' };
     }
   } else {
     // In test/development mode: validate API key if supplied, or verify tenant is in registry

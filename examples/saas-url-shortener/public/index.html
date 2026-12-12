@@ -234,10 +234,7 @@
         </svg>
         SwiftLink <span>Enterprise</span>
       </div>
-      <div class="status-badge">
-        <span class="status-dot"></span>
-        API Online (p99 &lt; 50ms)
-      </div>
+
     </header>
 
     <div class="hero">
@@ -246,7 +243,26 @@
     </div>
 
     <div class="card">
-      <form id="shortenForm">
+      <form id="signInForm">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="tenantInput">Tenant ID</label>
+            <input id="tenantInput" required>
+          </div>
+          <div class="form-group">
+            <label for="userInput">User ID</label>
+            <input id="userInput" autocomplete="username" required>
+          </div>
+          <div class="form-group">
+            <label for="keyInput">Tenant API key</label>
+            <input id="keyInput" type="password" autocomplete="off" required>
+          </div>
+        </div>
+        <button type="submit">Sign in</button>
+      </form>
+      <button type="button" id="signOutBtn" hidden>Sign out</button>
+      <div id="sessionError" class="error-msg" role="alert"></div>
+      <form id="shortenForm" hidden>
         <div class="form-row">
           <div class="form-group">
             <label for="urlInput">Destination URL</label>
@@ -265,7 +281,7 @@
         <div class="result-content">
           <div>
             <span style="color: var(--text-muted); font-size: 0.8rem; display: block;">SHORTENED URL</span>
-            <a href="#" target="_blank" class="short-link" id="shortLinkDisplay"></a>
+            <a href="#" target="_blank" rel="noopener noreferrer" class="short-link" id="shortLinkDisplay"></a>
           </div>
           <button type="button" class="copy-btn" id="copyBtn">Copy</button>
         </div>
@@ -302,25 +318,106 @@
     const errorMsg = document.getElementById('errorMsg');
     const tableBody = document.getElementById('linksTableBody');
 
+    const signIn = document.getElementById('signInForm');
+    const signOut = document.getElementById('signOutBtn');
+    const sessionError = document.getElementById('sessionError');
+    let bearerToken = null;
+
+    function showError(element, message) {
+      element.textContent = message;
+      element.style.display = message ? 'block' : 'none';
+    }
+
+    function setSession(token) {
+      bearerToken = token;
+      signIn.hidden = Boolean(token);
+      signOut.hidden = !token;
+      form.hidden = !token;
+      resultCard.style.display = 'none';
+      shortLinkDisplay.textContent = '';
+      shortLinkDisplay.removeAttribute('href');
+      form.reset();
+      showError(errorMsg, '');
+      tableBody.replaceChildren();
+      const empty = tableBody.insertRow().insertCell();
+      empty.colSpan = 4;
+      empty.textContent = token ? 'No links created yet.' : 'Sign in to view your links.';
+    }
+
+    async function authenticatedFetch(url, options = {}) {
+      const token = bearerToken;
+      const res = await fetch(url, {
+        ...options,
+        headers: { ...options.headers, Authorization: `Bearer ${token}` }
+      });
+      if (token !== bearerToken) return null;
+      if (res.status === 401) {
+        setSession(null);
+        showError(sessionError, 'Your session expired. Sign in again.');
+        return null;
+      }
+      return res;
+    }
+
     async function loadLinks() {
       try {
-        const res = await fetch('/api/links');
-        if (!res.ok) return;
+        const res = await authenticatedFetch('/api/links');
+        if (!res) return;
+        if (!res.ok) throw new Error('Could not load links.');
         const links = await res.json();
-        if (links.length === 0) return;
+        if (!bearerToken || links.length === 0) return;
 
-        tableBody.innerHTML = links.map(l => `
-          <tr>
-            <td><a href="/s/${l.slug}" target="_blank" style="color: var(--primary); font-family: var(--mono-font);">${l.slug}</a></td>
-            <td style="max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${l.destinationUrl}</td>
-            <td style="font-family: var(--mono-font); font-weight: 600;">${l.clicksCount}</td>
-            <td style="color: var(--text-muted); font-size: 0.8rem;">${new Date(l.createdAt).toLocaleTimeString()}</td>
-          </tr>
-        `).join('');
-      } catch (e) {
-        // Network or offline
+        tableBody.replaceChildren();
+        for (const link of links) {
+          const row = tableBody.insertRow();
+          const anchor = document.createElement('a');
+          anchor.href = '/s/' + encodeURIComponent(link.slug);
+          anchor.target = '_blank';
+          anchor.rel = 'noopener noreferrer';
+          anchor.textContent = link.slug;
+          row.insertCell().append(anchor);
+          row.insertCell().textContent = link.destinationUrl;
+          row.insertCell().textContent = link.clicksCount;
+          row.insertCell().textContent = new Date(link.createdAt).toLocaleTimeString();
+        }
+      } catch (err) {
+        showError(sessionError, err.message);
       }
     }
+
+    signIn.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      showError(sessionError, '');
+      const keyInput = document.getElementById('keyInput');
+      const credentials = {
+        tenantId: document.getElementById('tenantInput').value.trim(),
+        userId: document.getElementById('userInput').value.trim(),
+        apiKey: keyInput.value
+      };
+      const submit = signIn.querySelector('button');
+      submit.disabled = true;
+      keyInput.value = '';
+      try {
+        const res = await fetch('/api/auth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(credentials)
+        });
+        if (!res.ok) throw new Error('Sign-in failed. Check your credentials.');
+        const data = await res.json();
+        setSession(data.token);
+        await loadLinks();
+      } catch (err) {
+        showError(sessionError, err.message);
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    signOut.addEventListener('click', () => {
+      setSession(null);
+      showError(sessionError, '');
+    });
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -330,12 +427,13 @@
       const customSlug = slugInput.value.trim() || undefined;
 
       try {
-        const res = await fetch('/api/links', {
+        const res = await authenticatedFetch('/api/links', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, customSlug })
         });
 
+        if (!res) return;
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to shorten URL');
@@ -361,7 +459,7 @@
       setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2000);
     });
 
-    loadLinks();
+    setSession(null);
   </script>
 </body>
 </html>
