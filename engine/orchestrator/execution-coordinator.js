@@ -168,6 +168,14 @@ class ExecutionCoordinator {
     let response;
     await this._acquireProviderSlot(backend);
     try {
+      if (typeof this.options.faultInjection === 'function') {
+        await this.options.faultInjection({ stage, task, agentId, projectDir: this.projectDir });
+      }
+      if (process.env.ASEF_FAULT_INJECT_STAGE && stage && String(stage.index) === String(process.env.ASEF_FAULT_INJECT_STAGE)) {
+        if (!process.env.ASEF_FAULT_INJECT_TASK || (task && task.id === process.env.ASEF_FAULT_INJECT_TASK)) {
+          process.exit(137);
+        }
+      }
       if (typeof this.options.executorFn === 'function') {
         response = await this.options.executorFn({ stage, task, agentId, prompt, projectDir: this.projectDir, priorContent, stackKey, skills });
       } else {
@@ -487,7 +495,7 @@ class ExecutionCoordinator {
 
     const maxReworkCycles = options.maxReworkCycles !== undefined ? options.maxReworkCycles : 2;
     let reworkDiagnostics = options.deploymentReworkDiagnostics || null;
-    let attemptCycle = 0;
+    let attemptCycle = this.lifecycle.getState().verificationReworkCount || 0;
 
     while (attemptCycle <= maxReworkCycles) {
       this._guardPreFlight(abortController);
@@ -688,7 +696,7 @@ class ExecutionCoordinator {
 
       // Check if we broke out for task-level or integration-checkpoint rework
       if (batchAbortedForRework) {
-        this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics || 'Task execution or checkpoint failed; scheduling rework cycle', 4);
+        this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics || 'Task execution or checkpoint failed; scheduling rework cycle', 4, { reworkKind: 'verification' });
         this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queued tasks with failure diagnostics', 4);
         continue;
       }
@@ -699,7 +707,7 @@ class ExecutionCoordinator {
       if (anyTaskFailed) {
         if (attemptCycle < maxReworkCycles) {
           attemptCycle++;
-          this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics || 'Task execution failed; scheduling rework cycle', 4);
+          this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics || 'Task execution failed; scheduling rework cycle', 4, { reworkKind: 'verification' });
           this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queued tasks with failure diagnostics', 4);
           continue;
         }
@@ -764,7 +772,7 @@ class ExecutionCoordinator {
       // Verification rejected -> REWORK_REQUIRED
       reworkDiagnostics = verifyResult.reworkReasons.join('\n');
       this.metrics.recordReworkCycle();
-      this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics, 5);
+      this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics, 5, { reworkKind: 'verification' });
 
       if (attemptCycle < maxReworkCycles) {
         attemptCycle++;
@@ -841,7 +849,9 @@ class ExecutionCoordinator {
       deploymentResult = await this.deploymentManager.deployAndVerify({
         projectId: state.projectId,
         target,
-        dryRun: Boolean(options.dryRunDeployment)
+        dryRun: Boolean(options.dryRunDeployment),
+        allowSchemaIncompatibleRollback: Boolean(options.allowSchemaIncompatibleRollback),
+        schemaDowngradeVerified: Boolean(options.schemaDowngradeVerified)
       });
 
       if (deploymentResult.success) {

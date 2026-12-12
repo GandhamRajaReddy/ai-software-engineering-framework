@@ -102,7 +102,9 @@ class DeploymentManager {
     healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
     keepRunning = false,
     dryRun = false,
-    autoRollback = true
+    autoRollback = true,
+    allowSchemaIncompatibleRollback = false,
+    schemaDowngradeVerified = false
   } = {}) {
     const sourceTreeHash = computeSourceTreeHash(this.projectDir);
     const previousHealthy = this.rollbackManager.getLastHealthyDeployment();
@@ -216,14 +218,25 @@ class DeploymentManager {
 
       let rollbackVerification = null;
       if (!allProbesPassed && previousHealthy && autoRollback !== false) {
-        rollbackVerification = await this.rollbackToPreviousHealthy({ target, healthPaths });
+        rollbackVerification = await this.rollbackToPreviousHealthy({
+          target,
+          healthPaths,
+          allowSchemaIncompatibleRollback,
+          schemaDowngradeVerified
+        });
       }
+
+      const depStatus = allProbesPassed
+        ? 'HEALTHY'
+        : (rollbackVerification && rollbackVerification.blockedBySchemaIncompatibility
+          ? 'BLOCKED'
+          : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'));
 
       const record = {
         deployment_id: deploymentId,
         target,
         mode: 'docker-container',
-        status: allProbesPassed ? 'HEALTHY' : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'),
+        status: depStatus,
         source_tree_hash: sourceTreeHash,
         image_digest: imageDigest,
         image_tag: cleanTag,
@@ -256,7 +269,9 @@ class DeploymentManager {
       sourceTreeHash,
       previousHealthy,
       keepRunning,
-      autoRollback
+      autoRollback,
+      allowSchemaIncompatibleRollback,
+      schemaDowngradeVerified
     });
   }
 
@@ -296,7 +311,14 @@ class DeploymentManager {
   /**
    * Restores the previous HEALTHY deployment snapshot/container and runs live HTTP probes to verify recovery
    */
-  async rollbackToPreviousHealthy({ target = 'staging', port = 0, healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'], keepRunning = false } = {}) {
+  async rollbackToPreviousHealthy({
+    target = 'staging',
+    port = 0,
+    healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
+    keepRunning = false,
+    allowSchemaIncompatibleRollback = false,
+    schemaDowngradeVerified = false
+  } = {}) {
     const prev = this.rollbackManager.getLastHealthyDeployment();
     if (!prev) {
       return {
@@ -308,6 +330,24 @@ class DeploymentManager {
     }
 
     const compatibilityReport = this.rollbackManager.checkRollbackCompatibility(prev.deployment_id);
+    if (compatibilityReport.checked && compatibilityReport.schemaCompatible === false && !allowSchemaIncompatibleRollback && !schemaDowngradeVerified) {
+      return {
+        attempted: true,
+        restored: false,
+        blockedBySchemaIncompatibility: true,
+        requiresApproval: true,
+        restoredDeploymentId: prev.deployment_id,
+        workspaceRestored: false,
+        healthPassed: false,
+        rollbackScope: 'BLOCKED_SCHEMA_INCOMPATIBLE',
+        compatibilityReport,
+        reason: `Automatic rollback blocked: database schema changed between releases (${(compatibilityReport.schemaChanges || []).join(', ')}). Authorize with schemaDowngradeVerified or allowSchemaIncompatibleRollback.`
+      };
+    }
+
+    const resolvedRollbackScope = (schemaDowngradeVerified || allowSchemaIncompatibleRollback)
+      ? 'application-with-verified-schema-downgrade'
+      : (compatibilityReport.rollbackScope || 'application-only-data-unverified');
     const dockerReady = await this.isDockerDaemonAvailable();
     if (dockerReady && prev.mode === 'docker-container' && (prev.immutable_tag || prev.image_digest)) {
       const hostPort = port || await DeploymentManager.findFreePort();
@@ -338,6 +378,7 @@ class DeploymentManager {
         restored: runRes.passed && healthPassed,
         restoredDeploymentId: prev.deployment_id,
         workspaceRestored,
+        rollbackScope: resolvedRollbackScope,
         compatibilityReport,
         mode: 'docker-container',
         healthPassed,
@@ -369,6 +410,7 @@ class DeploymentManager {
       restored: smoke.anyPassed,
       restoredDeploymentId: prev.deployment_id,
       workspaceRestored,
+      rollbackScope: resolvedRollbackScope,
       compatibilityReport,
       mode: 'local-process-sandbox',
       snapshotDir,
@@ -475,7 +517,7 @@ class DeploymentManager {
     };
   }
 
-  async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning, autoRollback = true }) {
+  async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning, autoRollback = true, allowSchemaIncompatibleRollback = false, schemaDowngradeVerified = false }) {
     const runRes = await this._runLocalSmokeInDir(this.projectDir, { port, healthPaths, keepRunning });
 
     if (runRes.staticOnly) {
@@ -502,14 +544,25 @@ class DeploymentManager {
 
     let rollbackVerification = null;
     if (!runRes.anyPassed && previousHealthy && autoRollback) {
-      rollbackVerification = await this.rollbackToPreviousHealthy({ target, healthPaths });
+      rollbackVerification = await this.rollbackToPreviousHealthy({
+        target,
+        healthPaths,
+        allowSchemaIncompatibleRollback,
+        schemaDowngradeVerified
+      });
     }
+
+    const depStatus = runRes.anyPassed
+      ? 'HEALTHY'
+      : (rollbackVerification && rollbackVerification.blockedBySchemaIncompatibility
+        ? 'BLOCKED'
+        : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'));
 
     const record = {
       deployment_id: deploymentId,
       target,
       mode: 'local-process-sandbox',
-      status: runRes.anyPassed ? 'HEALTHY' : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'),
+      status: depStatus,
       source_tree_hash: sourceTreeHash,
       image_digest: null,
       container_id: runRes.pid ? `pid-${runRes.pid}` : null,

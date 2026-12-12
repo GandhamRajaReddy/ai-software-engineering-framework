@@ -8,6 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawn } = require('child_process');
 const { BENCHMARK_SUITES } = require('./benchmark-suites');
 const { ExternalBenchmarkEvaluator } = require('./external-evaluator');
 const { AutonomousOrchestrator, PIPELINE_STATES } = require('../engine/orchestrator/pipeline-manager');
@@ -142,11 +143,45 @@ async function runCleanRoomBenchmark(options = {}) {
   return report;
 }
 
+function _spawnChildWorker(phaseFlag, targetDir, workerOpts) {
+  return new Promise((resolve) => {
+    const asefDir = path.join(targetDir, '.asef');
+    fs.mkdirSync(asefDir, { recursive: true });
+    const optsFile = path.join(asefDir, `recovery-worker-${phaseFlag}.json`);
+    fs.writeFileSync(optsFile, JSON.stringify(workerOpts), 'utf8');
+
+    const childEnv = { ...process.env };
+    if (phaseFlag === 'phase1') {
+      childEnv.ASEF_FAULT_INJECT_STAGE = '4';
+      childEnv.ASEF_FAULT_INJECT_TASK = 'TASK-003';
+    } else {
+      delete childEnv.ASEF_FAULT_INJECT_STAGE;
+      delete childEnv.ASEF_FAULT_INJECT_TASK;
+    }
+
+    const child = spawn(process.execPath, [__filename, `--_worker-${phaseFlag}`, optsFile], {
+      cwd: targetDir,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString(); });
+    child.stderr.on('data', d => { stderr += d.toString(); });
+    child.on('close', (code) => {
+      resolve({ pid: child.pid, exitCode: code, stdout, stderr });
+    });
+  });
+}
+
 /**
  * Recovery Benchmark:
- * Starts execution, intentionally injects a mid-pipeline interruption (crash/pause prior to Stage 5
- * + torn state/snapshot test), resumes in a brand-new AutonomousOrchestrator instance, and validates
- * zero duplicated/skipped work + passing 3-layer ExternalBenchmarkEvaluator acceptance.
+ * 1) Runs real pipeline execution (in separate OS child process unless custom executorFn is supplied)
+ *    and injects an abrupt Stage-4/TASK-003 interruption (exit 137 on real child process).
+ * 2) Resumes from durable event/task state in a completely fresh OS process.
+ * 3) Verifies exact stage completion, non-duplicated pre-crash tasks, and honest provenance.
  */
 async function runRecoveryBenchmark(options = {}) {
   const suiteKey = options.suite || 'webhook-dispatch';
@@ -160,59 +195,100 @@ async function runRecoveryBenchmark(options = {}) {
 
   fs.mkdirSync(targetDir, { recursive: true });
 
-  // Phase 1: Run partially then interrupt (halt cleanly during Stage 4 execution via AbortController / task failure simulation)
-  const orchestrator1 = new AutonomousOrchestrator(targetDir, {
-    backend: requestedBackend,
-    allowMockFallback: Boolean(options.allowMockFallback),
-    executorFn: async (ctx) => {
-      if (ctx.stage && ctx.stage.index === 4 && ctx.task && ctx.task.id === 'TASK-003') {
-        // Trigger clean mid-execution interruption once Task 1 & Task 2 finished
-        orchestrator1.cancel('Injected mid-execution outage for recovery benchmark');
-        throw new Error('PIPELINE_ABORTED: Injected crash interruption during TASK-003');
+  let phase1InterruptedState = 'CRASHED_IN_PROCESS';
+  let phase1Pid = process.pid;
+  let phase1ExitCode = null;
+  let phase2Pid = process.pid;
+  let phase2ExitCode = 0;
+  let phase2Result;
+
+  if (typeof options.executorFn === 'function') {
+    let crashedOnce = false;
+    const orchestrator1 = new AutonomousOrchestrator(targetDir, {
+      backend: requestedBackend,
+      allowMockFallback: Boolean(options.allowMockFallback),
+      executorFn: options.executorFn,
+      faultInjection: async ({ stage, task }) => {
+        if (!crashedOnce && stage && stage.index === 4 && task && task.id === 'TASK-003') {
+          crashedOnce = true;
+          orchestrator1.cancel('Injected mid-execution outage for recovery benchmark');
+          throw new Error('PIPELINE_ABORTED: Injected crash interruption during TASK-003');
+        }
       }
-      if (typeof options.executorFn === 'function') {
-        return options.executorFn(ctx);
-      }
-      return {
-        isMock: requestedBackend === 'mock',
-        actualBackend: requestedBackend,
-        content: 'Deterministic recovery benchmark pre-crash step output.'
+    });
+
+    const phase1Result = await orchestrator1.run({
+      projectId: suite.id,
+      projectName: suite.title,
+      problemStatement: options.problemStatement || suite.problemStatement,
+      autonomy: options.autonomy || 'autonomous',
+      approvalPolicy: options.approvalPolicy || 'risk-based',
+      verification: 'strict',
+      deploymentTarget: options.deploymentTarget || 'staging',
+      ephemeralSigningKey: options.ephemeralSigningKey,
+      dryRunDeployment: options.dryRunDeployment,
+      allowMockVerification: options.allowMockVerification
+    });
+    phase1InterruptedState = phase1Result.lifecycleState;
+
+    const stateFile = path.join(targetDir, '.asef', 'pipeline-state.json');
+    if (fs.existsSync(stateFile)) {
+      fs.rmSync(stateFile);
+    }
+
+    const orchestrator2 = new AutonomousOrchestrator(targetDir, {
+      backend: requestedBackend,
+      allowMockFallback: Boolean(options.allowMockFallback),
+      executorFn: options.executorFn
+    });
+
+    phase2Result = await orchestrator2.resume({
+      deploymentTarget: options.deploymentTarget || 'staging',
+      ephemeralSigningKey: options.ephemeralSigningKey,
+      dryRunDeployment: options.dryRunDeployment,
+      allowMockVerification: options.allowMockVerification
+    });
+  } else {
+    const workerOpts = {
+      targetDir,
+      suiteId: suite.id,
+      suiteTitle: suite.title,
+      problemStatement: options.problemStatement || suite.problemStatement,
+      backend: requestedBackend,
+      allowMockFallback: Boolean(options.allowMockFallback),
+      autonomy: options.autonomy || 'autonomous',
+      approvalPolicy: options.approvalPolicy || 'risk-based',
+      deploymentTarget: options.deploymentTarget || 'staging',
+      ephemeralSigningKey: Boolean(options.ephemeralSigningKey),
+      dryRunDeployment: Boolean(options.dryRunDeployment),
+      allowMockVerification: Boolean(options.allowMockVerification)
+    };
+
+    const p1 = await _spawnChildWorker('phase1', targetDir, workerOpts);
+    phase1Pid = p1.pid;
+    phase1ExitCode = p1.exitCode;
+    phase1InterruptedState = p1.exitCode === 137 ? 'ABRUPT_OS_CRASH_137' : `EXIT_${p1.exitCode}`;
+
+    const p2 = await _spawnChildWorker('phase2', targetDir, workerOpts);
+    phase2Pid = p2.pid;
+    phase2ExitCode = p2.exitCode;
+
+    const p2OutPath = path.join(targetDir, '.asef', 'recovery-phase2-result.json');
+    if (fs.existsSync(p2OutPath)) {
+      phase2Result = JSON.parse(fs.readFileSync(p2OutPath, 'utf8'));
+    } else {
+      phase2Result = {
+        success: false,
+        lifecycleState: 'FAILED',
+        error: `Phase 2 worker exited ${p2.exitCode} without result: ${p2.stderr || p2.stdout}`
       };
     }
-  });
 
-  const phase1Result = await orchestrator1.run({
-    projectId: suite.id,
-    projectName: suite.title,
-    problemStatement: options.problemStatement || suite.problemStatement,
-    autonomy: options.autonomy || 'autonomous',
-    approvalPolicy: options.approvalPolicy || 'risk-based',
-    verification: 'strict',
-    deploymentTarget: options.deploymentTarget || 'staging',
-    ephemeralSigningKey: options.ephemeralSigningKey,
-    dryRunDeployment: options.dryRunDeployment,
-    allowMockVerification: options.allowMockVerification
-  });
-
-  // Delete snapshot before Phase 2 resume to force event-store reconstruction + crash recovery!
-  const stateFile = path.join(targetDir, '.asef', 'pipeline-state.json');
-  if (fs.existsSync(stateFile)) {
-    fs.rmSync(stateFile);
+    for (const tmpName of ['recovery-worker-phase1.json', 'recovery-worker-phase2.json', 'recovery-phase2-result.json']) {
+      const f = path.join(targetDir, '.asef', tmpName);
+      if (fs.existsSync(f)) fs.rmSync(f, { force: true });
+    }
   }
-
-  // Phase 2: Fresh AutonomousOrchestrator process resumes from reconstructed event history
-  const orchestrator2 = new AutonomousOrchestrator(targetDir, {
-    backend: requestedBackend,
-    allowMockFallback: Boolean(options.allowMockFallback),
-    executorFn: options.executorFn
-  });
-
-  const phase2Result = await orchestrator2.resume({
-    deploymentTarget: options.deploymentTarget || 'staging',
-    ephemeralSigningKey: options.ephemeralSigningKey,
-    dryRunDeployment: options.dryRunDeployment,
-    allowMockVerification: options.allowMockVerification
-  });
 
   const evaluation = await ExternalBenchmarkEvaluator.evaluate(targetDir, {
     suite: suiteKey,
@@ -221,7 +297,27 @@ async function runRecoveryBenchmark(options = {}) {
 
   const events = new EventStore(targetDir).readAll();
   const hasCrashRecoveryEvent = events.some(e => e.type === 'CRASH_RECOVERY');
-  const recoveredCleanly = Boolean(phase2Result.success && hasCrashRecoveryEvent && evaluation.passed);
+  const completionCounts = {};
+  for (const ev of events) {
+    if (ev.type === 'TASK_COMPLETED' && ev.task_id) {
+      completionCounts[ev.task_id] = (completionCounts[ev.task_id] || 0) + 1;
+    }
+  }
+  const duplicateTaskCompletions = Object.entries(completionCounts)
+    .filter(([, cnt]) => cnt > 1)
+    .map(([tid]) => tid);
+  const finalStages = (phase2Result.state && Array.isArray(phase2Result.state.stages)) ? phase2Result.state.stages : [];
+  const allStagesCompleted = finalStages.length >= 8 && finalStages.slice(0, 8).every(s => s.status === 'COMPLETED');
+
+  const childCrashVerified = typeof options.executorFn === 'function' || (phase1ExitCode !== 0 && phase1Pid !== phase2Pid);
+  const recoveredCleanly = Boolean(
+    phase2Result.success &&
+    childCrashVerified &&
+    hasCrashRecoveryEvent &&
+    allStagesCompleted &&
+    duplicateTaskCompletions.length === 0 &&
+    evaluation.passed
+  );
   const recoveryClassification = !recoveredCleanly
     ? 'FAILED'
     : (evaluation.isSimulation ? 'SIMULATION_RECOVERY_PASS' : 'RECOVERY_PASS');
@@ -230,9 +326,16 @@ async function runRecoveryBenchmark(options = {}) {
     suite: suite.id,
     mode: 'recovery',
     targetDir,
-    phase1InterruptedState: phase1Result.lifecycleState,
+    phase1Pid,
+    phase1ExitCode,
+    phase1InterruptedState,
+    phase2Pid,
+    phase2ExitCode,
     phase2FinalState: phase2Result.lifecycleState,
     crashRecoveryEventRecorded: hasCrashRecoveryEvent,
+    allStagesCompleted,
+    taskCompletionCounts: completionCounts,
+    duplicateTaskCompletions,
     classification: recoveryClassification,
     isSimulation: evaluation.isSimulation,
     passed: recoveredCleanly,
@@ -247,6 +350,56 @@ async function runRecoveryBenchmark(options = {}) {
   );
 
   return report;
+}
+
+if (require.main === module) {
+  const modeFlag = process.argv[2];
+  const optsPath = process.argv[3];
+  if ((modeFlag === '--_worker-phase1' || modeFlag === '--_worker-phase2') && optsPath) {
+    const opts = JSON.parse(fs.readFileSync(optsPath, 'utf8'));
+    const orch = new AutonomousOrchestrator(opts.targetDir, {
+      backend: opts.backend,
+      allowMockFallback: opts.allowMockFallback
+    });
+    if (modeFlag === '--_worker-phase1') {
+      orch.run({
+        projectId: opts.suiteId,
+        projectName: opts.suiteTitle,
+        problemStatement: opts.problemStatement,
+        autonomy: opts.autonomy,
+        approvalPolicy: opts.approvalPolicy,
+        verification: 'strict',
+        deploymentTarget: opts.deploymentTarget,
+        ephemeralSigningKey: opts.ephemeralSigningKey,
+        dryRunDeployment: opts.dryRunDeployment,
+        allowMockVerification: opts.allowMockVerification
+      }).catch(err => {
+        console.error(err);
+        process.exit(1);
+      });
+    } else {
+      orch.resume({
+        deploymentTarget: opts.deploymentTarget,
+        ephemeralSigningKey: opts.ephemeralSigningKey,
+        dryRunDeployment: opts.dryRunDeployment,
+        allowMockVerification: opts.allowMockVerification
+      }).then(res => {
+        fs.writeFileSync(
+          path.join(opts.targetDir, '.asef', 'recovery-phase2-result.json'),
+          JSON.stringify(res),
+          'utf8'
+        );
+        process.exit(res.success ? 0 : 1);
+      }).catch(err => {
+        fs.writeFileSync(
+          path.join(opts.targetDir, '.asef', 'recovery-phase2-result.json'),
+          JSON.stringify({ success: false, lifecycleState: 'FAILED', error: err.message }),
+          'utf8'
+        );
+        process.exit(1);
+      });
+    }
+  }
 }
 
 module.exports = {

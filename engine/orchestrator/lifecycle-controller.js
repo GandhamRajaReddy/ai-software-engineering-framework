@@ -6,7 +6,8 @@
 
 const { PIPELINE_STATES, PipelineRepository } = require('../persistence/pipeline-repository');
 const { EventStore } = require('../persistence/event-store');
-const { JsonFilePersistenceAdapter } = require('../persistence/persistence-adapter');
+const { TaskRepository } = require('../persistence/task-repository');
+const { createPersistenceAdapter } = require('../persistence/persistence-adapter');
 const { STAGES } = require('../../cli/stages-config');
 const { SchemaValidator } = require('../../cli/schema-validator');
 const { computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-registry');
@@ -14,8 +15,9 @@ const { computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-
 class LifecycleController {
   constructor(projectDir, options = {}) {
     this.projectDir = projectDir;
+    this.options = options;
     this.schemaValidator = options.schemaValidator || new SchemaValidator();
-    this.adapter = options.adapter || new JsonFilePersistenceAdapter(projectDir);
+    this.adapter = createPersistenceAdapter(projectDir, options);
     this.pipelineRepo = options.pipelineRepo || new PipelineRepository(projectDir, {
       schemaValidator: this.schemaValidator,
       adapter: this.adapter
@@ -27,21 +29,37 @@ class LifecycleController {
     });
   }
 
+  async syncFromAdapter(projectId) {
+    if (typeof this.adapter.syncFromBackingStore === 'function') {
+      return this.adapter.syncFromBackingStore(projectId);
+    }
+    return null;
+  }
+
+  async flushAdapter() {
+    if (typeof this.adapter.flush === 'function') {
+      return this.adapter.flush();
+    }
+    return null;
+  }
+
   initializePipeline(options = {}) {
-    const state = this.pipelineRepo.createInitialState(options);
-    this.eventStore.append({
-      type: 'PIPELINE_CREATED',
-      pipelineState: state.lifecycleState,
-      stageIndex: 0,
-      actor: 'orchestrator',
-      payload: {
-        projectId: state.projectId,
-        autonomyMode: state.autonomyMode,
-        approvalPolicy: state.approvalPolicy,
-        deploymentTarget: state.deploymentTarget
-      }
+    return this.adapter.withLock(() => {
+      const state = this.pipelineRepo.createInitialState(options);
+      this.eventStore.append({
+        type: 'PIPELINE_CREATED',
+        pipelineState: state.lifecycleState,
+        stageIndex: 0,
+        actor: 'orchestrator',
+        payload: {
+          projectId: state.projectId,
+          autonomyMode: state.autonomyMode,
+          approvalPolicy: state.approvalPolicy,
+          deploymentTarget: state.deploymentTarget
+        }
+      });
+      return state;
     });
-    return state;
   }
 
   getState() {
@@ -52,22 +70,38 @@ class LifecycleController {
     return this.pipelineRepo.save(state);
   }
 
+  /**
+   * Event-First Authoritative Ordering:
+   * Validates transition legality -> appends durable event to EventStore FIRST ->
+   * then projects snapshot state. A crash between EventStore write and snapshot write
+   * reconciles strictly FORWARD (never backwards) from the authoritative event log.
+   */
   transition(targetState, reason = null, stageIndex = null, extra = {}) {
     return this.adapter.withLock(() => {
-      const updated = this.pipelineRepo.transitionState(targetState, { reason });
+      const preState = this.pipelineRepo.load();
+      this.pipelineRepo.validateTransition(preState.lifecycleState, targetState);
+
       this.eventStore.append({
         type: `STATE_${targetState}`,
-        pipelineState: updated.lifecycleState,
-        stageIndex: stageIndex !== null ? stageIndex : updated.currentStageIndex,
+        pipelineState: targetState,
+        stageIndex: stageIndex !== null ? stageIndex : preState.currentStageIndex,
         actor: extra.actor || 'orchestrator',
         idempotencyKey: extra.idempotencyKey || null,
         payload: { reason, ...extra }
       });
-      return updated;
+
+      if (typeof extra.onAfterEventAppend === 'function') {
+        extra.onAfterEventAppend();
+      }
+      if (this.options.faultAfterEventAppend && this.options.faultAfterEventAppend === `STATE_${targetState}`) {
+        throw new Error(`[Simulated Crash] Process terminated after EventStore append for STATE_${targetState} before snapshot projection.`);
+      }
+
+      return this.pipelineRepo.transitionState(targetState, { reason, reworkKind: extra.reworkKind });
     });
   }
 
-  markStageCompleted(stageIndex, artifacts = []) {
+  markStageCompleted(stageIndex, artifacts = [], extra = {}) {
     return this.adapter.withLock(() => {
       const state = this.getState();
       const stage = state.stages[stageIndex];
@@ -111,7 +145,7 @@ class LifecycleController {
         handoff: handoffPayload
       });
 
-      this.saveState(state);
+      // Step 1: Append authoritative STAGE_HANDOFF event FIRST
       this.eventStore.append({
         type: 'STAGE_HANDOFF',
         pipelineState: state.lifecycleState,
@@ -120,6 +154,15 @@ class LifecycleController {
         payload: handoffPayload
       });
 
+      if (typeof extra.onAfterEventAppend === 'function') {
+        extra.onAfterEventAppend();
+      }
+      if (this.options.faultAfterEventAppend && this.options.faultAfterEventAppend === `STAGE_HANDOFF_${stageIndex}`) {
+        throw new Error(`[Simulated Crash] Process terminated after STAGE_HANDOFF_${stageIndex} before snapshot projection.`);
+      }
+
+      // Step 2: Idempotent snapshot projection
+      this.saveState(state);
       return { state, handoffPayload };
     });
   }
@@ -141,12 +184,6 @@ class LifecycleController {
 
   invalidateStaleVerification(reason = 'Source tree changed after verification') {
     const state = this.getState();
-    state.verifiedSourceTreeHash = null;
-    if (state.stages && state.stages[5]) {
-      state.stages[5].status = 'PENDING';
-    }
-    state.currentStageIndex = 4;
-    this.saveState(state);
     this.eventStore.append({
       type: 'STALE_VERIFICATION_DETECTED',
       pipelineState: state.lifecycleState,
@@ -154,14 +191,28 @@ class LifecycleController {
       actor: 'orchestrator',
       payload: { reason, currentSourceHash: computeSourceTreeHash(this.projectDir) }
     });
+    if (typeof this.options.onAfterEventAppend === 'function') {
+      this.options.onAfterEventAppend('STALE_VERIFICATION_DETECTED', { stageIndex: 5, reason });
+    }
+    if (this.options.faultAfterEventAppend === 'STALE_VERIFICATION_DETECTED') {
+      throw new Error('Injected fault after event append for STALE_VERIFICATION_DETECTED');
+    }
+    state.verifiedSourceTreeHash = null;
+    if (state.stages && state.stages[5]) {
+      state.stages[5].status = 'PENDING';
+    }
+    state.currentStageIndex = 4;
+    this.saveState(state);
     return state;
   }
 
   recoverIfInterrupted() {
     const reconcile = this.pipelineRepo.reconcileFromEvents(this.eventStore.readAll());
     const recovery = this.pipelineRepo.recoverInterrupted();
-    if (recovery.recovered || reconcile.reconciled) {
-      const recoveredState = recovery.state || reconcile.state;
+    const taskRepo = new TaskRepository(this.projectDir, { adapter: this.adapter });
+    const reclaimedTasks = taskRepo.reclaimAbandonedLeases();
+    if (recovery.recovered || reconcile.reconciled || reclaimedTasks.length > 0) {
+      const recoveredState = recovery.state || reconcile.state || this.getState();
       this.eventStore.append({
         type: 'CRASH_RECOVERY',
         pipelineState: recoveredState ? recoveredState.lifecycleState : PIPELINE_STATES.PAUSED,
@@ -169,13 +220,15 @@ class LifecycleController {
         actor: 'orchestrator',
         payload: {
           recoveredFrom: recovery.recoveredFrom || (recoveredState && recoveredState.pausedFromState) || 'EVENT_STREAM_RECONCILIATION',
-          reconciledFromEvents: Boolean(reconcile.reconciled)
+          reconciledFromEvents: Boolean(reconcile.reconciled),
+          reclaimedTasks
         }
       });
       return {
         recovered: true,
         recoveredFrom: recovery.recoveredFrom || 'EVENT_STREAM_RECONCILIATION',
         reconciledFromEvents: Boolean(reconcile.reconciled),
+        reclaimedTasks,
         state: recoveredState
       };
     }

@@ -26,6 +26,17 @@ const NON_HUMAN_AGENT_IDS = new Set([
   'system architect'
 ]);
 
+const APPROVAL_ROLE_POLICY = {
+  DEPLOY_PRODUCTION: new Set(['release-director', 'admin', 'security-lead']),
+  DESTRUCTIVE_DB: new Set(['release-director', 'admin', 'dba-lead']),
+  SCHEMA_INCOMPATIBLE_ROLLBACK: new Set(['release-director', 'admin', 'dba-lead']),
+  SIGN_RELEASE: new Set(['release-director', 'admin', 'operator', 'security-lead']),
+  DEPLOY_STAGING: new Set(['operator', 'release-director', 'admin', 'security-lead']),
+  DB_MIGRATION: new Set(['operator', 'release-director', 'admin', 'dba-lead']),
+  STAGE_ADVANCE: new Set(['operator', 'release-director', 'admin']),
+  DEFAULT: new Set(['operator', 'release-director', 'admin', 'security-lead', 'dba-lead'])
+};
+
 class ApprovalManager {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
@@ -41,6 +52,20 @@ class ApprovalManager {
     this.onApprovalRequired = options.onApprovalRequired || null;
   }
 
+  static assertRoleAuthorized(operation, role) {
+    const normalizedRole = role ? String(role).trim().toLowerCase() : '';
+    if (!normalizedRole) {
+      throw new Error('[Approval Authorization Failed] Explicit operator role claim is required.');
+    }
+    const allowedRoles = APPROVAL_ROLE_POLICY[operation] || APPROVAL_ROLE_POLICY.DEFAULT;
+    if (!allowedRoles.has(normalizedRole)) {
+      throw new Error(
+        `[Approval Authorization Failed] Role "${normalizedRole}" is not authorized for operation "${operation}". Allowed roles: ${Array.from(allowedRoles).join(', ')}.`
+      );
+    }
+    return normalizedRole;
+  }
+
   /**
    * Computes a claim-bound HMAC-SHA256 operator approval token:
    * `<base64url(payload)>.<hmacSha256Hex>`
@@ -49,18 +74,30 @@ class ApprovalManager {
    */
   static signApprovalToken(secret, approvalId, approver, approved = true, claims = {}) {
     if (!secret) throw new Error('Approval signing secret is required');
+    if (!approvalId || !String(approvalId).trim()) throw new Error('Approval ID is required for token signing');
     if (!approver || !String(approver).trim()) throw new Error('Approver identity is required for token signing');
+    if (!claims || typeof claims !== 'object') {
+      throw new Error('Mandatory token claims object { projectId, operation, scopeKey, role } is required');
+    }
+    const projectId = claims.projectId !== undefined && claims.projectId !== null ? String(claims.projectId).trim() : '';
+    const operation = claims.operation !== undefined && claims.operation !== null ? String(claims.operation).trim() : '';
+    const scopeKey = claims.scopeKey !== undefined && claims.scopeKey !== null ? String(claims.scopeKey).trim() : '';
+    const role = claims.role !== undefined && claims.role !== null ? String(claims.role).trim() : '';
+    if (!projectId || !operation || !scopeKey || !role) {
+      throw new Error('Approval token requires explicit non-empty claims: projectId, operation, scopeKey, role');
+    }
+
     const now = Date.now();
-    const ttlMs = (claims && claims.ttlMs) || 300000; // 5 minute default token lifetime
+    const ttlMs = (claims && claims.ttlMs !== undefined) ? claims.ttlMs : 300000; // 5 minute default token lifetime
     const payload = {
       v: 2,
       jti: (claims && claims.jti) || crypto.randomBytes(8).toString('hex'),
       sub: String(approver).trim(),
-      role: (claims && claims.role) || 'operator',
-      approvalId,
-      projectId: claims && claims.projectId !== undefined ? claims.projectId : null,
-      operation: claims && claims.operation !== undefined ? claims.operation : null,
-      scopeKey: claims && claims.scopeKey !== undefined ? claims.scopeKey : null,
+      role,
+      approvalId: String(approvalId).trim(),
+      projectId,
+      operation,
+      scopeKey,
       approved: Boolean(approved),
       iat: now,
       exp: now + ttlMs
@@ -94,11 +131,14 @@ class ApprovalManager {
       throw new Error('[Approval Authentication Failed] Unreadable token claims payload.');
     }
 
-    if (!claims.exp || Number(claims.exp) <= Date.now()) {
-      throw new Error('[Approval Authentication Failed] Operator approval token has expired.');
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= Date.now()) {
+      throw new Error('[Approval Authentication Failed] Operator approval token has expired or lacks numeric exp.');
     }
-    if (!claims.jti || !claims.sub) {
+    if (!claims.jti || !String(claims.jti).trim() || !claims.sub || !String(claims.sub).trim()) {
       throw new Error('[Approval Authentication Failed] Token missing required jti or subject claim.');
+    }
+    if (!claims.approvalId || !claims.projectId || !claims.operation || !claims.scopeKey || !claims.role) {
+      throw new Error('[Approval Authentication Failed] Token missing required scope claims (approvalId, projectId, operation, scopeKey, role).');
     }
     if (expected.approver && String(claims.sub).trim() !== String(expected.approver).trim()) {
       throw new Error(`[Approval Authentication Failed] Token subject "${claims.sub}" does not match approver "${expected.approver}".`);
@@ -109,16 +149,17 @@ class ApprovalManager {
     if (expected.approved !== undefined && Boolean(claims.approved) !== Boolean(expected.approved)) {
       throw new Error('[Approval Authentication Failed] Token decision claim does not match requested approval action.');
     }
-    if (claims.projectId && expected.projectId && claims.projectId !== expected.projectId) {
+    if (expected.projectId && claims.projectId !== expected.projectId) {
       throw new Error(`[Approval Authentication Failed] Token projectId "${claims.projectId}" does not match "${expected.projectId}".`);
     }
-    if (claims.operation && expected.operation && claims.operation !== expected.operation) {
+    if (expected.operation && claims.operation !== expected.operation) {
       throw new Error(`[Approval Authentication Failed] Token operation "${claims.operation}" does not match "${expected.operation}".`);
     }
-    if (claims.scopeKey !== null && claims.scopeKey !== undefined && expected.scopeKey !== undefined && claims.scopeKey !== expected.scopeKey) {
+    if (expected.scopeKey !== undefined && expected.scopeKey !== null && claims.scopeKey !== expected.scopeKey) {
       throw new Error(`[Approval Authentication Failed] Token scope "${claims.scopeKey}" does not match "${expected.scopeKey}".`);
     }
 
+    ApprovalManager.assertRoleAuthorized(claims.operation, claims.role);
     return claims;
   }
 
@@ -219,25 +260,57 @@ class ApprovalManager {
     if (typeof this.onApprovalRequired === 'function') {
       const response = await this.onApprovalRequired(requestRecord);
       const isGranted = response === true || (response && response.approved === true);
-      const actor = (response && response.approver) || null;
-      if (isGranted && (!actor || NON_HUMAN_AGENT_IDS.has(String(actor).toLowerCase()))) {
+      const actor = (response && response.approver) ? String(response.approver).trim() : null;
+      if (isGranted && (!actor || NON_HUMAN_AGENT_IDS.has(actor.toLowerCase()))) {
         throw new Error(`[Separation of Duties Violation] Callback approver "${actor}" is invalid or self-approving AI agent.`);
+      }
+
+      let verifiedAuthenticated = false;
+      let tokenClaims = null;
+      const providedToken = response && response.token;
+      if (this.requireAuthToken || providedToken) {
+        if (!providedToken || typeof providedToken !== 'string') {
+          throw new Error(`[Approval Authentication Failed] Callback must supply a valid signed operator token for '${requestRecord.id}'.`);
+        }
+        tokenClaims = ApprovalManager.verifyApprovalToken(this.approvalSecret, providedToken, {
+          approvalId: requestRecord.id,
+          approver: actor || '',
+          approved: isGranted,
+          projectId: requestRecord.projectId,
+          operation: requestRecord.operation,
+          scopeKey: requestRecord.scopeKey
+        });
+        verifiedAuthenticated = true;
+      } else if (isGranted) {
+        ApprovalManager.assertRoleAuthorized(operation, (response && response.role) || 'operator');
       }
 
       this.adapter.withLock(() => {
         const store = this.loadAll();
+        if (tokenClaims) {
+          if (!Array.isArray(store.usedTokenIds)) store.usedTokenIds = [];
+          if (store.usedTokenIds.includes(tokenClaims.jti)) {
+            throw new Error(`[Approval Authentication Failed] Approval token replay rejected (jti=${tokenClaims.jti}).`);
+          }
+          store.usedTokenIds.push(tokenClaims.jti);
+        }
         requestRecord.status = isGranted ? 'APPROVED' : 'REJECTED';
         requestRecord.resolvedAt = new Date().toISOString();
         requestRecord.approver = actor;
-        requestRecord.authenticated = Boolean(response && response.authenticated);
+        requestRecord.approverRole = (tokenClaims && tokenClaims.role) || (response && response.role) || 'operator';
+        requestRecord.tokenJti = tokenClaims ? tokenClaims.jti : null;
+        requestRecord.authenticated = verifiedAuthenticated;
         store.approvals.push(requestRecord);
         this.saveAll(store);
       });
 
       return {
         approved: isGranted,
+        authenticated: verifiedAuthenticated,
         approvalId: requestRecord.id,
-        reason: isGranted ? 'Approved by authenticated operator callback' : (response && response.reason) || evalFirst.reason
+        reason: isGranted
+          ? (verifiedAuthenticated ? 'Approved by cryptographically authenticated operator callback' : 'Approved by operator callback')
+          : (response && response.reason) || evalFirst.reason
       };
     }
 
@@ -322,9 +395,13 @@ class ApprovalManager {
       }
 
       const ttlMs = (authOptions && authOptions.ttlMs) || this.defaultTtlMs;
+      const resolvedRole = (tokenClaims && tokenClaims.role) || (authOptions && authOptions.role) || 'operator';
+      if (approved) {
+        ApprovalManager.assertRoleAuthorized(record.operation, resolvedRole);
+      }
       record.status = approved ? 'APPROVED' : 'REJECTED';
       record.approver = approver.trim();
-      record.approverRole = (tokenClaims && tokenClaims.role) || (authOptions && authOptions.role) || 'operator';
+      record.approverRole = resolvedRole;
       record.tokenJti = tokenClaims ? tokenClaims.jti : null;
       record.comment = comment;
       record.authenticated = authenticated;
@@ -367,5 +444,6 @@ class ApprovalManager {
 
 module.exports = {
   ApprovalManager,
-  NON_HUMAN_AGENT_IDS
+  NON_HUMAN_AGENT_IDS,
+  APPROVAL_ROLE_POLICY
 };

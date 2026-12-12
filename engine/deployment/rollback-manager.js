@@ -156,6 +156,14 @@ class RollbackManager {
     for (const k of curEnv) { if (!prevEnv.has(k)) envDiffs.push(`+${k}`); }
     for (const k of prevEnv) { if (!curEnv.has(k)) envDiffs.push(`-${k}`); }
 
+    const configChanges = [];
+    const allConfigKeys = new Set([...Object.keys(prevManifest.configHashes || {}), ...Object.keys(curManifest.configHashes || {})]);
+    for (const k of allConfigKeys) {
+      if ((prevManifest.configHashes || {})[k] !== (curManifest.configHashes || {})[k]) {
+        configChanges.push(k);
+      }
+    }
+
     const warnings = [];
     if (schemaChanges.length > 0) {
       warnings.push(`Database schema/migration files modified between releases (${schemaChanges.join(', ')}); verify DB downgrade/backward compatibility.`);
@@ -163,13 +171,26 @@ class RollbackManager {
     if (envDiffs.length > 0) {
       warnings.push(`Environment contract keys changed between releases (${envDiffs.join(', ')}).`);
     }
+    if (configChanges.length > 0) {
+      warnings.push(`Configuration manifests changed between releases (${configChanges.join(', ')}).`);
+    }
+
+    let rollbackScope = 'application-only-data-unverified';
+    if (schemaChanges.length > 0) {
+      rollbackScope = 'BLOCKED_SCHEMA_INCOMPATIBLE';
+    } else if (configChanges.length === 0 && envDiffs.length === 0) {
+      rollbackScope = 'application-and-config';
+    }
 
     return {
       checked: true,
       schemaCompatible: schemaChanges.length === 0,
       envContractCompatible: envDiffs.length === 0,
+      configCompatible: configChanges.length === 0,
+      rollbackScope,
       schemaChanges,
       envDiffs,
+      configChanges,
       compatibilityWarnings: warnings
     };
   }

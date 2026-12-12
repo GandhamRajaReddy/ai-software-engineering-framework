@@ -6,8 +6,19 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
+
+function _isPidAlive(pid) {
+  if (!pid || !Number.isInteger(Number(pid))) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (e) {
+    return e && e.code === 'EPERM';
+  }
+}
 
 class TaskRepository {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -155,6 +166,8 @@ class TaskRepository {
       task.fenceToken = nextFenceToken;
       task.lease = {
         owner: workerId,
+        ownerPid: process.pid,
+        ownerHost: os.hostname(),
         fenceToken: nextFenceToken,
         acquiredAt: new Date(now).toISOString(),
         expiresAtMs: now + leaseTtlMs,
@@ -209,6 +222,45 @@ class TaskRepository {
           }
           task.updatedAt = new Date(now).toISOString();
           reclaimed.push({ taskId: id, formerOwner, staleToken });
+        }
+      }
+
+      if (reclaimed.length > 0) {
+        this.saveAll(store);
+      }
+
+      return reclaimed;
+    });
+  }
+
+  /**
+   * Reclaims abandoned tasks whose worker leases expired OR whose owning local OS process crashed
+   */
+  reclaimAbandonedLeases() {
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const now = Date.now();
+      const localHost = os.hostname();
+      const reclaimed = [];
+
+      for (const [id, task] of Object.entries(store.tasks)) {
+        if (!task.lease) continue;
+        const expired = task.lease.expiresAtMs <= now;
+        const deadLocalOwner = Boolean(
+          task.lease.ownerHost === localHost &&
+          task.lease.ownerPid &&
+          Number(task.lease.ownerPid) !== process.pid &&
+          !_isPidAlive(task.lease.ownerPid)
+        );
+        if (expired || deadLocalOwner) {
+          const formerOwner = task.lease.owner;
+          const staleToken = task.lease.fenceToken;
+          task.lease = null;
+          if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
+            task.status = 'READY';
+          }
+          task.updatedAt = new Date(now).toISOString();
+          reclaimed.push({ taskId: id, formerOwner, staleToken, reason: expired ? 'expired' : 'dead-owner-pid' });
         }
       }
 

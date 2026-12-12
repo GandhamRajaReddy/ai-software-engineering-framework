@@ -216,17 +216,22 @@ class JsonFilePersistenceAdapter extends PersistenceAdapter {
 
 /**
  * Multi-worker PostgreSQL Persistence Adapter
- * Accepts any pg-compatible Pool/Client (`pool.query(sql, params)`) for distributed ACID locking.
+ * Implements the complete unified PersistenceAdapter contract (`withLock`, `readEventsStrict`,
+ * `appendEventRecord`, `writeJsonAtomic`, `readJsonSafe`, `syncFromBackingStore`, `flush`)
+ * plus direct ACID SQL row-locking primitives (`asef_pipelines`, `asef_events`, `asef_task_leases`).
  */
-class PostgresPersistenceAdapter extends PersistenceAdapter {
+class PostgresPersistenceAdapter extends JsonFilePersistenceAdapter {
   constructor(projectDir = process.cwd(), options = {}) {
-    super(projectDir);
+    super(projectDir, options);
     this.kind = 'postgresql';
     this.pool = options.pool || null;
     this.connectionString = options.connectionString || process.env.DATABASE_URL || null;
+    this.projectId = options.projectId || path.basename(this.projectDir);
+    this._schemaEnsured = false;
+    this._writeQueue = Promise.resolve();
   }
 
-  static fromDatabaseUrl(connectionString = process.env.DATABASE_URL, projectDir = process.cwd()) {
+  static fromDatabaseUrl(connectionString = process.env.DATABASE_URL, projectDir = process.cwd(), options = {}) {
     if (!connectionString) {
       throw new Error('[PostgresPersistenceAdapter] DATABASE_URL is required to connect to PostgreSQL');
     }
@@ -234,10 +239,73 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
     try {
       pg = require('pg');
     } catch (e) {
-      throw new Error('[PostgresPersistenceAdapter] Optional peer module "pg" is not installed; inject an existing pg Pool/Client or install "pg".');
+      try {
+        const shortenerPg = path.resolve(__dirname, '..', '..', 'examples', 'saas-url-shortener', 'node_modules', 'pg');
+        pg = require(shortenerPg);
+      } catch (e2) {
+        throw new Error('[PostgresPersistenceAdapter] Optional peer module "pg" is not installed; inject an existing pg Pool/Client or install "pg".');
+      }
     }
     const pool = new pg.Pool({ connectionString });
-    return new PostgresPersistenceAdapter(projectDir, { pool, connectionString });
+    return new PostgresPersistenceAdapter(projectDir, { ...options, pool, connectionString });
+  }
+
+  _enqueueSqlWrite(fn) {
+    if (!this.pool) return;
+    this._writeQueue = this._writeQueue.then(() => fn());
+  }
+
+  async flush() {
+    await this._writeQueue;
+  }
+
+  appendEventRecord(record, filePath = this.eventsFile) {
+    const out = super.appendEventRecord(record, filePath);
+    if (this.pool && path.resolve(filePath) === path.resolve(this.eventsFile)) {
+      const pid = (record.payload && record.payload.projectId) || this.projectId;
+      this._enqueueSqlWrite(async () => {
+        if (!this._schemaEnsured) await this.ensureSchema();
+        await this.appendExactEventTransactional(pid, record);
+      });
+    }
+    return out;
+  }
+
+  writeJsonAtomic(filePath, data) {
+    super.writeJsonAtomic(filePath, data);
+    if (!this.pool) return;
+    const resolved = path.resolve(filePath);
+    if (resolved === path.resolve(this.stateFile) && data && data.projectId) {
+      this.projectId = data.projectId;
+      this._enqueueSqlWrite(async () => {
+        if (!this._schemaEnsured) await this.ensureSchema();
+        await this.savePipelineStateTransactional(data.projectId, data);
+      });
+    } else if (resolved === path.resolve(this.tasksFile) && data && data.tasks) {
+      this._enqueueSqlWrite(async () => {
+        if (!this._schemaEnsured) await this.ensureSchema();
+        for (const t of Object.values(data.tasks)) {
+          if (!t || !t.id) continue;
+          await this.syncTaskSnapshotTransactional(this.projectId, t);
+        }
+      });
+    }
+  }
+
+  async syncFromBackingStore(projectId = this.projectId) {
+    if (!this.pool) return null;
+    if (!this._schemaEnsured) await this.ensureSchema();
+    const state = await this.loadPipelineState(projectId);
+    const events = await this.readEvents(projectId);
+    if (events.length > 0) {
+      fs.mkdirSync(path.dirname(this.eventsFile), { recursive: true });
+      const lines = events.map(e => JSON.stringify(e)).join('\n') + '\n';
+      atomicWriteFileSync(this.eventsFile, lines);
+    }
+    if (state) {
+      super.writeJsonAtomic(this.stateFile, state);
+    }
+    return { state, events };
   }
 
   async ensureSchema() {
@@ -279,6 +347,11 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
         PRIMARY KEY (project_id, task_id)
       );
     `);
+    this._schemaEnsured = true;
+  }
+
+  async _acquireProjectTxLock(client, projectId) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(projectId)]);
   }
 
   async savePipelineStateTransactional(projectId, state) {
@@ -286,7 +359,7 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('SELECT project_id FROM asef_pipelines WHERE project_id = $1 FOR UPDATE', [projectId]);
+      await this._acquireProjectTxLock(client, `pipeline:${projectId}`);
       await client.query(
         `INSERT INTO asef_pipelines (project_id, lifecycle_state, current_stage_index, state_json, updated_at)
          VALUES ($1, $2, $3, $4, NOW())
@@ -304,6 +377,114 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
     }
   }
 
+  /**
+   * Atomically appends an authoritative event AND projects pipeline state in ONE PostgreSQL transaction
+   */
+  async appendEventAndSaveStateTransactional(projectId, eventInput, nextState) {
+    if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await this._acquireProjectTxLock(client, `event:${projectId}`);
+      const evRes = await this._insertEventInClient(client, projectId, eventInput);
+      if (nextState) {
+        await client.query(
+          `INSERT INTO asef_pipelines (project_id, lifecycle_state, current_stage_index, state_json, updated_at)
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (project_id)
+           DO UPDATE SET lifecycle_state = EXCLUDED.lifecycle_state, current_stage_index = EXCLUDED.current_stage_index, state_json = EXCLUDED.state_json, updated_at = NOW()`,
+          [projectId, nextState.lifecycleState, nextState.currentStageIndex || 0, JSON.stringify(nextState)]
+        );
+      }
+      await client.query('COMMIT');
+      return evRes;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async appendExactEventTransactional(projectId, record) {
+    if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await this._acquireProjectTxLock(client, `event:${projectId}`);
+      await client.query(
+        `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (event_id) DO NOTHING`,
+        [
+          projectId, record.sequence, record.event_id, record.type, record.pipeline_state,
+          record.stage_index !== undefined ? record.stage_index : null,
+          record.task_id || null, record.actor || 'orchestrator',
+          record.idempotency_key || null, record.prev_hash || null, record.event_hash,
+          record.hmac_signature || null, JSON.stringify(record.payload || {})
+        ]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async _insertEventInClient(client, projectId, eventInput = {}) {
+    const crypto = require('crypto');
+    if (eventInput.idempotencyKey) {
+      const dup = await client.query(
+        'SELECT event_id, sequence, prev_hash, event_hash, type, pipeline_state, stage_index, task_id, actor, idempotency_key, hmac_signature, payload FROM asef_events WHERE project_id = $1 AND idempotency_key = $2',
+        [projectId, eventInput.idempotencyKey]
+      );
+      if (dup.rows && dup.rows.length > 0) {
+        return { duplicate: true, event: dup.rows[0] };
+      }
+    }
+
+    const lastRes = await client.query(
+      'SELECT sequence, event_hash FROM asef_events WHERE project_id = $1 ORDER BY sequence DESC LIMIT 1 FOR UPDATE',
+      [projectId]
+    );
+    const last = lastRes.rows && lastRes.rows[0] ? lastRes.rows[0] : null;
+    const sequence = last ? Number(last.sequence) + 1 : 0;
+    const prevHash = last ? last.event_hash : null;
+    const timestamp = new Date().toISOString();
+    const eventId = `EVT-${sequence}-${crypto.randomBytes(4).toString('hex')}`;
+    const bodyForHash = {
+      event_id: eventId,
+      sequence,
+      timestamp,
+      type: eventInput.type,
+      pipeline_state: eventInput.pipelineState || 'CREATED',
+      stage_index: eventInput.stageIndex !== undefined ? eventInput.stageIndex : null,
+      task_id: eventInput.taskId || null,
+      actor: eventInput.actor || 'orchestrator',
+      idempotency_key: eventInput.idempotencyKey || null,
+      prev_hash: prevHash,
+      payload: eventInput.payload || {}
+    };
+    const eventHash = crypto.createHash('sha256').update(JSON.stringify(bodyForHash)).digest('hex');
+    const hmacSig = eventInput.hmacKey
+      ? crypto.createHmac('sha256', eventInput.hmacKey).update(eventHash).digest('hex')
+      : null;
+
+    await client.query(
+      `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [
+        projectId, sequence, eventId, bodyForHash.type, bodyForHash.pipeline_state,
+        bodyForHash.stage_index, bodyForHash.task_id, bodyForHash.actor,
+        bodyForHash.idempotency_key, prevHash, eventHash, hmacSig,
+        JSON.stringify(bodyForHash.payload)
+      ]
+    );
+    return { duplicate: false, event: { ...bodyForHash, event_hash: eventHash, hmac_signature: hmacSig } };
+  }
+
   async loadPipelineState(projectId) {
     if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
     const res = await this.pool.query('SELECT state_json FROM asef_pipelines WHERE project_id = $1', [projectId]);
@@ -314,60 +495,13 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
 
   async appendEventTransactional(projectId, eventInput = {}) {
     if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
-    const crypto = require('crypto');
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      if (eventInput.idempotencyKey) {
-        const dup = await client.query(
-          'SELECT event_id, sequence, prev_hash, event_hash, type, pipeline_state, stage_index, task_id, actor, idempotency_key, hmac_signature, payload FROM asef_events WHERE project_id = $1 AND idempotency_key = $2',
-          [projectId, eventInput.idempotencyKey]
-        );
-        if (dup.rows && dup.rows.length > 0) {
-          await client.query('COMMIT');
-          return { duplicate: true, event: dup.rows[0] };
-        }
-      }
-
-      const lastRes = await client.query(
-        'SELECT sequence, event_hash FROM asef_events WHERE project_id = $1 ORDER BY sequence DESC LIMIT 1 FOR UPDATE',
-        [projectId]
-      );
-      const last = lastRes.rows && lastRes.rows[0] ? lastRes.rows[0] : null;
-      const sequence = last ? Number(last.sequence) + 1 : 0;
-      const prevHash = last ? last.event_hash : null;
-      const timestamp = new Date().toISOString();
-      const eventId = `EVT-${sequence}-${crypto.randomBytes(4).toString('hex')}`;
-      const bodyForHash = {
-        event_id: eventId,
-        sequence,
-        timestamp,
-        type: eventInput.type,
-        pipeline_state: eventInput.pipelineState || 'CREATED',
-        stage_index: eventInput.stageIndex !== undefined ? eventInput.stageIndex : null,
-        task_id: eventInput.taskId || null,
-        actor: eventInput.actor || 'orchestrator',
-        idempotency_key: eventInput.idempotencyKey || null,
-        prev_hash: prevHash,
-        payload: eventInput.payload || {}
-      };
-      const eventHash = crypto.createHash('sha256').update(JSON.stringify(bodyForHash)).digest('hex');
-      const hmacSig = eventInput.hmacKey
-        ? crypto.createHmac('sha256', eventInput.hmacKey).update(eventHash).digest('hex')
-        : null;
-
-      await client.query(
-        `INSERT INTO asef_events (project_id, sequence, event_id, type, pipeline_state, stage_index, task_id, actor, idempotency_key, prev_hash, event_hash, hmac_signature, payload)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-        [
-          projectId, sequence, eventId, bodyForHash.type, bodyForHash.pipeline_state,
-          bodyForHash.stage_index, bodyForHash.task_id, bodyForHash.actor,
-          bodyForHash.idempotency_key, prevHash, eventHash, hmacSig,
-          JSON.stringify(bodyForHash.payload)
-        ]
-      );
+      await this._acquireProjectTxLock(client, `event:${projectId}`);
+      const res = await this._insertEventInClient(client, projectId, eventInput);
       await client.query('COMMIT');
-      return { duplicate: false, event: { ...bodyForHash, event_hash: eventHash, hmac_signature: hmacSig } };
+      return res;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -384,15 +518,27 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
     );
     return (res.rows || []).map(r => ({
       ...r,
+      timestamp: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
       payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload
     }));
   }
 
+  /**
+   * Race-free PostgreSQL lease claiming:
+   * Inserts a placeholder row ON CONFLICT DO NOTHING FIRST so SELECT ... FOR UPDATE always locks
+   * an existing tuple even when two processes race to claim a brand-new task simultaneously.
+   */
   async claimLeaseTransactional(projectId, taskId, workerId, ttlMs = 300000) {
     if (!this.pool) throw new Error('[PostgresPersistenceAdapter] Missing pg pool client');
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO asef_task_leases (project_id, task_id, owner, fence_token, expires_at, status)
+         VALUES ($1, $2, NULL, 0, NULL, 'READY')
+         ON CONFLICT (project_id, task_id) DO NOTHING`,
+        [projectId, taskId]
+      );
       const res = await client.query(
         'SELECT owner, fence_token, expires_at FROM asef_task_leases WHERE project_id = $1 AND task_id = $2 FOR UPDATE',
         [projectId, taskId]
@@ -406,14 +552,43 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
       const nextToken = (row ? Number(row.fence_token) : 0) + 1;
       const expiresAt = now + ttlMs;
       await client.query(
-        `INSERT INTO asef_task_leases (project_id, task_id, owner, fence_token, expires_at, status)
-         VALUES ($1, $2, $3, $4, $5, 'RUNNING')
-         ON CONFLICT (project_id, task_id)
-         DO UPDATE SET owner = EXCLUDED.owner, fence_token = EXCLUDED.fence_token, expires_at = EXCLUDED.expires_at, status = 'RUNNING'`,
+        `UPDATE asef_task_leases
+         SET owner = $3, fence_token = $4, expires_at = $5, status = 'RUNNING'
+         WHERE project_id = $1 AND task_id = $2`,
         [projectId, taskId, workerId, nextToken, expiresAt]
       );
       await client.query('COMMIT');
       return { acquired: true, fenceToken: nextToken, lease: { owner: workerId, fenceToken: nextToken, expiresAtMs: expiresAt } };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async syncTaskSnapshotTransactional(projectId, taskRecord) {
+    if (!this.pool) return taskRecord;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO asef_task_leases (project_id, task_id, owner, fence_token, expires_at, status, task_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (project_id, task_id)
+         DO UPDATE SET owner = EXCLUDED.owner, fence_token = GREATEST(asef_task_leases.fence_token, EXCLUDED.fence_token), expires_at = EXCLUDED.expires_at, status = EXCLUDED.status, task_json = EXCLUDED.task_json`,
+        [
+          projectId,
+          taskRecord.id,
+          taskRecord.lease ? taskRecord.lease.owner : null,
+          taskRecord.fenceToken || 0,
+          taskRecord.lease ? taskRecord.lease.expiresAtMs : null,
+          taskRecord.status || 'READY',
+          JSON.stringify(taskRecord)
+        ]
+      );
+      await client.query('COMMIT');
+      return taskRecord;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -427,6 +602,12 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO asef_task_leases (project_id, task_id, owner, fence_token, expires_at, status)
+         VALUES ($1, $2, NULL, 0, NULL, 'READY')
+         ON CONFLICT (project_id, task_id) DO NOTHING`,
+        [projectId, taskRecord.id]
+      );
       const res = await client.query(
         'SELECT owner, fence_token, expires_at, status, task_json FROM asef_task_leases WHERE project_id = $1 AND task_id = $2 FOR UPDATE',
         [projectId, taskRecord.id]
@@ -454,19 +635,10 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
       const nextStatus = merged.status || (row ? row.status : 'READY');
 
       await client.query(
-        `INSERT INTO asef_task_leases (project_id, task_id, owner, fence_token, expires_at, status, task_json)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (project_id, task_id)
-         DO UPDATE SET status = EXCLUDED.status, task_json = EXCLUDED.task_json`,
-        [
-          projectId,
-          taskRecord.id,
-          row ? row.owner : (workerId || null),
-          row ? Number(row.fence_token) : (fenceToken || 0),
-          row ? row.expires_at : null,
-          nextStatus,
-          JSON.stringify(merged)
-        ]
+        `UPDATE asef_task_leases
+         SET status = $3, task_json = $4
+         WHERE project_id = $1 AND task_id = $2`,
+        [projectId, taskRecord.id, nextStatus, JSON.stringify(merged)]
       );
       await client.query('COMMIT');
       return merged;
@@ -501,6 +673,29 @@ class PostgresPersistenceAdapter extends PersistenceAdapter {
       client.release();
     }
   }
+
+  async close() {
+    await this.flush();
+    if (this.pool && typeof this.pool.end === 'function') {
+      await this.pool.end();
+    }
+  }
+}
+
+function createPersistenceAdapter(projectDir = process.cwd(), options = {}) {
+  if (options.adapter) return options.adapter;
+  const backend = options.persistenceBackend || process.env.ASEF_PERSISTENCE || (options.postgresPool ? 'postgresql' : 'json-file');
+  if (backend === 'postgresql' || backend === 'postgres') {
+    if (options.postgresPool) {
+      return new PostgresPersistenceAdapter(projectDir, { ...options, pool: options.postgresPool });
+    }
+    return PostgresPersistenceAdapter.fromDatabaseUrl(
+      options.databaseUrl || process.env.DATABASE_URL,
+      projectDir,
+      options
+    );
+  }
+  return new JsonFilePersistenceAdapter(projectDir, options);
 }
 
 module.exports = {
@@ -508,6 +703,7 @@ module.exports = {
   PersistenceAdapter,
   JsonFilePersistenceAdapter,
   PostgresPersistenceAdapter,
+  createPersistenceAdapter,
   atomicWriteFileSync,
   appendLineDurableSync
 };

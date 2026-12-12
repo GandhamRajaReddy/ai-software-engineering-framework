@@ -33,6 +33,8 @@ class AutonomousOrchestrator {
       deploymentTarget: config.deploymentTarget || this.options.deploymentTarget || 'staging'
     };
 
+    await this.lifecycle.syncFromAdapter(runOptions.projectId);
+
     // Recover cleanly if resuming from interrupted snapshot
     const state = this.lifecycle.initializePipeline({
       projectId: runOptions.projectId,
@@ -52,6 +54,7 @@ class AutonomousOrchestrator {
    * Resumes a paused, crashed, or approval-blocked pipeline seamlessly
    */
   async resume(config = {}) {
+    await this.lifecycle.syncFromAdapter(config.projectId || this.options.projectId);
     const recovery = this.lifecycle.recoverIfInterrupted();
     const state = recovery.state || this.lifecycle.getState();
 
@@ -130,7 +133,6 @@ class AutonomousOrchestrator {
 
       // 4 -> 7. Bounded Rework Controller spanning Verification AND Deployment Health
       const maxDeploymentRework = runOptions.maxReworkCycles !== undefined ? runOptions.maxReworkCycles : 1;
-      let deploymentReworkAttempts = 0;
       let implRes = { success: true };
       let relRes = null;
 
@@ -162,7 +164,8 @@ class AutonomousOrchestrator {
         }
 
         // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
-        const canReworkDeployment = runOptions.allowDeploymentRework !== false && deploymentReworkAttempts < maxDeploymentRework;
+        const persistedDeploymentRework = this.lifecycle.getState().deploymentReworkCount || 0;
+        const canReworkDeployment = runOptions.allowDeploymentRework !== false && persistedDeploymentRework < maxDeploymentRework;
         relRes = await coordinator.runPackagingDeploymentAndRelease(
           problemStatement,
           architecturePlan,
@@ -171,10 +174,10 @@ class AutonomousOrchestrator {
         );
 
         if (!relRes.success && relRes.needsRework && canReworkDeployment) {
-          deploymentReworkAttempts++;
+          const cycleNum = persistedDeploymentRework + 1;
           coordinator.metrics.recordReworkCycle();
-          this.lifecycle.invalidateStaleVerification(`Deployment health check failed (${relRes.reason}); scheduling rework cycle #${deploymentReworkAttempts}`);
-          this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, `Deployment unhealthy: ${relRes.reason}`, 6);
+          this.lifecycle.invalidateStaleVerification(`Deployment health check failed (${relRes.reason}); scheduling rework cycle #${cycleNum}`);
+          this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, `Deployment unhealthy: ${relRes.reason}`, 6, { reworkKind: 'deployment' });
           this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing implementation after unhealthy deployment diagnostics', 4);
           runOptions = {
             ...runOptions,
@@ -223,6 +226,8 @@ class AutonomousOrchestrator {
         metrics,
         state: this.lifecycle.getState()
       };
+    } finally {
+      await this.lifecycle.flushAdapter();
     }
   }
 

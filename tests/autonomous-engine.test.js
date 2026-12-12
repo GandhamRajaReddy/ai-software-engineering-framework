@@ -193,7 +193,7 @@ test('Engine Registries & Governance: Dynamic Specialist Routing, Tool Authoriza
     assert.equal(prodGate.approved, false);
     assert.ok(prodGate.approvalId);
 
-    gov.resolveApproval(prodGate.approvalId, true, 'release-admin');
+    gov.resolveApproval(prodGate.approvalId, true, 'release-admin', 'Approved production release', { role: 'release-director' });
     const prodGateAfter = await gov.checkOrRequestApproval(OPERATIONS.DEPLOY_PRODUCTION, { scopeKey: 'p1' });
     assert.equal(prodGateAfter.approved, true);
   } finally {
@@ -467,7 +467,7 @@ test('Autonomous Software Factory: Production Target Enforces Human Approval Gat
     assert.ok(firstPass.approvalId);
 
     // Operator grants approval and resumes
-    orchestrator.approve(firstPass.approvalId, true, 'security-director');
+    orchestrator.approve(firstPass.approvalId, true, 'security-director', 'Approved production release', { role: 'security-lead' });
     const secondPass = await orchestrator.resume({
       deploymentTarget: 'production',
       ephemeralSigningKey: true,

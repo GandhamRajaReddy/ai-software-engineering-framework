@@ -161,9 +161,12 @@ class ExternalBenchmarkEvaluator {
     const layer3Score = eventChainPts + evidencePts + deployDocsPts;
     const totalScore = layer1Score + layer2Score + layer3Score;
 
-    // Honest classification: never report mock/simulated runs as production generation pass!
+    // Honest classification: never report mock/simulated runs or traceless runs as production generation pass!
+    if (!hasLlmTrace) {
+      notes.push('Missing llm-trace.jsonl execution provenance.');
+    }
     const structuralAndTestsPass = totalScore >= 75 && testPts === 15 && secScan.passed && chainCheck.valid && behavioral.passed;
-    const isProductionGenerationPass = !usedMockProvider && structuralAndTestsPass && totalScore >= 85 && freshHashBoundEvidence && hasHealthyDeployment;
+    const isProductionGenerationPass = !usedMockProvider && hasLlmTrace && structuralAndTestsPass && totalScore >= 85 && freshHashBoundEvidence && hasHealthyDeployment;
 
     let classification = 'FAILED';
     if (isProductionGenerationPass) {

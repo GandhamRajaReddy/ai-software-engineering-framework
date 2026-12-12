@@ -91,8 +91,8 @@ test('Worker Lease Fencing: Atomic Claim Contention and Stale-Worker Write/Compl
     const taskRepo = new TaskRepository(dir);
     taskRepo.upsertTask({ id: 'TASK-FENCE', status: 'READY', title: 'Write Core Module' });
 
-    // Worker A claims with 25ms TTL (fenceToken = 1)
-    const claimA = taskRepo.claimLease('TASK-FENCE', 'worker-a', 25);
+    // Worker A claims with 120ms TTL (fenceToken = 1)
+    const claimA = taskRepo.claimLease('TASK-FENCE', 'worker-a', 120);
     assert.equal(claimA.acquired, true);
     assert.equal(claimA.fenceToken, 1);
 
@@ -101,7 +101,7 @@ test('Worker Lease Fencing: Atomic Claim Contention and Stale-Worker Write/Compl
     assert.equal(contentionB.acquired, false);
 
     // Wait for Worker A lease expiration and let Worker B reclaim (fenceToken = 2)
-    await new Promise(r => setTimeout(r, 45));
+    await new Promise(r => setTimeout(r, 150));
     taskRepo.reclaimExpiredLeases();
     const claimB = taskRepo.claimLease('TASK-FENCE', 'worker-b', 5000);
     assert.equal(claimB.acquired, true);
@@ -159,7 +159,7 @@ test('Stale Verification Rejection on Resume: Source Mutation After Stage 5 Forc
     const hashBeforeMutation = orchestrator.getStatus().verifiedSourceTreeHash;
     assert.ok(hashBeforeMutation);
 
-    orchestrator.approve(first.approvalId, true, 'release-director');
+    orchestrator.approve(first.approvalId, true, 'release-director', 'Approved production release', { role: 'release-director' });
 
     // Mutate source file AFTER Stage 5 verification while paused/blocked at Stage 6!
     fs.writeFileSync(path.join(dir, 'src', 'tampered.js'), 'module.exports = { patchedAfterVerify: true };\n', 'utf8');
@@ -238,11 +238,45 @@ test('Adversarial Tool Isolation & Authenticated Approvals: Blocks Unknown Tools
     assert.throws(() => approvals.resolveApproval(req1.approvalId, true, 'alice.ops'), /Signed operator token required/i);
     assert.throws(() => approvals.resolveApproval(req1.approvalId, true, 'alice.ops', '', { token: '0'.repeat(64) }), /Invalid cryptographic approval token/i);
 
-    // Valid token succeeds
-    const validToken = ApprovalManager.signApprovalToken(secret, req1.approvalId, 'alice.ops', true);
+    // Missing mandatory claims rejected at both sign and verify time; role policy enforced
+    assert.throws(() => ApprovalManager.signApprovalToken(secret, req1.approvalId, 'alice.ops', true), /projectId, operation, scopeKey, role/i);
+    const lowRoleTok = ApprovalManager.signApprovalToken(secret, req1.approvalId, 'alice.ops', true, {
+      projectId: 'gov-demo', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-1', role: 'operator'
+    });
+    assert.throws(() => approvals.resolveApproval(req1.approvalId, true, 'alice.ops', 'LGTM', { token: lowRoleTok }), /Role "operator" is not authorized/i);
+
+    // Valid token with explicit scope + authorized role succeeds
+    const validToken = ApprovalManager.signApprovalToken(secret, req1.approvalId, 'alice.ops', true, {
+      projectId: 'gov-demo', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-1', role: 'release-director', ttlMs: 60000
+    });
     const resolved = approvals.resolveApproval(req1.approvalId, true, 'alice.ops', 'LGTM', { token: validToken, ttlMs: 15 });
     assert.equal(resolved.status, 'APPROVED');
     assert.equal(resolved.authenticated, true);
+
+    // Unsigned callback self-asserting authenticated:true must never yield authenticated:true
+    const cbUnsigned = new ApprovalManager(dir, {
+      projectId: 'cb-proj',
+      requireAuthToken: false,
+      autonomyMode: 'autonomous',
+      approvalPolicy: 'risk-based',
+      onApprovalRequired: async () => ({ approved: true, approver: 'bob.ops', authenticated: true, role: 'release-director' })
+    });
+    const cbRes = await cbUnsigned.checkOrRequestApproval(OPERATIONS.DEPLOY_PRODUCTION, { scopeKey: 'prod-cb-1' });
+    assert.equal(cbRes.approved, true);
+    assert.equal(cbRes.authenticated, false, 'Callback without signed token must never self-assert authenticated=true');
+
+    const cbStrict = new ApprovalManager(dir, {
+      projectId: 'cb-proj',
+      approvalSecret: secret,
+      requireAuthToken: true,
+      autonomyMode: 'autonomous',
+      approvalPolicy: 'risk-based',
+      onApprovalRequired: async () => ({ approved: true, approver: 'bob.ops', authenticated: true })
+    });
+    await assert.rejects(
+      () => cbStrict.checkOrRequestApproval(OPERATIONS.DEPLOY_PRODUCTION, { scopeKey: 'prod-cb-2' }),
+      /signed operator token/i
+    );
 
     // Expired grant cannot be reused
     await new Promise(r => setTimeout(r, 35));
@@ -547,10 +581,32 @@ test('PostgresPersistenceAdapter End-to-End ACID Transactions: Row-Lock Contenti
         if (/FROM asef_events WHERE project_id = \$1 ORDER BY sequence ASC/i.test(s)) {
           return { rows: tables.events.filter(e => e.project_id === params[0]).sort((a, b) => a.sequence - b.sequence) };
         }
+        if (/SELECT pg_advisory_xact_lock/i.test(s)) {
+          return { rows: [] };
+        }
         if (/SELECT owner, fence_token, expires_at[\s\S]*FROM asef_task_leases/i.test(s)) {
           const key = `${params[0]}::${params[1]}`;
           const r = tables.leases.get(key);
           return { rows: r ? [r] : [] };
+        }
+        if (/INSERT INTO asef_task_leases[\s\S]*ON CONFLICT[\s\S]*DO NOTHING/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          if (!tables.leases.has(key)) {
+            tables.leases.set(key, { project_id: params[0], task_id: params[1], owner: null, fence_token: 0, expires_at: null, status: 'READY', task_json: null });
+          }
+          return { rows: [] };
+        }
+        if (/UPDATE asef_task_leases\s+SET owner = \$3/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          const prev = tables.leases.get(key) || {};
+          tables.leases.set(key, { ...prev, project_id: params[0], task_id: params[1], owner: params[2], fence_token: params[3], expires_at: params[4], status: 'RUNNING' });
+          return { rows: [] };
+        }
+        if (/UPDATE asef_task_leases\s+SET status = \$3/i.test(s)) {
+          const key = `${params[0]}::${params[1]}`;
+          const prev = tables.leases.get(key) || {};
+          tables.leases.set(key, { ...prev, status: params[2], task_json: params[3] });
+          return { rows: [] };
         }
         if (/INSERT INTO asef_task_leases[\s\S]*DO UPDATE SET owner/i.test(s)) {
           const key = `${params[0]}::${params[1]}`;
@@ -643,19 +699,19 @@ test('Claim-Bound Single-Use Approval Tokens & CLI Secret Isolation + Full Proce
     const req = await approvals.checkOrRequestApproval(OPERATIONS.DEPLOY_PRODUCTION, { scopeKey: 'prod-eu' });
     // Token bound to WRONG projectId rejected
     const wrongProjTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
-      projectId: 'other-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu'
+      projectId: 'other-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu', role: 'release-director'
     });
     assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: wrongProjTok }), /projectId/i);
 
     // Token bound to WRONG operation rejected
     const wrongOpTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
-      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_STAGING, scopeKey: 'prod-eu'
+      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_STAGING, scopeKey: 'prod-eu', role: 'release-director'
     });
     assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: wrongOpTok }), /operation/i);
 
     // Expired token rejected
     const expTok = ApprovalManager.signApprovalToken(secret, req.approvalId, 'op.alice', true, {
-      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu', ttlMs: -10
+      projectId: 'claim-proj', operation: OPERATIONS.DEPLOY_PRODUCTION, scopeKey: 'prod-eu', role: 'release-director', ttlMs: -10
     });
     assert.throws(() => approvals.resolveApproval(req.approvalId, true, 'op.alice', '', { token: expTok }), /expired/i);
 
@@ -736,15 +792,27 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
 
     const v2 = await dm.deployAndVerify({ projectId: 'compat-app', target: 'staging' });
     assert.equal(v2.success, false);
-    assert.equal(v2.record.status, 'ROLLED_BACK');
+    assert.equal(v2.record.status, 'BLOCKED', 'Schema-incompatible release must block unsafe automatic code rollback');
+    assert.equal(v2.rollbackVerification.blockedBySchemaIncompatibility, true);
+    assert.equal(v2.rollbackVerification.rollbackScope, 'BLOCKED_SCHEMA_INCOMPATIBLE');
     assert.equal(v2.rollbackVerification.compatibilityReport.schemaCompatible, false);
     assert.equal(v2.rollbackVerification.compatibilityReport.envContractCompatible, false);
-    assert.equal(fs.existsSync(path.join(rbDir, 'v2-only-stray.js')), false, 'Rollback must remove stray files added in failed V2');
+    assert.equal(fs.existsSync(path.join(rbDir, 'v2-only-stray.js')), true, 'Blocked rollback must preserve V2 workspace until downgrade verified');
+
+    const v2Authorized = await dm.deployAndVerify({
+      projectId: 'compat-app',
+      target: 'staging',
+      allowSchemaIncompatibleRollback: true
+    });
+    assert.equal(v2Authorized.success, false);
+    assert.equal(v2Authorized.record.status, 'ROLLED_BACK');
+    assert.equal(v2Authorized.rollbackVerification.rollbackScope, 'application-with-verified-schema-downgrade');
+    assert.equal(fs.existsSync(path.join(rbDir, 'v2-only-stray.js')), false, 'Authorized rollback must remove stray files added in failed V2');
   } finally {
     fs.rmSync(rbDir, { recursive: true, force: true });
   }
 
-  // 2. Clean-Room Recovery Benchmark (crash mid-execution -> fresh orchestrator resume -> 3-layer pass)
+  // 2. Clean-Room Recovery Benchmark (real OS child process crash exit 137 -> separate OS resume -> 3-layer pass)
   const recDir = makeTmpDir('asef-adv-rec-bench-');
   try {
     const recRep = await runRecoveryBenchmark({
@@ -757,10 +825,39 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
     });
     assert.equal(recRep.passed, true, `Recovery benchmark failed: ${JSON.stringify(recRep)}`);
     assert.equal(recRep.classification, 'SIMULATION_RECOVERY_PASS');
+    assert.equal(recRep.phase1ExitCode, 137, 'Phase 1 must perform real abrupt child-process exit 137');
+    assert.notEqual(recRep.phase1Pid, recRep.phase2Pid, 'Phase 1 and Phase 2 must run in separate OS processes');
+    assert.equal(recRep.allStagesCompleted, true);
+    assert.deepEqual(recRep.duplicateTaskCompletions, []);
     assert.equal(recRep.crashRecoveryEventRecorded, true);
     assert.equal(recRep.phase2FinalState, PIPELINE_STATES.COMPLETED);
     assert.equal(recRep.externalEvaluation.totalScore, 100);
     assert.ok(recRep.telemetry && Array.isArray(recRep.telemetry.promptAndResponseHashes));
+
+    // Direct-llm recovery without provider credentials must fail closed cleanly (never forge isMock=false success)
+    const savedAnthropic = process.env.ANTHROPIC_API_KEY;
+    const savedOpenAI = process.env.OPENAI_API_KEY;
+    const savedGemini = process.env.GEMINI_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    const recFailDir = makeTmpDir('asef-adv-rec-failclosed-');
+    try {
+      const failRep = await runRecoveryBenchmark({
+        suite: 'webhook-dispatch',
+        backend: 'direct-llm',
+        allowMockFallback: false,
+        targetDir: recFailDir,
+        ephemeralSigningKey: true
+      });
+      assert.equal(failRep.passed, false, 'Unauthenticated direct-llm recovery must fail closed without mock fallback');
+      assert.equal(failRep.classification, 'FAILED');
+    } finally {
+      if (savedAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = savedAnthropic;
+      if (savedOpenAI !== undefined) process.env.OPENAI_API_KEY = savedOpenAI;
+      if (savedGemini !== undefined) process.env.GEMINI_API_KEY = savedGemini;
+      fs.rmSync(recFailDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(recDir, { recursive: true, force: true });
   }
@@ -820,5 +917,36 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
     assert.ok(evs.some(e => e.type === 'STATE_REWORK_REQUIRED' && /Deployment unhealthy/i.test((e.payload && e.payload.reason) || '')));
   } finally {
     fs.rmSync(depReworkDir, { recursive: true, force: true });
+  }
+
+  // 4. Event-First Ordering Crash Injection & Persisted Deployment Rework Budget Across resume()
+  const efDir = makeTmpDir('asef-adv-eventfirst-');
+  try {
+    const lcCrash = new LifecycleController(efDir, { faultAfterEventAppend: 'STATE_ANALYZING' });
+    lcCrash.initializePipeline({ projectId: 'ef-proj' });
+    assert.throws(() => lcCrash.transition(PIPELINE_STATES.ANALYZING, 'Start analysis'), /Injected|Simulated Crash/i);
+    // Snapshot was still CREATED before crash, while EventStore holds STATE_ANALYZING
+    const lcRecover = new LifecycleController(efDir);
+    const recOut = lcRecover.recoverIfInterrupted();
+    assert.equal(recOut.reconciledFromEvents, true);
+    assert.equal(lcRecover.getState().lifecycleState, PIPELINE_STATES.PAUSED);
+
+    // Persisted deployment rework budget survives across crash/resume
+    const repo = new PipelineRepository(efDir);
+    const sInit = repo.createInitialState({ projectId: 'rework-budget-proj' });
+    assert.equal(sInit.deploymentReworkCount, 0);
+    repo.transitionState(PIPELINE_STATES.ANALYZING);
+    repo.transitionState(PIPELINE_STATES.REQUIREMENTS_READY);
+    repo.transitionState(PIPELINE_STATES.ARCHITECTURE_READY);
+    repo.transitionState(PIPELINE_STATES.PLANNED);
+    repo.transitionState(PIPELINE_STATES.EXECUTING);
+    repo.transitionState(PIPELINE_STATES.OUTPUT_GENERATED);
+    repo.transitionState(PIPELINE_STATES.VERIFYING);
+    repo.transitionState(PIPELINE_STATES.VERIFIED);
+    repo.transitionState(PIPELINE_STATES.PACKAGING);
+    repo.transitionState(PIPELINE_STATES.REWORK_REQUIRED, { reason: 'Health check failed', reworkKind: 'deployment' });
+    assert.equal(repo.load().deploymentReworkCount, 1);
+  } finally {
+    fs.rmSync(efDir, { recursive: true, force: true });
   }
 });

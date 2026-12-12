@@ -90,6 +90,8 @@ class PipelineRepository {
       status: 'INITIALIZED',
       currentStageIndex: 0,
       reworkCount: 0,
+      verificationReworkCount: 0,
+      deploymentReworkCount: 0,
       problemStatement: options.problemStatement || '',
       proposedStack: options.proposedStack || 'modern-ts-fullstack',
       selectedStack: null,
@@ -151,6 +153,8 @@ class PipelineRepository {
       }
       if (!parsed.createdAt) parsed.createdAt = new Date().toISOString();
       if (!parsed.updatedAt) parsed.updatedAt = new Date().toISOString();
+      if (parsed.verificationReworkCount === undefined) parsed.verificationReworkCount = 0;
+      if (parsed.deploymentReworkCount === undefined) parsed.deploymentReworkCount = 0;
       return parsed;
     } catch (e) {
       return this.createInitialState(options);
@@ -177,6 +181,19 @@ class PipelineRepository {
   }
 
   /**
+   * Validates transition legality without mutating on-disk snapshot yet (used for Event-First writes)
+   */
+  validateTransition(currentState, targetState) {
+    const current = currentState || PIPELINE_STATES.CREATED;
+    if (current === targetState) return true;
+    const allowed = PIPELINE_TRANSITIONS[current] || [];
+    if (!allowed.includes(targetState)) {
+      throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
+    }
+    return true;
+  }
+
+  /**
    * Enforces explicit locked state machine transitions and records audit history
    */
   transitionState(targetState, meta = {}) {
@@ -188,10 +205,7 @@ class PipelineRepository {
         return state;
       }
 
-      const allowed = PIPELINE_TRANSITIONS[current] || [];
-      if (!allowed.includes(targetState)) {
-        throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
-      }
+      this.validateTransition(current, targetState);
 
       if (targetState === PIPELINE_STATES.PAUSED) {
         state.pausedFromState = current;
@@ -213,6 +227,11 @@ class PipelineRepository {
 
       if (targetState === PIPELINE_STATES.REWORK_REQUIRED) {
         state.reworkCount = (state.reworkCount || 0) + 1;
+        if (meta.reworkKind === 'deployment') {
+          state.deploymentReworkCount = (state.deploymentReworkCount || 0) + 1;
+        } else {
+          state.verificationReworkCount = (state.verificationReworkCount || 0) + 1;
+        }
       }
 
       this.adapter.writeJsonAtomic(this.stateFile, state);
@@ -255,6 +274,8 @@ class PipelineRepository {
 
       let modified = snapshotCorruptOrMissing;
       let replayedReworkCount = 0;
+      let replayedDeployReworkCount = 0;
+      let replayedVerifyReworkCount = 0;
 
       const sorted = [...events].sort((a, b) => {
         if (typeof a.sequence === 'number' && typeof b.sequence === 'number') {
@@ -271,6 +292,8 @@ class PipelineRepository {
         if (ev.type && ev.type.startsWith('STATE_') && ev.pipeline_state) {
           if (ev.pipeline_state === PIPELINE_STATES.REWORK_REQUIRED) {
             replayedReworkCount++;
+            if (ev.payload && ev.payload.reworkKind === 'deployment') replayedDeployReworkCount++;
+            else replayedVerifyReworkCount++;
           }
           if (ev.pipeline_state === PIPELINE_STATES.PAUSED && state.lifecycleState !== PIPELINE_STATES.PAUSED) {
             state.pausedFromState = state.lifecycleState;
@@ -350,6 +373,14 @@ class PipelineRepository {
 
       if (replayedReworkCount > (state.reworkCount || 0)) {
         state.reworkCount = replayedReworkCount;
+        modified = true;
+      }
+      if (replayedDeployReworkCount > (state.deploymentReworkCount || 0)) {
+        state.deploymentReworkCount = replayedDeployReworkCount;
+        modified = true;
+      }
+      if (replayedVerifyReworkCount > (state.verificationReworkCount || 0)) {
+        state.verificationReworkCount = replayedVerifyReworkCount;
         modified = true;
       }
 
