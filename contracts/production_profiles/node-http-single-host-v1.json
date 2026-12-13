@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "node-http-single-host-v1",
+  "declarationSchemaVersion": 1,
+  "runtime": {
+    "platform": "linux",
+    "topology": "single-host",
+    "language": "nodejs",
+    "dependencies": "node-builtins-only",
+    "applicationState": "stateless",
+    "filesystem": "read-only-with-ephemeral-tmp",
+    "network": "inbound-http-no-outbound"
+  },
+  "capabilities": {
+    "http-request-response": { "state": "supported", "description": "Synchronous inbound HTTP requests and responses, including health and readiness probes." },
+    "static-assets": { "state": "supported", "description": "Read-only static assets in the operator runtime file allowlist." },
+    "stateless-computation": { "state": "supported", "description": "Computation using only the current request, immutable packaged data and Node built-in modules." },
+    "database": { "state": "unsupported", "description": "Any database or database service, including embedded databases." },
+    "durable-storage": { "state": "unsupported", "description": "Application data that must survive a process, container or host restart or deployment." },
+    "cross-request-state": { "state": "unsupported", "description": "Mutable application state that must be retained between requests, sessions or visits, even in memory." },
+    "background-work": { "state": "unsupported", "description": "Queues, workers, scheduled jobs and application work continuing independently of the HTTP request." },
+    "runtime-secrets": { "state": "unsupported", "description": "Secret or credential injection into the generated application." },
+    "credential-authentication": { "state": "unsupported", "description": "Authentication or authorization relying on credentials, accounts, sessions or secret keys." },
+    "outbound-network": { "state": "unsupported", "description": "Outbound service calls, email, external APIs and remote data retrieval." },
+    "distributed-coordination": { "state": "unsupported", "description": "Multiple hosts, replicas, shared state, distributed consensus or worker coordination." },
+    "third-party-runtime-dependencies": { "state": "unsupported", "description": "Runtime packages, frameworks or native extensions outside Node built-in modules." },
+    "non-node-runtime": { "state": "unsupported", "description": "A required application runtime other than Node.js." },
+    "non-linux-platform": { "state": "unsupported", "description": "A required production host platform other than Linux." },
+    "unclassified-capability": { "state": "unknown", "description": "A requirement the operator cannot completely express using the current catalog; admission requires another reviewed profile." }
+  }
+}

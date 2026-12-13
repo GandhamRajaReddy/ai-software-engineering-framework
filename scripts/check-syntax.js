@@ -4,7 +4,7 @@ const { spawnSync } = require('node:child_process');
 const { scanDirectory } = require('../cli/skillspector-scanner');
 
 const root = path.resolve(__dirname, '..');
-const directories = ['anti_hallucination', 'benchmarks', 'bin', 'cli', 'engine', 'resources', 'scripts'];
+const directories = ['anti_hallucination', 'benchmarks', 'bin', 'cli', 'engine', 'operations', 'resources', 'scripts'];
 let checkedJsFiles = 0;
 let checkedJsonFiles = 0;
 

@@ -69,6 +69,7 @@ Tool & Audit Commands:
   init [targetDir]                  Scaffold the 6-stage lifecycle & contracts in a project
   evaluate-stack [options]          Evaluate user-proposed stack vs optimal architecture
   verify [testCommand]              Execute tests and collect audit-grade verification evidence
+  supervise --config <path>         Observe or recover retained approved releases (operator-installed service)
   scan-skill <path>                 Run local static checks on skills, MCP configs, or prompts
   drift-detect [specFile]           Detect architectural drift between design spec and source code
   gate-check [projectDir]           Audit project against the 7 production readiness release gates
@@ -176,9 +177,21 @@ function handleEvaluateStack(args) {
 async function handleVerify(argOrArgs = 'npm test') {
   const args = Array.isArray(argOrArgs) ? argOrArgs : [argOrArgs];
   const allowHost = args.includes('--host-fixture');
-  const testCommand = args.find(a => a && !a.startsWith('--')) || 'npm test';
+  const targetDir = path.resolve(_getFlag(args, '--dir', '.'));
+  const traceabilityContractPath = _getFlag(args, '--traceability-contract', null);
+  const testCommand = args.find((a, i) => a && !a.startsWith('--') && !['--dir', '--traceability-contract'].includes(args[i - 1])) || 'npm test';
+  if (traceabilityContractPath) {
+    if (allowHost) throw new Error('Executable requirement traceability cannot use a host fixture.');
+    const { IndependentVerifier } = require('../engine/verification/independent-verifier');
+    const result = await new IndependentVerifier(targetDir).verifyProject({ testCommand,
+      traceabilityContractPath, requireRequirementCoverage: true, strictMode: true });
+    console.log(JSON.stringify({ passed: result.passed, sourceTreeHash: result.sourceTreeHash,
+      requirementCoverage: result.checks.requirementCoverage, traceability: result.checks.traceability,
+      reasons: result.reworkReasons }, null, 2));
+    return result;
+  }
   console.log(`🔍 Executing isolated verification command: "${testCommand}"...`);
-  const evidence = await runVerificationCommandIsolated(testCommand, process.cwd(), { allowHost });
+  const evidence = await runVerificationCommandIsolated(testCommand, targetDir, { allowHost });
   const report = formatVerificationReport(evidence);
   console.log(report);
   return evidence;
@@ -219,10 +232,12 @@ function handleDriftDetect(specFile) {
   return result;
 }
 
-function handleGateCheck(projectDir = '.') {
+function handleGateCheck(argOrArgs = '.') {
+  const args = Array.isArray(argOrArgs) ? argOrArgs : [argOrArgs];
+  const projectDir = args.find((value, i) => !value.startsWith('--') && args[i - 1] !== '--traceability-contract') || '.';
   const full = path.resolve(process.cwd(), projectDir);
   console.log(`🚪 Evaluating 7 Production Readiness Release Gates in: ${full}`);
-  const result = checkReleaseGate(full);
+  const result = checkReleaseGate(full, {}, { traceabilityContractPath: _getFlag(args, '--traceability-contract', null) });
   const report = formatReleaseGateMarkdown(result);
   console.log(report);
   return result;
@@ -547,6 +562,8 @@ async function handleCreate(args = []) {
     backend,
     allowMockFallback: allowMock,
     allowMockVerification: allowMock,
+    traceabilityContractPath: _getFlag(args, '--traceability-contract', null) || undefined,
+    requireRequirementCoverage: args.includes('--require-requirement-coverage') || undefined,
     persistentDeployment: args.includes('--persistent') ? true : undefined,
     dryRunDeployment: args.includes('--dry-run'),
     ephemeralSigningKey: args.includes('--ephemeral-key'),

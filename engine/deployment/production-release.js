@@ -17,6 +17,8 @@ const {
 } = require('../governance/operator-identity');
 const { atomicWriteFileSync, appendLineDurableSync } = require('../persistence/persistence-adapter');
 const { HealthChecker, requestOnce } = require('./health-checker');
+const { assertProductionCapabilities, PROFILE_PATH, CAPABILITY_SCHEMA_PATH,
+  PROFILE_DIGEST, CAPABILITY_SCHEMA_DIGEST } = require('../planning/production-capability-admission');
 
 const runFile = promisify(execFile);
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
@@ -118,10 +120,12 @@ class ProductionRelease {
     }
     this.contract = JSON.parse(fs.readFileSync(path.join(this.root, 'contract.json'), 'utf8'));
     validateContract(this.contract, this.projectDir);
+    this.capabilityAdmission = assertProductionCapabilities({ contract: this.contract });
     this.contractDigest = digest(canonicalJson(this.contract));
     this.policyDigest = digest([__filename, require.resolve('./release-gateway'),
       require.resolve('./health-checker'), require.resolve('../governance/operator-identity'), require.resolve('../../cli/skillspector-scanner'),
-      require.resolve('../../cli/evidence-registry')].map(file => digest(fs.readFileSync(file))).join(':'));
+      require.resolve('../../cli/evidence-registry'), require.resolve('../planning/production-capability-admission'),
+      PROFILE_PATH, CAPABILITY_SCHEMA_PATH].map(file => digest(fs.readFileSync(file))).join(':'));
     this.configDigest = digest(canonicalJson({
       profile: PROFILE, projectId: this.contract.projectId, workspace: this.projectDir,
       environment: this.contract.environment, runtime: this.contract.baseImage, port: this.contract.port
@@ -312,6 +316,9 @@ class ProductionRelease {
         !verifyEnvelope(release.acceptance, this.evidenceKey) ||
         release.acceptance.artifactDigest !== release.artifactDigest ||
         release.acceptance.contractDigest !== release.contractDigest ||
+        !/^[a-f0-9]{64}$/.test(release.acceptance.capabilityDeclarationDigest || '') ||
+        release.acceptance.productionProfileDigest !== PROFILE_DIGEST ||
+        release.acceptance.capabilitySchemaDigest !== CAPABILITY_SCHEMA_DIGEST ||
         !Number.isSafeInteger(release.approvalVerifiedAtMs)) {
       throw new Error('Release authority or runtime configuration is invalid for this production environment.');
     }
@@ -485,9 +492,13 @@ class ProductionRelease {
 
   async qualify(state, sourceHash, signal) {
     signal?.throwIfAborted();
+    const capability = assertProductionCapabilities({ contract: this.contract });
+    const capabilityPins = { capabilityDeclarationDigest: capability.declarationDigest,
+      productionProfileDigest: capability.profileDigest, capabilitySchemaDigest: capability.schemaDigest };
     const cached = state.pending;
     if (cached?.sourceHash === sourceHash && cached.contractDigest === this.contractDigest &&
         cached.policyDigest === this.policyDigest && verifyEnvelope(cached, this.evidenceKey) &&
+        Object.entries(capabilityPins).every(([name, value]) => cached[name] === value) &&
         Date.now() - Date.parse(cached.timestamp) >= 0 &&
         Date.now() - Date.parse(cached.timestamp) < MAX_ACCEPTANCE_AGE_MS) {
       try {
@@ -517,6 +528,7 @@ class ProductionRelease {
       type: 'CANDIDATE_ACCEPTANCE', profile: PROFILE, target: 'production',
       projectId: this.contract.projectId, environment: this.contract.environment, configDigest: this.configDigest,
       sourceHash, artifactDigest, contractDigest: this.contractDigest, policyDigest: this.policyDigest, runnerIdentity: this.contract.baseImage,
+      ...capabilityPins,
       results, timestamp: new Date().toISOString()
     });
     if (state.pending && state.pending.artifactDigest !== artifactDigest) this.queueCleanup(state, { artifactDigest: state.pending.artifactDigest });

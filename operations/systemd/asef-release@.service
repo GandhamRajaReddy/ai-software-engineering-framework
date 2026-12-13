@@ -1,0 +1,33 @@
+[Unit]
+Description=ASEF approved release observation and recovery (%i)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+OnFailure=asef-release-alert@%i.service
+
+[Service]
+Type=oneshot
+User=asef
+Group=asef
+SupplementaryGroups=docker
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=NODE_OPTIONS NODE_PATH OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY ASEF_APPROVAL_TOKEN
+# Operator sets this symlink to an installed, SHA-256-verified package directory.
+ExecStart=/usr/bin/env node /opt/asef/current/bin/asef.js supervise --config /etc/asef/%i/operations.json
+TimeoutStartSec=300
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/asef/%i
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=asef-release-%i

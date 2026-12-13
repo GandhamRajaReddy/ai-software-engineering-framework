@@ -5,6 +5,8 @@ const { spawn } = require('node:child_process');
 const { killProcessTree, resolveExecutableForSpawn } = require('../../cli/execution-sandbox');
 const { redactSensitive } = require('../observability/execution-logger');
 const { atomicWriteFileSync } = require('../persistence/persistence-adapter');
+const { assertProductionCapabilities } = require('../planning/production-capability-admission');
+const { configuredCheckpoint } = require('../persistence/execution-budget-checkpoint');
 
 const PACKAGE_NAME = '@gandhamrajareddy/ai-software-engineering-framework';
 const PROFILE = 'node-http-single-host-v1';
@@ -61,11 +63,14 @@ function validateConfiguration(input) {
   if (config.sourceCommit !== undefined && !/^[a-f0-9]{40}$/.test(config.sourceCommit)) {
     throw new Error('sourceCommit must be a complete commit SHA; it is recorded as an operator-supplied assertion.');
   }
-  for (const key of ['packageTarball', 'workspace', 'controllerDir', 'outputDir']) config[key] = resolvedLocation(config[key]);
+  for (const key of ['packageTarball', 'workspace', 'controllerDir', 'outputDir', 'budgetCheckpointConfig']) config[key] = resolvedLocation(config[key]);
   const directories = [config.workspace, config.controllerDir, config.outputDir];
   if (directories.some((a, i) => directories.slice(i + 1).some(b => overlaps(a, b))) ||
       overlaps(config.outputDir, config.packageTarball)) {
     throw new Error('Workspace, controller, and qualification output must be separate non-overlapping paths.');
+  }
+  if (overlaps(config.workspace, config.budgetCheckpointConfig) || overlaps(config.controllerDir, config.budgetCheckpointConfig)) {
+    throw new Error('The independent budget checkpoint configuration must be outside the product and release controller.');
   }
   const policy = config.provider;
   const pricing = policy?.pricing;
@@ -101,6 +106,7 @@ function cleanEnvironment(config, source = process.env, credentials = true) {
     ASEF_RUNNER_IMAGE: config.runnerImage, ASEF_LLM_PROVIDER: config.provider.provider,
     ASEF_LLM_MODEL: config.provider.model, ASEF_LLM_PRICING: JSON.stringify(config.provider.pricing) });
   const credential = PROVIDER_KEYS[config.provider.provider];
+  if (credentials) env.ASEF_BUDGET_CHECKPOINT_CONFIG = config.budgetCheckpointConfig;
   if (credentials && source[credential]) env[credential] = source[credential];
   return env;
 }
@@ -158,7 +164,9 @@ function loadInstalledRuntime(packageRoot, config) {
   const { MetricsCollector } = require(path.join(packageRoot, 'engine/observability/metrics-collector.js'));
   return { controller: new ProductionRelease(config.workspace, config.controllerDir), registry,
     events: new EventStore(config.workspace),
-    readMetrics: () => MetricsCollector.readAuthority(config.workspace),
+    readMetrics: () => MetricsCollector.readAuthority(config.workspace, {
+      budgetCheckpoint: config.budgetCheckpointConfig, requireBudgetCheckpoint: true
+    }),
     requestOnce: require(path.join(packageRoot, 'engine/deployment/health-checker.js')).requestOnce };
 }
 
@@ -248,11 +256,14 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
   if (!tests.valid || tests.record?.details?.runnerIdentity !== config.runnerImage) issues.push('Fresh isolated test evidence is missing or has the wrong runner identity.');
   const security = registry.getValidEvidence(config.workspace, 'SECURITY_SCAN');
   if (!security.valid) issues.push('Fresh authenticated security scan evidence is missing.');
+  const capability = assertProductionCapabilities({ contract: controller.contract });
   const matches = candidate && registry.verifyEnvelope(candidate, controller.evidenceKey) &&
     candidate.type === 'CANDIDATE_ACCEPTANCE' && candidate.profile === PROFILE && candidate.target === 'production' &&
     candidate.projectId === controller.contract.projectId && candidate.environment === controller.contract.environment &&
     candidate.configDigest === controller.configDigest && candidate.contractDigest === controller.contractDigest &&
     candidate.policyDigest === controller.policyDigest && candidate.sourceHash === registry.computeSourceTreeHash(config.workspace) &&
+    candidate.capabilityDeclarationDigest === capability.declarationDigest &&
+    candidate.productionProfileDigest === capability.profileDigest && candidate.capabilitySchemaDigest === capability.schemaDigest &&
     candidate.runnerIdentity === controller.contract.baseImage && /^sha256:[a-f0-9]{64}$/.test(candidate.artifactDigest || '') &&
     candidate.results?.length === controller.contract.cases.length &&
     candidate.results.every((result, i) => result.id === controller.contract.cases[i].id &&
@@ -299,6 +310,7 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
 }
 
 async function qualifyLive(input, options = {}) {
+  const started = Date.now();
   const config = validateConfiguration(input);
   const mode = options.mode || 'run';
   if (!['run', 'preflight', 'collect'].includes(mode)) throw new Error('Unknown qualification mode.');
@@ -318,6 +330,10 @@ async function qualifyLive(input, options = {}) {
       contract.projectId !== path.basename(config.workspace) || !IMAGE.test(contract.baseImage || '')) {
     throw new Error('The operator contract does not match this fresh stateless Node HTTP trial.');
   }
+  const capabilityAdmission = assertProductionCapabilities({ contract, problemStatement: config.problemStatement });
+  const checkpoint = configuredCheckpoint(config.workspace, { budgetCheckpoint: config.budgetCheckpointConfig, requireBudgetCheckpoint: true });
+  const checkpointHead = checkpoint.lookup();
+  if (mode !== 'collect' && checkpointHead.generation !== -1) throw new Error('A new qualification needs a separately provisioned, unused checkpoint controller ID. Existing authority is never reset.');
   if (!fs.existsSync(config.workspace) || !fs.statSync(config.workspace).isDirectory()) throw new Error('Create the empty product workspace before qualification.');
   if (mode !== 'collect' && fs.readdirSync(config.workspace).length) throw new Error('Qualification requires a fresh empty workspace; collect an existing trial instead of retrying it.');
   const keyPath = path.join(config.controllerDir, 'evidence.key');
@@ -329,10 +345,10 @@ async function qualifyLive(input, options = {}) {
       typeof process.getuid === 'function' && keyStat.uid !== process.getuid()) throw new Error('The controller evidence key must be a private regular file owned by this operator.');
   const key = fs.readFileSync(keyPath, 'utf8').trim();
   if (!/^[a-f0-9]{64,}$/i.test(key)) throw new Error('Invalid controller evidence key.');
-  const configDigest = sha256(canonical(config));
+  const checkpointConfigSha256 = sha256(fs.readFileSync(config.budgetCheckpointConfig));
+  const configDigest = sha256(canonical({ config, checkpointConfigSha256, checkpointPolicy: checkpoint.policy }));
   const reportFile = path.join(config.outputDir, 'qualification.json');
   const command = options.command || runCommand;
-  const started = Date.now();
   const deadline = started + config.budgets.wallClockMs;
   const signalController = new AbortController();
   const abort = () => signalController.abort(new Error('Qualification interrupted by operator.'));
@@ -375,6 +391,8 @@ async function qualifyLive(input, options = {}) {
   let report = { schemaVersion: 1, profile: PROFILE, trialId: crypto.randomUUID(), executionMode: fixture ? 'fixture' : 'live-api',
     status: 'STARTED', liveModelQualified: false, releaseObserved: false, configDigest,
     packageSha256: config.packageSha256, sourceCommitAssertion: config.sourceCommit || null,
+    qualificationProtocolVersion: 3, capabilityAdmission,
+    checkpointPolicy: checkpoint.policy, checkpointConfigSha256, checkpointHeadBefore: checkpointHead,
     problemSha256: sha256(config.problemStatement), contractSha256: sha256(canonical(contract)),
     provider: config.provider, budgets: config.budgets, workspace: config.workspace, controllerDir: config.controllerDir,
     startedAt: new Date(started).toISOString(), observations: [],
@@ -444,7 +462,7 @@ async function qualifyLive(input, options = {}) {
     packageRoot = path.join(config.outputDir, 'install', 'node_modules', ...PACKAGE_NAME.split('/'));
     const metadata = readJson(path.join(packageRoot, 'package.json'), 128 * 1024);
     if (metadata.name !== PACKAGE_NAME || !metadata.version || metadata.bin?.asef !== './bin/asef.js') throw new Error('The archive did not install the expected ASEF CLI package.');
-    if (metadata.asef?.qualificationProtocolVersion !== 2) throw new Error('The archive does not support qualification protocol v2 and its durable execution limits. No model call was sent.');
+    if (metadata.asef?.qualificationProtocolVersion !== 3) throw new Error('The archive does not support qualification protocol v3, structured capability admission and independently checkpointed execution limits. No model call was sent.');
     const manifest = packageManifest(packageRoot);
     if (mode === 'collect' && manifest.digest !== report.installedPackage?.digest) throw new Error('Installed package files changed after the trial.');
     report.installedPackage = { name: metadata.name, version: metadata.version, digest: manifest.digest, files: manifest.files };

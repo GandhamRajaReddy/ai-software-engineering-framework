@@ -1,3 +1,4 @@
+const { HTTP_ONLY, fixtureCapabilityDeclaration } = require('./helpers/http-capability-fixture');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -19,8 +20,8 @@ function workspace(t) {
   return dir;
 }
 
-function contract() {
-  return {
+function contract(problemStatement = 'Build a Node.js greeting service without a database.') {
+  const value = {
     profile: 'node-http-single-host-v1', projectId: 'workflow-test', environment: 'test-production',
     files: ['server.js', 'public/index.html'],
     requirements: [{ id: 'REQ-001', description: 'Respond to health and greeting requests.' }],
@@ -31,6 +32,9 @@ function contract() {
     ],
     operators: { alice: { role: 'release-director', publicKey: 'operator-identity-must-not-enter-prompt' } }
   };
+  value.capabilityDeclaration = fixtureCapabilityDeclaration({ contract: value, problemStatement, reviewedBy: 'alice',
+    capabilities: HTTP_ONLY, requirementCapabilities: { 'REQ-001': ['http-request-response'] } });
+  return value;
 }
 
 test('production admission preserves negated constraints and rejects unsupported capability requests', () => {
@@ -57,7 +61,7 @@ test('public production workflow rejects unsupported requests before provider sp
     const result = await orchestrator.run({ projectId: 'unsupported', problemStatement: request, deploymentTarget: 'production' });
     assert.equal(result.success, false);
     assert.match(result.error, /node-http-single-host-v1 does not support/);
-    assert.equal(result.metrics.tokens.totalTokens, 0);
+    assert.equal(result.metrics?.tokens.totalTokens || 0, 0);
     assert.equal(result.state.currentStageIndex, 0);
   }
   assert.equal(dispatched, 0);
@@ -81,9 +85,9 @@ test('stateless requirements and supporting tasks do not silently introduce a da
 
 test('production blueprint and prompts convey the exact runtime and acceptance contract', t => {
   const dir = workspace(t);
-  const approved = contract();
+  const approved = contract('Build a Node.js greeting API without a database.');
   const architecture = new ArchitecturePlanner({ templateRegistry: new TemplateRegistry() }).planArchitecture({
-    problemStatement: 'Build a Node.js greeting API without a database.', deploymentTarget: 'production'
+    problemStatement: 'Build a Node.js greeting API without a database.', deploymentTarget: 'production', productionContract: approved
   });
   assert.equal(architecture.blueprint.id, 'node-http-single-host-v1');
   assert.equal(architecture.blueprint.stack, 'nodejs-builtins');
@@ -96,9 +100,11 @@ test('production blueprint and prompts convey the exact runtime and acceptance c
   });
   for (const value of ['node-http-single-host-v1', 'runtimeFiles', 'public/index.html', 'AC-GREET', 'expectedBody', 'hello']) assert.ok(prompt.includes(value), value);
   assert.doesNotMatch(prompt, /operator-identity-must-not-enter-prompt/);
-  assert.throws(() => new ContextBuilder(dir, {
-    productionContract: { ...approved, requirements: [{ id: 'REQ-001', description: 'x'.repeat(8000) }] }
-  }).buildPrompt({ tokenBudget: 1000 }), /acceptance contract exceeds/);
+  const oversized = { ...approved, requirements: [{ id: 'REQ-001', description: 'x'.repeat(8000) }] };
+  oversized.capabilityDeclaration = fixtureCapabilityDeclaration({ contract: oversized,
+    problemStatement: approved.capabilityDeclaration.problemStatement, reviewedBy: 'alice', capabilities: HTTP_ONLY,
+    requirementCapabilities: { 'REQ-001': ['http-request-response'] } });
+  assert.throws(() => new ContextBuilder(dir, { productionContract: oversized }).buildPrompt({ tokenBudget: 1000 }), /acceptance contract exceeds/);
 });
 
 test('production planning binds case IDs and rejects unapproved runtime outputs before execution', () => {
@@ -175,6 +181,16 @@ async function recoveryFixture(t, failureCode) {
         return { success: false, awaitingApproval: true, approvalId: 'approval-after-rework', reason: 'Approval required.' };
       }
     };
+    this.archPlanner.productionContract = this.productionRelease.contract;
+  });
+  // Only the resumable rework state machine is under test here. Actual public
+  // production admission and witnessed spending have separate integration tests.
+  t.mock.method(orchestrator, '_admit', async function (_state, options) {
+    const coordinator = new ExecutionCoordinator(dir, this.lifecycle, { ...options, deploymentTarget: 'none' });
+    await coordinator.prepareExecution();
+    coordinator.metrics.admitRun({ taskRetries: 1, maxReworkCycles: 1, tokenBudget: 500000, costBudgetUsd: 10, wallClockMs: 1800000 });
+    this.activeExecutionBudget = coordinator.metrics;
+    return { coordinator };
   });
   t.mock.method(ExecutionCoordinator.prototype, 'runImplementationAndVerification', async function (_problem, _arch, _tasks, options) {
     diagnostics.push(options.deploymentReworkDiagnostics);
@@ -191,7 +207,7 @@ async function recoveryFixture(t, failureCode) {
   return { result, diagnostics, releaseCalls };
 }
 
-test('public resume sends independent candidate failures through bounded rework and retains approval', async t => {
+test('resume control flow sends independent candidate failures through bounded rework and retains approval', async t => {
   const { result, diagnostics, releaseCalls } = await recoveryFixture(t, 'CANDIDATE_ACCEPTANCE_FAILED');
   assert.equal(releaseCalls, 2, result.error);
   assert.equal(diagnostics.length, 1);

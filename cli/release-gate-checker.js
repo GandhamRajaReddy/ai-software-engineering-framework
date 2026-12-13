@@ -10,7 +10,7 @@ const { GATES, evaluateReleasePolicy } = require('./release-policy-engine');
 const { scanDirectory } = require('./skillspector-scanner');
 const { verifyFilesystemGrounding } = require('./verification-engine');
 
-function checkReleaseGate(projectDir = process.cwd(), overrides = {}) {
+function checkReleaseGate(projectDir = process.cwd(), overrides = {}, evidenceOptions = {}) {
   // If caller specifically provided unit-test overrides for gate scoring assertions
   const hasOverrides = Object.keys(overrides).length > 0;
   if (hasOverrides) {
@@ -18,7 +18,7 @@ function checkReleaseGate(projectDir = process.cwd(), overrides = {}) {
   }
 
   // Production evidence-driven policy evaluation
-  const policyResult = evaluateReleasePolicy(projectDir);
+  const policyResult = evaluateReleasePolicy(projectDir, evidenceOptions);
   return {
     ...policyResult,
     verdict: policyResult.isProductionReady ? 'APPROVED_FOR_RELEASE' : 'BLOCKED_BY_RELEASE_GATE'

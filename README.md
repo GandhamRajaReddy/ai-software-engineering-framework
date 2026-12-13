@@ -38,6 +38,26 @@
 
 ---
 
+## Qualification boundary
+
+The supported production release profile is `node-http-single-host-v1`: a stateless
+Node.js service using built-in modules on one trusted Linux Docker host. The
+skills and template catalog contains broader guidance; it does not qualify every
+cataloged stack for deployment. Real-provider generation quality and an externally
+operated staging/production host still require retained qualification evidence.
+
+The normal production workflow requires an operator-reviewed capability contract,
+independently checkpointed execution budgets, isolated verification, exact-image
+HTTP acceptance and a separate Ed25519 operator approval. Unknown scope, missing
+authority and uncertain verification block execution or release.
+
+- [Production contract and migration](lifecycle/06_DEPLOYMENT.md)
+- [Structured capability admission](lifecycle/PRODUCTION_CAPABILITY_ADMISSION.md)
+- [Independent budget witness](lifecycle/EXTERNAL_BUDGET_CHECKPOINT.md)
+- [Executable CLI requirement traceability](lifecycle/EXECUTABLE_REQUIREMENT_TRACEABILITY.md)
+- [Operator-managed supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md)
+- [Pinned-package live-model qualification, protocol v3](lifecycle/LIVE_MODEL_QUALIFICATION.md)
+
 ## 🔄 The 6-Stage Lifecycle & Release Gate
 
 ```mermaid

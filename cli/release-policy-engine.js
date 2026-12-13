@@ -11,13 +11,14 @@ const { scanDirectory } = require('./skillspector-scanner');
 const { verifyFilesystemGrounding } = require('./verification-engine');
 const { getValidEvidence, computeSourceTreeHash } = require('./evidence-registry');
 const { ManifestSigner } = require('./manifest-signer');
+const { getRequirementTraceabilityEvidence, declaredRequirementIds } = require('../engine/verification/requirement-traceability');
 
 const GATES = [
   { id: 'GATE_1', name: 'Requirements & Acceptance Criteria Traceability', weight: 15 },
   { id: 'GATE_2', name: 'Source-Bound Executable Test Evidence (Exit 0, Non-Mock)', weight: 25 },
   { id: 'GATE_3', name: 'Security & SkillSpector Clearance (0 Critical/High)', weight: 20 },
   { id: 'GATE_4', name: 'Filesystem Grounding (Zero Hallucinated Files)', weight: 15 },
-  { id: 'GATE_5', name: 'Independent Review & Surgical Scope (<50 lines/patch)', weight: 10 },
+  { id: 'GATE_5', name: 'Independent Executed Acceptance Traceability', weight: 10 },
   { id: 'GATE_6', name: 'Deployment Verification (Non-Root Dockerfile & Health Probe)', weight: 10 },
   { id: 'GATE_7', name: 'Release Manifest & Cryptographic Source Snapshot', weight: 5 }
 ];
@@ -25,7 +26,7 @@ const GATES = [
 /**
  * Evaluates all 7 Release Gates purely based on physical files and immutable evidence
  */
-function evaluateReleasePolicy(projectDir = process.cwd()) {
+function evaluateReleasePolicy(projectDir = process.cwd(), { traceabilityContractPath, runnerImage } = {}) {
   const resolvedDir = path.resolve(projectDir);
   const gateResults = [];
   let totalScore = 0;
@@ -158,10 +159,15 @@ function evaluateReleasePolicy(projectDir = process.cwd()) {
   // -------------------------------------------------------------
   // GATE 5: Independent Acceptance & Authenticated Review Authority (10%)
   // -------------------------------------------------------------
+  const traceability = traceabilityContractPath ? getRequirementTraceabilityEvidence(resolvedDir, {
+    contractPath: traceabilityContractPath, runnerImage, requiredRequirementIds: declaredRequirementIds(resolvedDir)
+  }) : null;
   gateResults.push({
     ...GATES[4],
-    passed: false,
-    evidence: 'Independent acceptance is evaluated against the operator-owned contract by the production release controller.'
+    passed: traceability?.valid === true,
+    evidence: traceability?.valid
+      ? `Executed operator-owned assertions cover all ${traceability.coverage.length} mandatory requirements with authenticated current evidence.`
+      : (traceability?.reason || 'Specify an external executable traceability contract. The production HTTP profile uses its separate immutable-image acceptance controller.')
   });
 
   gateResults.push({

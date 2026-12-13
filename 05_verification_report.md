@@ -1,4 +1,46 @@
-# Healthy release destination and recovery qualification
+# Structured assurance and operational supervision qualification
+
+Date: 13 December 2026. Base: `9124faf3f7e97e9bac725a65eab524696650f964` (merged reliability PRs #1–#5). This increment preserves the `node-http-single-host-v1` production boundary and integrates the assurance controls into the normal public workflow. It does not establish a general-purpose autonomous software factory.
+
+## Changes and independent review decisions
+
+- **Structured admission:** a complete operator-reviewed capability declaration pins the exact problem, requirement meanings, profile and schema. Missing, unknown, unsupported or contradictory scope blocks before paid dispatch. Planner findings only veto; they cannot authorize unknown capabilities. Normal create/resume, prompt provenance and immutable candidate acceptance carry the bindings.
+- **Executable requirement coverage:** the bounded `node-cli-acceptance-v1` adapter executes operator-owned CLI assertions in the real pinned isolated runner. The controller assigns IDs and evaluates observations. Receipts are signed by an authority outside the product and bind source, snapshot, contract, image, attempt and report. A failed/interrupted latest attempt blocks older evidence, even if local records are deleted. Generic Gate 5 consumes this authority; the production HTTP profile retains its separate image acceptance and operator signature.
+- **Whole local budget-authority rollback detection:** a separately provisioned HTTPS witness acknowledges journal/anchor changes before the API permits execution. Fresh nonce/request-bound Ed25519 receipts and monotonic CAS detect an older full local authority restore. No missing-config downgrade or automatic reprovision exists. Watchdog deadline observation does not block lease heartbeats on synchronous network I/O; actual authority transitions still require a fresh witness.
+- **Operational supervision:** `asef supervise` observes health/readiness/GET business cases and optionally recovers retained approved releases once. It never generates, approves or promotes a candidate, and does not resurrect an explicit stop. Systemd templates, alert/log integration guidance and a backup/restore rehearsal procedure require explicit operator installation.
+- **Qualification protocol v3:** old archives cannot receive model credentials through the qualifier. The new trial configuration pins the reviewed contract, independently provisioned checkpoint policy and configuration-file digest. Installed generation/collection receives the same authority; npm receives neither provider credentials nor the checkpoint path.
+
+Focused tests first reproduced absent admission, missing witness enforcement and absent supervisor behavior. Review then added negative cases for forged stdout/test IDs, stale or incomplete trace receipts, removal of failed-attempt records, missing acceptance entrypoints, coherent replacement capability contracts on resume, old complete authority restoration, witness response loss, unsafe credential files, competing CAS clients, and rejected rollback before truncating torn evidence. These are included in the full run below.
+
+## Fresh local verification
+
+Executed on Node v24.24.0 after integrating the final checkpoint ordering correction:
+
+| Check | Observed result |
+| --- | --- |
+| `npm test` | **304 passed**, 0 failed, 0 cancelled, 0 skipped; 36.4 seconds. |
+| `npm run lint` | **110 JavaScript files, 16 JSON files**, zero configured critical/high findings. |
+| `npm run test:package` | Exit 0: clean pack/install, public CLI smoke and repeated initialization. |
+| SwiftLink `npm test` | **9 passed**, 0 failed, 0 skipped. |
+| Configured static scans | **57 skills, 41 engine, 4 benchmark files**; zero critical/high/medium matches. |
+| `systemd-analyze verify` for all three shipped unit templates | Exit 0; syntax validation only. No service was installed on this host. |
+| `git diff --check` | Exit 0. |
+
+The checkpoint tests run real HTTPS service and client processes, actual competing clients and controller/witness crash boundaries. They use locally generated TLS credentials; this proves protocol behavior, not independently operated off-host storage. Windows-specific public production constructors remain unsupported; portable authority logic has separate tests. Linux-only filesystem/production-boundary checks are explicitly identified on Windows.
+
+## Required remote qualification and operational limits
+
+Docker is unavailable locally. The expanded required isolation job must execute the real Node CLI acceptance, spoofed-output rejection, latest-attempt fencing and public `verify`/`gate-check` cases. The installed production CLI journey must exercise the actual HTTPS checkpoint during deterministic generation, plus supervisor recovery and confirmed shutdown. Required PR CI, both Node package jobs, Windows framework tests, reference apps and Dependency Security Review remain the merge gates for this exact change.
+
+No real model API, externally managed staging host, installed systemd host reboot, off-host backup restore, external alert delivery, database-backed generated product, runtime secret profile or distributed scheduler has been qualified by this work. The witness backing store must itself be protected from rollback in an independent trust/backup domain; restoring both authorities to the same old state is outside the guarantee. The traceability adapter proves explicit observable assertions, not arbitrary semantic completeness. Static scans report configured patterns, not absence of every vulnerability.
+
+Legacy production contracts/receipts and unwitnessed execution authority require explicit migration: decommission with their original installed version, preserve audit records, configure a fresh reviewed profile/authority and requalify/reapprove. The new code never silently grants a replacement allowance or re-signs legacy release evidence.
+
+Runbooks: [capability admission](lifecycle/PRODUCTION_CAPABILITY_ADMISSION.md), [executable traceability](lifecycle/EXECUTABLE_REQUIREMENT_TRACEABILITY.md), [external budget checkpoint](lifecycle/EXTERNAL_BUDGET_CHECKPOINT.md), [supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md), and [live-model qualification](lifecycle/LIVE_MODEL_QUALIFICATION.md).
+
+---
+
+## Prior healthy release destination and recovery qualification
 
 Date: 13 December 2026. Reliability PR C follows the durable budget and renewable lease changes in PR #3 and PR #4. The supported deployment profile remains `node-http-single-host-v1` on one trusted Linux Docker host.
 

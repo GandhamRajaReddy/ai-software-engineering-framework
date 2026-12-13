@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Operator-reviewed production capability declaration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "schemaDigest", "profile", "profileDigest", "problemStatement", "problemStatementDigest", "requirementsDigest", "complete", "reviewedBy", "capabilities", "requirementCapabilities"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "schemaDigest": { "$ref": "#/$defs/sha256" },
+    "profile": { "const": "node-http-single-host-v1" },
+    "profileDigest": { "$ref": "#/$defs/sha256" },
+    "problemStatement": { "type": "string", "minLength": 1, "maxLength": 64000 },
+    "problemStatementDigest": { "$ref": "#/$defs/sha256" },
+    "requirementsDigest": { "$ref": "#/$defs/sha256" },
+    "complete": { "const": true },
+    "reviewedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["http-request-response", "static-assets", "stateless-computation", "database", "durable-storage", "cross-request-state", "background-work", "runtime-secrets", "credential-authentication", "outbound-network", "distributed-coordination", "third-party-runtime-dependencies", "non-node-runtime", "non-linux-platform", "unclassified-capability"],
+      "properties": {
+        "http-request-response": { "$ref": "#/$defs/requested" },
+        "static-assets": { "$ref": "#/$defs/requested" },
+        "stateless-computation": { "$ref": "#/$defs/requested" },
+        "database": { "$ref": "#/$defs/requested" },
+        "durable-storage": { "$ref": "#/$defs/requested" },
+        "cross-request-state": { "$ref": "#/$defs/requested" },
+        "background-work": { "$ref": "#/$defs/requested" },
+        "runtime-secrets": { "$ref": "#/$defs/requested" },
+        "credential-authentication": { "$ref": "#/$defs/requested" },
+        "outbound-network": { "$ref": "#/$defs/requested" },
+        "distributed-coordination": { "$ref": "#/$defs/requested" },
+        "third-party-runtime-dependencies": { "$ref": "#/$defs/requested" },
+        "non-node-runtime": { "$ref": "#/$defs/requested" },
+        "non-linux-platform": { "$ref": "#/$defs/requested" },
+        "unclassified-capability": { "$ref": "#/$defs/requested" }
+      }
+    },
+    "requirementCapabilities": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^REQ-[0-9]{3}$" },
+      "additionalProperties": {
+        "type": "array", "minItems": 1, "uniqueItems": true,
+        "items": { "enum": ["http-request-response", "static-assets", "stateless-computation", "database", "durable-storage", "cross-request-state", "background-work", "runtime-secrets", "credential-authentication", "outbound-network", "distributed-coordination", "third-party-runtime-dependencies", "non-node-runtime", "non-linux-platform", "unclassified-capability"] }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "requested": { "enum": ["required", "not-required", "unknown"] }
+  }
+}

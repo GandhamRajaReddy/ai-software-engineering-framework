@@ -1,3 +1,6 @@
+const { assertProductionCapabilities } = require('../engine/planning/production-capability-admission');
+const { HTTP_ONLY, fixtureCapabilityDeclaration } = require('./helpers/http-capability-fixture');
+const { witness } = require('./helpers/checkpoint-witness-fixture');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -14,8 +17,11 @@ const artifact = 'sha256:' + 'b'.repeat(64);
 const packageRoot = path.resolve(__dirname, '..');
 let packageArchive;
 let archiveDirectory;
+let checkpointFixture;
+const witnessCleanup = [];
 
 before(async () => {
+  checkpointFixture = await witness({ after: fn => witnessCleanup.push(fn) });
   archiveDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-qualification-package-'));
   const packed = await runCommand('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', archiveDirectory], {
     cwd: packageRoot, env: { ...process.env, NODE_OPTIONS: '' }, timeoutMs: 60000
@@ -23,7 +29,10 @@ before(async () => {
   assert.equal(packed.exitCode, 0, packed.stderr);
   packageArchive = path.join(archiveDirectory, JSON.parse(packed.stdout)[0].filename);
 });
-after(() => fs.rmSync(archiveDirectory, { recursive: true, force: true }));
+after(async () => {
+  for (const cleanup of witnessCleanup.reverse()) await cleanup();
+  fs.rmSync(archiveDirectory, { recursive: true, force: true });
+});
 
 function setup(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-qualification-'));
@@ -38,10 +47,13 @@ function setup(t) {
   const contract = { profile: 'node-http-single-host-v1', projectId: 'hello', workspace,
     environment: 'disposable-qualification', baseImage: image, files: ['server.js'],
     requirements: [{ id: 'REQ-001', description: 'Return a greeting and health.' }],
+    operators: { alice: { role: 'release-director', publicKey: 'fixture-only-public-key' } },
     cases: [{ id: 'AC-GREET', requirementId: 'REQ-001', method: 'GET', path: '/', status: 200, expectedBody: 'hello' }] };
+  contract.capabilityDeclaration = fixtureCapabilityDeclaration({ contract, problemStatement: 'Build a stateless Node HTTP greeting API.',
+    reviewedBy: 'alice', capabilities: HTTP_ONLY, requirementCapabilities: { 'REQ-001': ['http-request-response'] } });
   fs.writeFileSync(path.join(controllerDir, 'contract.json'), JSON.stringify(contract));
   const config = { schemaVersion: 1, packageTarball: packageArchive, packageSha256: hash(fs.readFileSync(packageArchive)),
-    workspace, controllerDir, outputDir, runnerImage: image, problemStatement: 'Build a stateless Node HTTP greeting API.',
+    budgetCheckpointConfig: checkpointFixture.configFile, workspace, controllerDir, outputDir, runnerImage: image, problemStatement: 'Build a stateless Node HTTP greeting API.',
     provider: { provider: 'openai', model: 'fixture-model', pricing: { version: 'fixture-rates-v1', provider: 'openai',
       model: 'fixture-model', inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
     budgets: { tokenBudget: 20000, costBudgetUsd: 1, maxReworkCycles: 1, requestTimeoutMs: 1000, wallClockMs: 60000 } };
@@ -69,9 +81,11 @@ function writeInvocation(config, { isMock = false, status = 'SETTLED', usageSour
 }
 
 function fixtureRuntime(config, contract, state) {
+  const capability = assertProductionCapabilities({ contract });
   const acceptance = { type: 'CANDIDATE_ACCEPTANCE', profile: contract.profile, target: 'production', projectId: contract.projectId,
     environment: contract.environment, configDigest: 'fixture-config', contractDigest: 'fixture-contract', policyDigest: 'fixture-policy',
     sourceHash: 'fixture-source', runnerIdentity: contract.baseImage, artifactDigest: artifact, authorityHmac: 'fixture-auth',
+    capabilityDeclarationDigest: capability.declarationDigest, productionProfileDigest: capability.profileDigest, capabilitySchemaDigest: capability.schemaDigest,
     results: [{ id: 'AC-GREET', requirementId: 'REQ-001', status: 200, passed: true }] };
   const request = { approvalId: 'APR-fixture', artifactDigest: artifact };
   const controller = {
@@ -322,7 +336,7 @@ test('an archive without the budget protocol is rejected before provider dispatc
   const report = await qualifyLive(config, { platform: 'linux', environment: { PATH: process.env.PATH, OPENAI_API_KEY: 'fixture-only' },
     command, runtimeFactory: () => fixtureRuntime(config, contract, {}) });
   assert.equal(report.status, 'FAILED');
-  assert.match(report.error, /qualification protocol v2/);
+  assert.match(report.error, /qualification protocol v3/);
   assert.equal(createCalls, 0);
 });
 

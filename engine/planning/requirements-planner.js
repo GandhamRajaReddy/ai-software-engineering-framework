@@ -2,7 +2,13 @@
  * Requirements Planner & Domain Feature Analyzer
  * Infers structured functional profiles and non-functional requirements bounds
  * directly from natural-language problem statements (replacing hardcoded defaults).
+ * Production authority comes only from the complete operator capability contract;
+ * natural-language observations can veto it, never approve unknown requirements.
  */
+
+const {
+  productionProfileBlockers, extractRequestedCapabilities, assertProductionCapabilities
+} = require('./production-capability-admission');
 
 class RequirementsPlanner {
   /**
@@ -11,22 +17,22 @@ class RequirementsPlanner {
    * This is a conservative admission check, not a replacement for acceptance.
    */
   static productionProfileBlockers(problemStatement = '', requirements = []) {
-    const text = [problemStatement, ...requirements.map(item => item.description || '')].join('\n');
-    const capability = '(?:database(?:s)?|postgres(?:ql)?|sqlite|mysql|mongodb|redis|queues?|workers?|secrets?|credentials?|api keys?|outbound requests?|external apis?|persistence|persistent storage|durable storage)';
-    const negation = new RegExp('\\b(?:no|without|avoid|prohibit|forbid|disallow|do not use|must not use)\\s+(?:(?:a|an|any|using|runtime|external)\\s+)*' + capability + '(?:\\s*(?:,|or|and)\\s*' + capability + ')*\\b', 'gi');
-    const affirmative = text.replace(negation, '');
-    const blockers = [];
-    if (/\b(databases?|postgres(?:ql)?|sqlite|mysql|mongodb|redis|persistent storage|durable storage|persist(?:ed|ence|ing)?|stateful)\b/i.test(affirmative)) blockers.push('database or durable application state');
-    if (/\b(queues?|workers?|background jobs?|scheduled jobs?|cron|webhook dispatch|retry queues?)\b/i.test(affirmative)) blockers.push('background or queued work');
-    if (/\b(secrets?|credentials?|api keys?|oauth|oidc|jwt|passwords?|secret injection)\b/i.test(affirmative)) blockers.push('runtime secrets or credential-backed authentication');
-    if (/\b(openai|anthropic|gemini|outbound requests?|external apis?|external services?|inference|llm integration)\b/i.test(affirmative)) blockers.push('outbound service integration');
-    return blockers;
+    return productionProfileBlockers(problemStatement, requirements);
+  }
+
+  static extractProductionCapabilities(problemStatement = '', requirements = []) {
+    return extractRequestedCapabilities(problemStatement, requirements);
+  }
+
+  static admitProductionCapabilities(problemStatement, contract) {
+    return assertProductionCapabilities({ contract, problemStatement,
+      plannerFindings: RequirementsPlanner.extractProductionCapabilities(problemStatement, contract?.requirements || []) });
   }
 
   /**
    * Extracts non-negotiable hard constraints across the entire problem statement (even late lines)
    */
-  static extractHardConstraints(problemStatement = '', proposedStack = null) {
+  static extractHardConstraints(problemStatement = '', proposedStack = null, capabilityAdmission = null) {
     const raw = String(problemStatement || '');
     const text = raw.toLowerCase();
     const explicitNoDatabase = /\b(no database|without (?:a |any )?database|static site|static website|static html|no persistence|in-memory only)\b/i.test(text);
@@ -51,21 +57,42 @@ class RequirementsPlanner {
       .map(l => l.trim())
       .filter(l => l && /\b(must|required|mandatory|strict|prohibit|never|forbid|avoid|disallow|no database|without database|no redis|data region|residency|compliance|gdpr|hipaa|pci)\b/i.test(l));
 
-    return {
+    const constraints = {
       languageConstraint,
       explicitNoDatabase,
       explicitNoRedis,
       dataRegion,
       mandatoryLines
     };
+    if (capabilityAdmission) {
+      constraints.capabilityAdmissionState = capabilityAdmission.state;
+      constraints.capabilityDeclarationDigest = capabilityAdmission.declarationDigest;
+      constraints.productionProfileDigest = capabilityAdmission.profileDigest;
+      constraints.capabilitySchemaDigest = capabilityAdmission.schemaDigest;
+      constraints.requiredCapabilities = Object.entries(capabilityAdmission.capabilities)
+        .filter(([, capability]) => capability.requested === 'required').map(([id]) => id);
+      constraints.prohibitedCapabilities = Object.entries(capabilityAdmission.capabilities)
+        .filter(([, capability]) => capability.requested === 'not-required').map(([id]) => id);
+      if (capabilityAdmission.admitted) {
+        if (constraints.languageConstraint && constraints.languageConstraint !== 'node') {
+          throw new Error(`Production capability admission unsupported: required runtime ${constraints.languageConstraint} conflicts with node-http-single-host-v1.`);
+        }
+        constraints.explicitNoDatabase = capabilityAdmission.capabilities.database.requested === 'not-required';
+        constraints.explicitNoRedis = constraints.explicitNoDatabase;
+        constraints.languageConstraint = 'node';
+      }
+    }
+    return constraints;
   }
 
   /**
    * Analyzes a natural-language problem statement into architectural constraints
    */
-  static analyzeProblemProfile(problemStatement = '', proposedStack = null) {
+  static analyzeProblemProfile(problemStatement = '', proposedStack = null, options = {}) {
     const text = (problemStatement || '').toLowerCase();
-    const hardConstraints = RequirementsPlanner.extractHardConstraints(problemStatement, proposedStack);
+    const productionCapabilityAdmission = options.productionContract
+      ? RequirementsPlanner.admitProductionCapabilities(problemStatement, options.productionContract) : null;
+    const hardConstraints = RequirementsPlanner.extractHardConstraints(problemStatement, proposedStack, productionCapabilityAdmission);
 
     const needsAcid = !hardConstraints.explicitNoDatabase && /\b(postgres|postgresql|sql|acid|transaction|payment|billing|ledger|multi-tenant|tenant|webhook|delivery|shortener|saas|rbac|audit|inventory|order|user|database|db|persist)\b/i.test(text);
     const needsFrontend = /\b(ui|frontend|dashboard|portal|web app|landing|admin|react|next\.js|nextjs|spa|ssr|console|analytics ui|page|static site|html)\b/i.test(text);
@@ -79,7 +106,8 @@ class RequirementsPlanner {
     const aiIntegration = /\b(ai|llm|ml|inference|embedding|rag|vector|pgvector|openai|gemini|anthropic|model)\b/i.test(text);
     const isHighThroughput = /\b(high throughput|million|low latency|microservice|grpc|concurrency|realtime|real-time)\b/i.test(text);
 
-    return {
+    const profile = {
+      ...(productionCapabilityAdmission ? { productionCapabilityAdmission } : {}),
       needsAcid,
       explicitNoDatabase: hardConstraints.explicitNoDatabase,
       hardConstraints,
@@ -95,6 +123,21 @@ class RequirementsPlanner {
       hasComplexRelations: needsAcid || needsMultiTenant,
       expectedRps: isHighThroughput ? 10000 : 1000
     };
+    if (productionCapabilityAdmission) {
+      // Admission validated every explicit state; these are operator exclusions,
+      // not inferences that an unmentioned feature is absent. Generic keyword
+      // heuristics must never add capabilities forbidden by the reviewed plan.
+      const required = id => productionCapabilityAdmission.capabilities[id].requested === 'required';
+      profile.needsAcid = required('database') || required('durable-storage');
+      profile.needsFrontend = required('static-assets');
+      profile.needsAsyncQueue = required('background-work');
+      profile.needsAuth = required('credential-authentication');
+      profile.needsWebhookSignatures = required('outbound-network') && required('runtime-secrets');
+      profile.needsMultiTenant = needsMultiTenant && (profile.needsAuth || required('cross-request-state'));
+      profile.aiIntegration = aiIntegration && required('outbound-network');
+      profile.hasComplexRelations = profile.needsAcid || profile.needsMultiTenant;
+    }
+    return profile;
   }
 
   /**

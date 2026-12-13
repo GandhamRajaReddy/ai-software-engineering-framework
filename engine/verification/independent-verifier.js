@@ -10,10 +10,11 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
-const { createIsolatedTestRunner } = require('../runtime/isolated-test-runner');
+const { createIsolatedTestRunner, isIsolatedTestRunner } = require('../runtime/isolated-test-runner');
+const { executeRequirementTraceability } = require('./requirement-traceability');
 const { scanFile } = require('../../cli/skillspector-scanner');
 const { detectDrift } = require('../../cli/drift-detector');
-const { recordEvidence, computeSourceTreeHash, getBuildInputManifest, getValidEvidence } = require('../../cli/evidence-registry');
+const { recordEvidence, computeSourceTreeHash, getBuildInputManifest } = require('../../cli/evidence-registry');
 const { AntiHallucinationEnforcer } = require('../../anti_hallucination/runtime_enforcement');
 
 function getTestSummary(stdout, stderr) {
@@ -44,6 +45,7 @@ class IndependentVerifier {
     this.agentRegistry = options.agentRegistry || null;
     this.requireIsolation = options.requireIsolation !== false;
     const runnerImg = options.runnerImage || process.env.ASEF_RUNNER_IMAGE || null;
+    this.runnerImage = runnerImg;
     this.runnerIdentity = options.runnerIdentity || (runnerImg ? `isolated-docker-runner@${runnerImg}` : (this.requireIsolation ? null : 'host-sandbox'));
     this.executeCommand = options.executeCommand || (runnerImg ? createIsolatedTestRunner(runnerImg) : (this.requireIsolation ? null : executeInSandbox));
 
@@ -144,6 +146,7 @@ class IndependentVerifier {
     isMock = false,
     allowMock = false,
     requireRequirementCoverage = false,
+    traceabilityContractPath = null,
     loadedSkills = [],
     abortSignal = null
   } = {}) {
@@ -317,17 +320,31 @@ class IndependentVerifier {
         diagnostics.reworkReasons.push(`Test command "${cmd}" executed 0 tests or did not report a complete passing test run.`);
       }
       if (!sourceUnchanged) diagnostics.reworkReasons.push('Project inputs changed during verification.');
-      if (requireRequirementCoverage && strictMode && !isMock && declaredReqIds.length > 0) {
-        const uncovered = requirementCoverage.filter(c => !c.passed).map(c => c.reqId);
-        if (uncovered.length > 0) {
-          diagnostics.reworkReasons.push(`Requirements lack executed passing acceptance coverage: ${uncovered.join(', ')}.`);
-        }
-      }
       if (strictMode && isMock && !allowMock) {
         diagnostics.reworkReasons.push('Strict verification rejects mock-backed execution evidence for production release.');
       }
     } else if (strictMode) {
       diagnostics.reworkReasons.push('Strict verification requires an executable test command, but none was detected or provided.');
+    }
+
+    diagnostics.checks.requirementCoverage = declaredReqIds.map(reqId => ({ reqId, passed: false }));
+    if (traceabilityContractPath) {
+      try {
+        const traceability = await executeRequirementTraceability(this.projectDir, {
+          contractPath: traceabilityContractPath, runnerImage: this.runnerImage,
+          requiredRequirementIds: declaredReqIds, abortSignal,
+          isMock: Boolean(isMock || !isIsolatedTestRunner(this.executeCommand))
+        });
+        diagnostics.checks.requirementCoverage = traceability.coverage;
+        diagnostics.checks.traceability = { passed: traceability.passed, reasons: traceability.reasons };
+        diagnostics.traceabilityEvidenceRecord = traceability.evidenceRecord;
+        if (!traceability.passed) diagnostics.reworkReasons.push(...traceability.reasons);
+      } catch (error) {
+        diagnostics.checks.traceability = { passed: false, reasons: [error.message] };
+        diagnostics.reworkReasons.push(`Executable requirement traceability failed: ${error.message}`);
+      }
+    } else if (requireRequirementCoverage) {
+      diagnostics.reworkReasons.push('Executable requirement coverage requires an external operator-owned traceability contract.');
     }
 
     diagnostics.evidenceRecord = evidenceRecord;
