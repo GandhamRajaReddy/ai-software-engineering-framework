@@ -413,3 +413,349 @@ test('interrupted build cleanup removes labelled orphan images and preserves the
   assert.equal(f.images.has(active.artifactDigest), true);
   assert.equal(f.route().artifactDigest, active.artifactDigest);
 });
+
+test('rollback verifies the healthy destination without requiring the outgoing release to be healthy', async t => {
+  for (const failure of ['stageFailure', 'routeFailure']) {
+    await t.test(failure, async nested => {
+      const f = fixture(nested);
+      const first = (await f.promote('one')).release;
+      const second = (await f.promote('two')).release;
+      f.images.get(second.artifactDigest)[failure] = true;
+
+      const restored = await f.controller.rollback();
+      assert.equal(restored.artifactDigest, first.artifactDigest);
+      assert.equal(f.route().artifactDigest, first.artifactDigest);
+      assert.equal((await f.controller.status()).artifactDigest, first.artifactDigest);
+      assert.equal(f.controller.readState().previous.artifactDigest, second.artifactDigest);
+    });
+  }
+});
+
+test('a repair can qualify and promote when the only committed release is unhealthy', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  f.images.get(first.artifactDigest).stageFailure = true;
+  const repair = f.pending('repair');
+  await f.authorize();
+  assert.equal(f.route(), null, 'An unhealthy approved release must not remain routed while awaiting repair approval');
+  await assert.rejects(f.controller.status(), /unavailable|healthy/i);
+  const promoted = await f.controller.release();
+  assert.equal(promoted.release.artifactDigest, repair.artifactDigest);
+  assert.equal(f.route().artifactDigest, repair.artifactDigest);
+  assert.equal(f.controller.readState().previous.artifactDigest, first.artifactDigest);
+});
+
+test('rollback distinguishes two authorized runtimes of the same immutable image', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  f.pending('two');
+  const state = f.controller.readState();
+  state.pending = f.controller.envelope({ ...state.pending, artifactDigest: first.artifactDigest });
+  f.controller.saveState(state);
+  await f.authorize();
+  const second = (await f.controller.release()).release;
+  assert.equal(second.artifactDigest, first.artifactDigest);
+  assert.notEqual(second.container, first.container);
+  const stageProbe = f.controller.stagedProbe.bind(f.controller);
+  const routeProbe = f.controller.probeRoute.bind(f.controller);
+  f.controller.stagedProbe = async (runtime, ...args) => {
+    if (runtime.container === second.container) throw new Error('Active runtime became unhealthy');
+    return stageProbe(runtime, ...args);
+  };
+  f.controller.probeRoute = async (runtime, ...args) => {
+    if (runtime.container === second.container) throw new Error('Active route became unhealthy');
+    return routeProbe(runtime, ...args);
+  };
+
+  const restored = await f.controller.rollback();
+  assert.equal(restored.container, first.container);
+  assert.equal(f.route().container, first.container);
+  assert.equal((await f.controller.status()).containerId, first.containerId);
+});
+
+test('failed cutover uses a freshly healthy retained release and refuses an unhealthy fallback', async t => {
+  for (const previousHealthy of [true, false]) {
+    await t.test(previousHealthy ? 'healthy previous' : 'no healthy destination', async nested => {
+      const f = fixture(nested);
+      const first = (await f.promote('one')).release;
+      const second = (await f.promote('two')).release;
+      const candidate = f.pending('candidate', { routeFailure: true });
+      await f.authorize();
+      const originalProbe = f.controller.probeRoute.bind(f.controller);
+      let failedContainer;
+      f.controller.probeRoute = async (release, cases) => {
+        if (release.artifactDigest === candidate.artifactDigest) {
+          failedContainer = release.container;
+          f.images.get(second.artifactDigest).stageFailure = true;
+          if (!previousHealthy) f.images.get(first.artifactDigest).stageFailure = true;
+        }
+        return originalProbe(release, cases);
+      };
+
+      await assert.rejects(f.controller.release(), /Production route failed|No healthy approved/i);
+      const state = f.controller.readState();
+      assert.equal(state.promotion, null);
+      if (previousHealthy) {
+        assert.equal(f.route().artifactDigest, first.artifactDigest);
+        assert.equal((await f.controller.status()).artifactDigest, first.artifactDigest);
+      } else {
+        assert.equal(f.route(), null);
+        assert.ok(state.unavailable);
+        await assert.rejects(f.controller.status(), /unavailable|healthy/i);
+      }
+      assert.equal(f.containers.has(failedContainer), false);
+    });
+  }
+});
+
+test('interrupted rollback recovers a healthy authorized destination when the old active has failed', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  const second = (await f.promote('two')).release;
+  f.images.get(second.artifactDigest).stageFailure = true;
+  const state = f.controller.readState();
+  state.rollback = { artifactDigest: first.artifactDigest };
+  f.controller.saveState(state);
+  f.controller.switchRoute(first);
+
+  const recovered = await f.controller.recover();
+  assert.equal(recovered.artifactDigest, first.artifactDigest);
+  assert.equal(f.route().artifactDigest, first.artifactDigest);
+  assert.equal(f.controller.readState().rollback, null);
+  assert.equal(f.images.has(second.artifactDigest), true);
+});
+
+test('a bad rollback destination leaves a healthy current release serving', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  const second = (await f.promote('two')).release;
+  f.images.get(first.artifactDigest).stageFailure = true;
+  const before = f.routes.length;
+  await assert.rejects(f.controller.rollback(), /Independent stage acceptance failed/);
+  assert.equal(f.routes.slice(before).includes(null), false, 'A failure before cutover must not interrupt the healthy route');
+  assert.equal(f.route().artifactDigest, second.artifactDigest);
+  assert.equal((await f.controller.status()).artifactDigest, second.artifactDigest);
+});
+
+test('build and pre-cutover acceptance failures preserve healthy current traffic', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  f.pending('rejected', { stageFailure: true });
+  await f.authorize();
+  const before = f.routes.length;
+  await assert.rejects(f.controller.release(), /Independent stage acceptance failed/);
+  assert.equal(f.routes.slice(before).includes(null), false);
+  assert.equal(f.route().artifactDigest, first.artifactDigest);
+
+  const state = f.controller.readState();
+  state.pending = null;
+  f.controller.saveState(state);
+  f.controller.packageImage = async () => { throw new Error('Image packaging failed'); };
+  await assert.rejects(f.controller.release(), /Image packaging failed/);
+  assert.equal(f.routes.slice(before).includes(null), false);
+  assert.equal((await f.controller.status()).artifactDigest, first.artifactDigest);
+});
+
+test('runtime recreation intent recovers a crash after Docker start before the identity commit', async t => {
+  const f = fixture(t);
+  const active = (await f.promote('one')).release;
+  f.containers.delete(active.container);
+  const start = f.controller.startCandidate.bind(f.controller);
+  f.controller.startCandidate = async (...args) => {
+    await start(...args);
+    throw new Error('Interrupted after Docker start');
+  };
+  await assert.rejects(f.controller.recover(), /Interrupted after Docker start/);
+  const interrupted = f.controller.readState();
+  assert.equal(interrupted.runtimeRecoveries.length, 1);
+  assert.equal(interrupted.active.containerId, active.containerId);
+  assert.notEqual(f.containers.get(active.container).Id, active.containerId);
+
+  f.controller.startCandidate = start;
+  const restored = await f.controller.recover();
+  assert.equal(restored.artifactDigest, active.artifactDigest);
+  assert.equal(restored.containerId, f.containers.get(active.container).Id);
+  assert.deepEqual(f.controller.readState().runtimeRecoveries, []);
+  assert.equal((await f.controller.status()).containerId, restored.containerId);
+});
+
+test('rollback resolves the requested runtime after interrupted previous-container recreation', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  const second = (await f.promote('two')).release;
+  f.containers.delete(first.container);
+  const state = f.controller.readState();
+  state.rollback = { artifactDigest: first.artifactDigest, cutoverStarted: false };
+  f.controller.saveState(state);
+  const start = f.controller.startCandidate.bind(f.controller);
+  f.controller.startCandidate = async (...args) => {
+    await start(...args);
+    throw new Error('Interrupted before previous-runtime identity commit');
+  };
+  await assert.rejects(f.controller.ensureReleaseRuntime(state.previous, state), /Interrupted before/);
+  const replacementId = f.containers.get(first.container).Id;
+  assert.notEqual(replacementId, first.containerId);
+  assert.equal(f.controller.readState().previous.containerId, first.containerId);
+  assert.equal(f.route().container, second.container);
+
+  f.controller.startCandidate = start;
+  const restored = await f.controller.rollback();
+  assert.equal(restored.container, first.container);
+  assert.equal(restored.containerId, replacementId);
+  assert.equal(f.route().container, first.container);
+  assert.equal((await f.controller.status()).containerId, replacementId);
+  assert.deepEqual(f.controller.readState().runtimeRecoveries, []);
+  assert.equal(f.controller.readState().previous.container, second.container);
+});
+
+test('runtime recreation intent never authorizes a different image or another controller container', async t => {
+  for (const substitution of ['image', 'controller']) {
+    await t.test(substitution, async nested => {
+      const f = fixture(nested);
+      const active = (await f.promote('one')).release;
+      const state = f.controller.readState();
+      state.runtimeRecoveries = [{ container: active.container, artifactDigest: active.artifactDigest,
+        network: active.network, previousContainerId: active.containerId }];
+      f.controller.saveState(state);
+      const live = f.containers.get(active.container);
+      live.Id = 'new-runtime-id';
+      if (substitution === 'image') live.Image = imageId('unapproved image');
+      else live.Config.Labels['asef.controller'] = 'another controller';
+      await assert.rejects(f.controller.recover(), /container identity changed/);
+      assert.equal(f.route(), null);
+      assert.equal(f.controller.readState().active.containerId, active.containerId);
+    });
+  }
+});
+
+test('a healthy fallback settles an interrupted outgoing-container recreation without declaring it healthy', async t => {
+  const f = fixture(t);
+  const first = (await f.promote('one')).release;
+  const second = (await f.promote('two')).release;
+  f.containers.delete(second.container);
+  const start = f.controller.startCandidate.bind(f.controller);
+  f.controller.startCandidate = async (...args) => {
+    const runtime = await start(...args);
+    if (runtime.container === second.container) throw new Error('Interrupted outgoing-runtime start');
+    return runtime;
+  };
+  const recovered = await f.controller.recover();
+  assert.equal(recovered.container, first.container);
+  const state = f.controller.readState();
+  assert.deepEqual(state.runtimeRecoveries, []);
+  assert.equal(state.previous.containerId, f.containers.get(second.container).Id);
+  assert.equal((await f.controller.status()).container, first.container);
+});
+
+test('Windows route fixtures flush a writable renamed file and propagate flush failures', t => {
+  const f = fixture(t);
+  const route = path.join(f.controller.router, 'route.json');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const original = Object.fromEntries(['openSync', 'closeSync', 'fsyncSync', 'writeFileSync', 'renameSync']
+    .map(name => [name, fs[name]]));
+  const descriptors = new Map();
+  const events = [];
+  let failFinalFlush = false;
+  t.mock.method(fs, 'openSync', (filename, flags, ...args) => {
+    const fd = original.openSync(filename, flags, ...args);
+    descriptors.set(fd, { filename, flags });
+    return fd;
+  });
+  t.mock.method(fs, 'closeSync', fd => {
+    descriptors.delete(fd);
+    return original.closeSync(fd);
+  });
+  t.mock.method(fs, 'writeFileSync', (filename, data, options) => {
+    const result = original.writeFileSync(filename, data, options);
+    if (typeof filename === 'string' && filename.startsWith(route + '.')) {
+      assert.equal(options.flush, true, 'The temporary file must be flushed before publication');
+      events.push('temporary-flushed');
+    }
+    return result;
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    assert.equal(events.at(-1), 'temporary-flushed');
+    const result = original.renameSync(from, to);
+    events.push('renamed');
+    return result;
+  });
+  t.mock.method(fs, 'fsyncSync', fd => {
+    const descriptor = descriptors.get(fd);
+    if (fs.fstatSync(fd).isDirectory() || descriptor?.flags === 'r') {
+      throw Object.assign(new Error('Windows refuses directory/read-only handle flushing'), { code: 'EPERM' });
+    }
+    if (descriptor?.filename === route) {
+      assert.equal(descriptor.flags, 'r+');
+      if (failFinalFlush) throw Object.assign(new Error('Injected route flush failure'), { code: 'EIO' });
+      events.push('published-file-flushed');
+    }
+    return original.fsyncSync(fd);
+  });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    assert.throws(() => new ProductionRelease(f.controller.projectDir, f.controller.root), /Production requires Linux Docker/);
+    ProductionRelease.prototype.switchRoute.call(f.controller, null);
+    assert.deepEqual(events, ['temporary-flushed', 'renamed', 'published-file-flushed']);
+    events.length = 0;
+    failFinalFlush = true;
+    assert.throws(() => ProductionRelease.prototype.switchRoute.call(f.controller, null), { code: 'EIO' });
+    assert.equal(descriptors.size, 0, 'All handles close even when durability confirmation fails');
+    assert.deepEqual(fs.readdirSync(f.controller.router), ['route.json']);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+test('release lock loss fences a suspended callback after a successor acquires ownership', async t => {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const f = fixture(t);
+  const controller = f.controller;
+  controller.locked = ProductionRelease.prototype.locked.bind(controller);
+  controller.switchRoute = ProductionRelease.prototype.switchRoute.bind(controller);
+  const brokers = [];
+  controller._spawnLockBroker = () => {
+    const broker = new EventEmitter();
+    broker.exitCode = broker.signalCode = null;
+    broker.stdin = new PassThrough();
+    broker.stdout = new PassThrough();
+    const exit = () => {
+      if (broker.exitCode !== null) return;
+      broker.exitCode = 0;
+      broker.emit('exit', 0, null);
+    };
+    broker.stdin.on('finish', exit);
+    broker.stdin.on('close', exit);
+    process.nextTick(() => broker.stdout.write('locked\n'));
+    brokers.push(broker);
+    return broker;
+  };
+  let resume;
+  let entered;
+  let leaseSignal;
+  const acquired = new Promise(resolve => { entered = resolve; });
+  const paused = new Promise(resolve => { resume = resolve; });
+  const first = controller.locked(async ({ signal }) => {
+    leaseSignal = signal;
+    entered();
+    await paused;
+    assert.throws(() => controller.saveState(controller.readState()), /lock.*lost/i);
+    assert.throws(() => controller.switchRoute(null), /lock.*lost/i);
+    assert.throws(() => controller.audit('STALE_OWNER'), /lock.*lost/i);
+    await assert.rejects(ProductionRelease.prototype.docker.call(controller, ['rm', 'must-not-run']), /lock.*lost/i);
+    return 'stale callback completed';
+  });
+  const rejected = assert.rejects(first, /lock.*lost/i);
+  await acquired;
+  brokers[0].stdin.destroy();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(leaseSignal.aborted, true);
+  await controller.locked(async () => {
+    controller.saveState({ active: null, previous: null, pending: null, cleanup: [], successor: true });
+    controller.switchRoute(null);
+  });
+  resume();
+  await rejected;
+  assert.equal(controller.readState().successor, true);
+  assert.equal(fs.existsSync(path.join(controller.root, 'release-events.jsonl')), false);
+});

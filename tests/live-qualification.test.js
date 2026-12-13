@@ -226,6 +226,27 @@ test('candidate qualification refuses unauthenticated acceptance and wrong isola
   assert.equal((await captureEvidence(config, runtime)).valid, false);
 });
 
+test('qualification refuses incomplete release restoration or unavailable destinations', async t => {
+  const { config, contract } = setup(t);
+  writeInvocation(config);
+  const runtime = fixtureRuntime(config, contract, { complete: true });
+  const settled = runtime.controller.readState();
+  for (const incomplete of [
+    { restoration: { requestedAt: new Date().toISOString(), cutoverStarted: true } },
+    { runtimeRecoveries: [{ container: 'retained', artifactDigest: artifact, previousContainerId: 'previous-id', network: 'network' }] },
+    { unavailable: { checkedAt: new Date().toISOString(), failures: [{ artifactDigest: artifact, reason: 'readiness failed' }] } }
+  ]) {
+    runtime.controller.readState = () => ({ ...settled, ...incomplete });
+    const evidence = await captureEvidence(config, runtime, { collect: true });
+    assert.equal(evidence.valid, false);
+    assert.equal(evidence.transitionIncomplete, true);
+    assert.equal(evidence.active, null);
+    assert.ok(evidence.issues.some(issue => /recovery|unavailable/.test(issue)));
+  }
+  runtime.controller.readState = () => ({ ...settled, restoration: null, unavailable: null, runtimeRecoveries: [] });
+  assert.equal((await captureEvidence(config, runtime)).valid, true);
+});
+
 test('offline package trial preserves identity, stops at approval, and cannot label fixture generation live', { timeout: 180000 }, async t => {
   const { config, contract } = setup(t);
   // This happy path performs a real npm install. Deadline and cancellation

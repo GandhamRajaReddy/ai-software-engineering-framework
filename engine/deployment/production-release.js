@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { once } = require('node:events');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { promisify } = require('node:util');
 const { setTimeout: wait } = require('node:timers/promises');
 const { scanContent } = require('../../cli/skillspector-scanner');
@@ -138,7 +139,12 @@ class ProductionRelease {
   }
 
   async docker(args, timeout = 30000, signal) {
-    const { stdout } = await runFile('docker', args, { timeout, signal, maxBuffer: 1024 * 1024 });
+    this.assertLockOwned();
+    const signals = [signal, this.lockScope?.getStore()?.signal].filter(Boolean);
+    const { stdout } = await runFile('docker', args, {
+      timeout, signal: signals.length ? AbortSignal.any(signals) : undefined, maxBuffer: 1024 * 1024
+    });
+    this.assertLockOwned();
     return stdout.trim();
   }
 
@@ -147,13 +153,15 @@ class ProductionRelease {
     const state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
     if (!verifyEnvelope(state, this.evidenceKey) || state.stateVersion !== 1 ||
         state.projectId !== this.contract.projectId || state.environment !== this.contract.environment ||
-        state.configDigest !== this.configDigest || !Array.isArray(state.cleanup)) {
+        state.configDigest !== this.configDigest || !Array.isArray(state.cleanup) ||
+        (state.runtimeRecoveries !== undefined && !Array.isArray(state.runtimeRecoveries))) {
       throw new Error('Release state authentication failed. Legacy controllers must be decommissioned with their original version before migration.');
     }
     return state;
   }
 
   saveState(state) {
+    this.assertLockOwned();
     const record = this.envelope({ ...state, stateVersion: 1, cleanup: state.cleanup || [],
       projectId: this.contract.projectId, environment: this.contract.environment, configDigest: this.configDigest });
     atomicWriteFileSync(this.stateFile, JSON.stringify(record, null, 2));
@@ -166,26 +174,58 @@ class ProductionRelease {
   }
 
   audit(type, fields = {}) {
+    this.assertLockOwned();
     appendLineDurableSync(path.join(this.root, 'release-events.jsonl'), JSON.stringify(this.envelope({
       type, projectId: this.contract.projectId, environment: this.contract.environment,
       contractDigest: this.contractDigest, timestamp: new Date().toISOString(), ...fields
     })));
   }
 
-  async locked(fn) {
-    // The broker holds a kernel lock until this controller closes its pipe or exits.
-    const broker = spawn('flock', ['-n', '-E', '75', path.join(this.root, 'release.lock'),
+  assertLockOwned() {
+    this.lockScope?.getStore()?.assertOwned();
+  }
+
+  _spawnLockBroker() {
+    return spawn('flock', ['-n', '-E', '75', path.join(this.root, 'release.lock'),
       'sh', '-c', 'printf "locked\n"; cat >/dev/null'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  }
+
+  async locked(fn) {
+    // Losing the broker aborts I/O and fences subsequent effects in this async
+    // operation. Await the callback's exit; never leave it running behind a race.
+    const broker = this._spawnLockBroker();
     const ended = once(broker, 'exit');
-    broker.stdin.on('error', () => {});
+    ended.catch(() => {});
+    const controller = new AbortController();
+    const lost = Object.assign(new Error('Production lock ownership was lost; run recover under a new owner.'), {
+      code: 'RELEASE_LOCK_LOST'
+    });
+    let closing = false;
+    const lose = () => { if (!closing) controller.abort(lost); };
+    broker.on('exit', lose);
+    broker.on('error', lose);
+    broker.stdin.on('error', lose);
+    const lease = { signal: controller.signal, assertOwned() {
+      if (closing) throw lost;
+      if (broker.exitCode !== null || broker.signalCode !== null || broker.stdin.destroyed) lose();
+      controller.signal.throwIfAborted();
+    } };
+    this.lockScope ||= new AsyncLocalStorage();
     try {
       const acquired = await Promise.race([
         once(broker.stdout, 'data').then(([chunk]) => chunk.toString().startsWith('locked')),
         ended.then(() => false)
       ]);
       if (!acquired) throw new Error('Production lock is unavailable. Check for another release operation and verify flock is installed.');
-      return await fn();
+      return await this.lockScope.run(lease, async () => {
+        lease.assertOwned();
+        const result = await fn({ signal: lease.signal });
+        lease.assertOwned();
+        return result;
+      });
     } finally {
+      closing = true;
+      controller.abort(lost);
       broker.stdin.end();
       await ended.catch(() => {});
     }
@@ -487,6 +527,7 @@ class ProductionRelease {
   }
 
   async ensureGateway() {
+    this.assertLockOwned();
     fs.mkdirSync(this.router, { recursive: true, mode: 0o755 });
     fs.chmodSync(this.router, 0o755);
     if (this.router.includes(',')) throw new Error('The controller path must not contain commas.');
@@ -512,11 +553,15 @@ class ProductionRelease {
       ...containerLimits, '--entrypoint=node', this.contract.baseImage, '/router/gateway.js'
     ]);
     for (let attempt = 0; attempt < 20; attempt++) {
+      this.assertLockOwned();
       try {
-        await HealthChecker.requestOnce(this.url, { method: 'HEAD', timeoutMs: 500 });
+        await HealthChecker.requestOnce(this.url, {
+          method: 'HEAD', timeoutMs: 500, signal: this.lockScope?.getStore()?.signal
+        });
         const ready = await this.inspect(this.gateway);
         if (ready?.State?.Running && ready.NetworkSettings?.SandboxID) return;
       } catch {
+        this.assertLockOwned();
         // The gateway may still be starting.
       }
       await wait(150);
@@ -526,6 +571,7 @@ class ProductionRelease {
   }
 
   switchRoute(release) {
+    this.assertLockOwned();
     const route = path.join(this.router, 'route.json');
     fs.mkdirSync(this.router, { recursive: true, mode: 0o755 });
     fs.chmodSync(this.router, 0o755);
@@ -536,14 +582,19 @@ class ProductionRelease {
       }), { mode: 0o644, flush: true });
       fs.chmodSync(temporary, 0o644);
       fs.renameSync(temporary, route);
-      const directory = fs.openSync(this.router, 'r');
-      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      // Linux production also flushes the renamed directory entry. Windows
+      // fixtures require a writable file handle for FlushFileBuffers; this
+      // portability path does not enable Windows production qualification.
+      const durabilityFd = process.platform === 'win32'
+        ? fs.openSync(route, 'r+') : fs.openSync(this.router, 'r');
+      try { fs.fsyncSync(durabilityFd); } finally { fs.closeSync(durabilityFd); }
     } finally {
       fs.rmSync(temporary, { force: true });
     }
   }
 
   async probeRoute(release, cases) {
+    this.assertLockOwned();
     const live = await this.inspect(release.container);
     if (!live?.State?.Running || live.Image !== release.artifactDigest ||
         live.Id !== release.containerId) throw new Error('Active container does not match the approved artifact.');
@@ -552,12 +603,18 @@ class ProductionRelease {
     for (const item of cases) {
       let response;
       for (let attempt = 0; !response && attempt < 10 && Date.now() < deadline; attempt++) {
+        this.assertLockOwned();
         try {
-          response = await HealthChecker.requestOnce(this.url + item.path, { method: item.method, body: item.body, timeoutMs: Math.min(1800, deadline - Date.now()) });
+          response = await HealthChecker.requestOnce(this.url + item.path, {
+            method: item.method, body: item.body, timeoutMs: Math.min(1800, deadline - Date.now()),
+            signal: this.lockScope?.getStore()?.signal
+          });
         } catch {
+          this.assertLockOwned();
           await wait(150);
         }
       }
+      this.assertLockOwned();
       if (response?.headers['x-asef-artifact'] !== release.artifactDigest ||
           response.statusCode !== item.status || response.body !== item.expectedBody) {
         throw new Error(`Production route failed case ${item.id}.`);
@@ -605,21 +662,65 @@ class ProductionRelease {
     this.saveState(state);
   }
 
-  async ensureReleaseRuntime(release) {
+  async ensureReleaseRuntime(release, state) {
     this.validateRelease(release);
     const live = await this.inspect(release.container);
-    if (live && (live.Image !== release.artifactDigest || live.Id !== release.containerId)) {
+    const restart = state?.runtimeRecoveries?.find(item => item.container === release.container &&
+      item.artifactDigest === release.artifactDigest && item.previousContainerId === release.containerId &&
+      item.network === release.network);
+    const authorizedRestart = restart && live?.Config?.Labels?.['asef.controller'] === digest(this.root);
+    if (live && (live.Image !== release.artifactDigest || (live.Id !== release.containerId && !authorizedRestart))) {
       throw new Error('Retained release container identity changed; refusing recovery.');
     }
     let restored = release;
     if (!live) {
+      if (state && !restart) {
+        state.runtimeRecoveries ||= [];
+        state.runtimeRecoveries.push({ container: release.container, artifactDigest: release.artifactDigest,
+          network: release.network, previousContainerId: release.containerId });
+        this.saveState(state);
+      }
       const runtime = await this.startCandidate(release, { container: release.container, network: release.network });
       restored = this.envelope({ ...release, ...runtime, recoveredAt: new Date().toISOString() });
-    } else if (!live.State?.Running) {
-      await this.docker(['start', live.Id]);
+    } else {
+      if (live.Id !== release.containerId) restored = this.envelope({ ...release,
+        containerId: live.Id, recoveredAt: new Date().toISOString() });
+      if (!live.State?.Running) await this.docker(['start', live.Id]);
+    }
+    // Commit a recreated identity before probing. A crash between Docker start
+    // and this write may adopt only the exact image covered by the saved intent.
+    if (state && (restored !== release || restart)) {
+      for (const slot of ['active', 'previous']) {
+        if (state[slot]?.container === release.container) state[slot] = restored;
+      }
+      state.runtimeRecoveries = (state.runtimeRecoveries || []).filter(item => item.container !== release.container);
+      this.saveState(state);
     }
     await this.stagedProbe(restored, restored.cases);
     return restored;
+  }
+
+  async reconcileRuntimeRecoveries(state) {
+    for (const intent of [...(state.runtimeRecoveries || [])]) {
+      const slot = ['active', 'previous'].find(name => state[name]?.container === intent.container);
+      const release = slot && state[slot];
+      if (!release || release.artifactDigest !== intent.artifactDigest ||
+          release.containerId !== intent.previousContainerId || release.network !== intent.network) {
+        this.switchRoute(null);
+        throw new Error('Runtime recovery intent does not match a retained approved release.');
+      }
+      this.validateRelease(release);
+      const live = await this.inspect(intent.container);
+      if (live && (live.Image !== intent.artifactDigest ||
+          live.Config?.Labels?.['asef.controller'] !== digest(this.root))) {
+        this.switchRoute(null);
+        throw new Error('Retained release container identity changed; refusing recovery.');
+      }
+      if (live && live.Id !== release.containerId) state[slot] = this.envelope({ ...release,
+        containerId: live.Id, recoveredAt: new Date().toISOString() });
+      state.runtimeRecoveries = state.runtimeRecoveries.filter(item => item !== intent);
+      this.saveState(state);
+    }
   }
 
   async connectGateway(release) {
@@ -629,17 +730,44 @@ class ProductionRelease {
     }
   }
 
-  async restoreActive(state) {
+  async restoreActive(state, { allowUnavailable = false } = {}) {
     if (!state.active) {
       this.switchRoute(null);
-      return;
+      return null;
     }
-    state.active = await this.ensureReleaseRuntime(state.active);
+    const retained = [state.active, state.previous].filter(Boolean);
+    for (const release of retained) this.validateRelease(release);
+    state.restoration = { requestedAt: new Date().toISOString(), cutoverStarted: false };
     this.saveState(state);
-    await this.ensureGateway();
-    await this.connectGateway(state.active);
-    this.switchRoute(state.active);
-    await this.probeRoute(state.active, state.active.cases);
+    const failures = [];
+    for (const release of retained) {
+      try {
+        const restored = await this.ensureReleaseRuntime(release, state);
+        await this.ensureGateway();
+        await this.connectGateway(restored);
+        state.restoration.cutoverStarted = true;
+        this.saveState(state);
+        this.switchRoute(restored);
+        await this.probeRoute(restored, restored.cases);
+        // An unsuccessful recreation of the outgoing runtime can still have
+        // started a container. Resolve its identity without declaring it healthy.
+        await this.reconcileRuntimeRecoveries(state);
+        if (state.active.container !== restored.container) state.previous = state.active;
+        state.active = restored;
+        state.restoration = state.unavailable = null;
+        this.saveState(state);
+        return restored;
+      } catch (error) {
+        this.assertLockOwned();
+        this.switchRoute(null);
+        failures.push({ artifactDigest: release.artifactDigest, reason: error.message.split('\n')[0] });
+      }
+    }
+    state.restoration = null;
+    state.unavailable = { checkedAt: new Date().toISOString(), failures };
+    this.saveState(state);
+    if (!allowUnavailable) throw new Error('No healthy approved release is available: ' + failures.map(item => item.reason).join('; '));
+    return null;
   }
 
   async finishStop(state) {
@@ -654,36 +782,49 @@ class ProductionRelease {
     await this.cleanupRetired(state);
     state.stopping = null;
     state.rollback = null;
+    state.restoration = state.unavailable = null;
+    state.runtimeRecoveries = [];
     this.saveState(state);
     this.audit('PRODUCTION_STOPPED');
   }
 
-  async recoverPromotion(state) {
+  async recoverPromotion(state, { allowUnavailable = false } = {}) {
     if (state.stopping) {
       await this.finishStop(state);
       return;
     }
     await this.recoverBuild(state);
+    await this.reconcileRuntimeRecoveries(state);
     if (state.qualification) {
       this.queueCleanup(state, state.qualification);
       state.qualification = null;
       this.saveState(state);
     }
-    if (!state.promotion && !state.rollback) return;
-    await this.restoreActive(state);
+    if (!state.promotion && !state.rollback && !state.restoration) return;
+    // Quarantine an uncertain cutover, but preserve the existing route when a
+    // candidate failed before cutover. Legacy intents have an unknown phase.
+    if ([state.promotion, state.rollback, state.restoration].some(intent => intent && intent.cutoverStarted !== false)) {
+      this.switchRoute(null);
+    }
+    const restored = await this.restoreActive(state, { allowUnavailable: true });
     if (state.promotion) this.queueCleanup(state, state.promotion);
     state.promotion = null;
     state.rollback = null;
     this.saveState(state);
-    this.audit('ROUTE_RECOVERED', { activeArtifact: state.active?.artifactDigest || null });
+    this.audit(restored ? 'ROUTE_RECOVERED' : 'ROUTE_UNAVAILABLE', {
+      activeArtifact: restored?.artifactDigest || null
+    });
     await this.cleanupRetired(state);
+    if (!restored && state.active && !allowUnavailable) {
+      throw new Error('No healthy approved release is available; the production route remains unavailable.');
+    }
   }
 
   async recover() {
     return this.locked(async () => {
       const state = this.readState();
       if (!state.stopping) for (const release of [state.active, state.previous].filter(Boolean)) this.validateRelease(release);
-      await this.recoverPromotion(state);
+      await this.recoverPromotion(state, { allowUnavailable: true });
       await this.restoreActive(state);
       await this.cleanupRetired(state);
       this.audit('CONTROLLER_RECOVERED', { activeArtifact: state.active?.artifactDigest || null });
@@ -699,11 +840,12 @@ class ProductionRelease {
       this.verifyWorkspaceProvenance();
       const state = this.readState();
       if (!state.stopping) for (const release of [state.active, state.previous].filter(Boolean)) this.validateRelease(release);
-      await this.recoverPromotion(state);
-      if (state.active) await this.restoreActive(state);
+      await this.recoverPromotion(state, { allowUnavailable: true });
+      if (state.active) await this.restoreActive(state, { allowUnavailable: true });
+      await this.reconcileRuntimeRecoveries(state);
       await this.cleanupRetired(state);
       const sourceHash = computeSourceTreeHash(this.projectDir);
-      if (state.active?.sourceHash === sourceHash && state.active.contractDigest === this.contractDigest) {
+      if (!state.unavailable && state.active?.sourceHash === sourceHash && state.active.contractDigest === this.contractDigest) {
         await this.probeRoute(state.active, state.active.cases);
         return { success: true, release: state.active };
       }
@@ -731,7 +873,7 @@ class ProductionRelease {
       this.operatorAttestation(grant, candidate);
 
       const lease = this.candidateLease();
-      state.promotion = { ...lease, artifactDigest: candidate.artifactDigest };
+      state.promotion = { ...lease, artifactDigest: candidate.artifactDigest, cutoverStarted: false };
       this.saveState(state);
       let release;
       try {
@@ -750,6 +892,8 @@ class ProductionRelease {
         guard?.();
         signal?.throwIfAborted();
         // Once traffic switches, finish verification or restore the previous route before yielding.
+        state.promotion.cutoverStarted = true;
+        this.saveState(state);
         this.switchRoute({ ...runtime, artifactDigest: candidate.artifactDigest });
         const results = await this.probeRoute({ ...runtime, artifactDigest: candidate.artifactDigest }, this.contract.cases);
         release = this.envelope({
@@ -760,7 +904,14 @@ class ProductionRelease {
           cases: this.contract.cases, results, url: this.url, timestamp: new Date().toISOString()
         });
       } catch (error) {
-        await this.recoverPromotion(state);
+        try {
+          await this.recoverPromotion(state);
+        } catch (recoveryError) {
+          this.assertLockOwned();
+          this.audit('PROMOTION_FAILED', { artifactDigest: candidate.artifactDigest,
+            activeArtifact: null, recoveryError: recoveryError.message });
+          throw new AggregateError([error, recoveryError], error.message + ' Recovery failed: ' + recoveryError.message);
+        }
         this.audit('PROMOTION_FAILED', { artifactDigest: candidate.artifactDigest, activeArtifact: state.active?.artifactDigest || null });
         throw error;
       }
@@ -768,6 +919,7 @@ class ProductionRelease {
       state.previous = state.active;
       state.active = release;
       state.pending = state.promotion = null;
+      state.unavailable = state.restoration = null;
       if (retired) this.queueCleanup(state, retired);
       this.saveState(state);
       this.audit('RELEASE_ACTIVE', { artifactDigest: release.artifactDigest, evidenceHmac: release.authorityHmac });
@@ -782,9 +934,10 @@ class ProductionRelease {
 
   async status() {
     const state = this.readState();
-    if (state.promotion || state.rollback || state.stopping) {
+    if (state.promotion || state.rollback || state.stopping || state.restoration || state.runtimeRecoveries?.length) {
       throw new Error('A release transition is incomplete. Run asef deploy recover before reporting active status.');
     }
+    if (state.unavailable) throw new Error('No healthy approved release is available; run recover or qualify a repair.');
     const active = state.active;
     if (!active) return null;
     this.validateRelease(active);
@@ -800,21 +953,37 @@ class ProductionRelease {
         throw new Error('No prior approved release is available for this production environment.');
       }
       for (const release of [state.active, state.previous]) this.validateRelease(release);
-      await this.recoverPromotion(state);
-      await this.restoreActive(state);
-      state.previous = await this.ensureReleaseRuntime(state.previous);
-      const { active, previous } = state;
-      await this.connectGateway(previous);
-      state.rollback = { artifactDigest: previous.artifactDigest };
+      const requestedIdentity = { container: state.previous.container, artifactDigest: state.previous.artifactDigest };
+      await this.recoverPromotion(state, { allowUnavailable: true });
+      // Reconciliation may authenticate a replacement container ID. Resolve the
+      // requested destination again instead of retaining its pre-recovery object.
+      const requested = [state.active, state.previous].find(release =>
+        release?.container === requestedIdentity.container && release.artifactDigest === requestedIdentity.artifactDigest);
+      if (!requested) throw new Error('The requested approved rollback destination is no longer retained after recovery.');
+      this.validateRelease(requested);
+      if (state.active.container === requested.container &&
+          state.active.artifactDigest === requested.artifactDigest && !state.unavailable) {
+        await this.probeRoute(state.active, state.active.cases);
+        return state.active;
+      }
+      const active = state.active;
+      state.rollback = { artifactDigest: requested.artifactDigest, cutoverStarted: false };
       this.saveState(state);
-      this.switchRoute(previous);
+      let previous;
       try {
+        previous = await this.ensureReleaseRuntime(requested, state);
+        await this.ensureGateway();
+        await this.connectGateway(previous);
+        state.rollback.cutoverStarted = true;
+        this.saveState(state);
+        this.switchRoute(previous);
         await this.probeRoute(previous, previous.cases);
       } catch (error) {
         await this.recoverPromotion(state);
         throw error;
       }
-      this.saveState({ ...state, active: previous, previous: active, rollback: null });
+      this.saveState({ ...state, active: previous, previous: active, rollback: null,
+        restoration: null, unavailable: null });
       this.audit('RELEASE_ROLLED_BACK', { artifactDigest: previous.artifactDigest });
       return previous;
     });

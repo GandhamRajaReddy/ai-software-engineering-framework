@@ -233,9 +233,12 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
   };
   guard();
   const state = controller.readState();
+  const transitionIncomplete = Boolean(state.promotion || state.rollback || state.stopping ||
+    state.restoration || state.unavailable || state.runtimeRecoveries?.length);
   const candidate = state.active?.acceptance || state.pending;
   const generation = captureInvocations(config, { readMetrics: runtime.readMetrics });
   const issues = [...generation.issues];
+  if (transitionIncomplete) issues.push('Release recovery is incomplete or no healthy approved destination is available.');
   const eventCheck = events.verifyIntegrity({ requireNonEmpty: true, requiredEventTypes: ['PIPELINE_CREATED'] });
   if (!eventCheck.valid) issues.push('Pipeline event integrity failed: ' + eventCheck.reason);
   const failureHistory = eventCheck.valid ? events.readVerified().filter(event => /FAIL|REWORK|PAUS|BUDGET|CANCEL/.test(event.type))
@@ -262,7 +265,7 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
     if (observedImage !== candidate.artifactDigest) issues.push('The retained qualified Docker image is missing or has another identity.');
   }
   let active = null;
-  if (collect && state.active && matches) {
+  if (collect && state.active && matches && !transitionIncomplete) {
     controller.validateRelease(state.active);
     const observed = state.active;
     const container = JSON.parse(await controller.docker(['container', 'inspect', '--format', '{{json .}}', observed.container],
@@ -292,7 +295,7 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
   return { valid: issues.length === 0, issues, generation, eventIntegrity: eventCheck, failureHistory,
     verification: { testEvidenceId: tests.record?.id || null, testSourceHash: tests.record?.sourceHash || null,
       runnerIdentity: tests.record?.details?.runnerIdentity || null, securityEvidenceId: security.record?.id || null },
-    acceptance: matches ? candidate : null, active, transitionIncomplete: Boolean(state.promotion || state.rollback || state.stopping) };
+    acceptance: matches ? candidate : null, active, transitionIncomplete };
 }
 
 async function qualifyLive(input, options = {}) {
@@ -389,7 +392,8 @@ async function qualifyLive(input, options = {}) {
         const { ProductionRelease } = require('../deployment/production-release');
         const preflightController = new ProductionRelease(config.workspace, config.controllerDir);
         const state = preflightController.readState();
-        if (state.active || state.pending || state.previous || state.promotion || state.build || state.qualification) {
+        if (state.active || state.pending || state.previous || state.promotion || state.build || state.qualification ||
+            state.rollback || state.stopping || state.restoration || state.unavailable || state.runtimeRecoveries?.length) {
           throw new Error('Qualification requires a fresh controller without existing releases.');
         }
       }
@@ -447,7 +451,10 @@ async function qualifyLive(input, options = {}) {
     runtime = (options.runtimeFactory || loadInstalledRuntime)(packageRoot, config);
     if (mode !== 'collect') {
       const initial = runtime.controller.readState();
-      if (initial.active || initial.pending || initial.previous || initial.promotion || initial.build || initial.qualification) throw new Error('Use a fresh controller for a qualification trial; an existing release must not be replaced.');
+      if (initial.active || initial.pending || initial.previous || initial.promotion || initial.build || initial.qualification ||
+          initial.rollback || initial.stopping || initial.restoration || initial.unavailable || initial.runtimeRecoveries?.length) {
+        throw new Error('Use a fresh controller for a qualification trial; an existing release must not be replaced.');
+      }
       const cli = path.join(packageRoot, 'bin', 'asef.js');
       const generated = await invoke(process.execPath, [cli, 'create', '--dir', config.workspace, '--target', 'production',
         '--backend', 'direct-llm', '--problem', config.problemStatement, '--token-budget', String(config.budgets.tokenBudget),

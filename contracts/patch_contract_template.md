@@ -44,3 +44,4 @@
 - Durable execution limits and crash ordering: [Execution budget qualification](../lifecycle/EXECUTION_BUDGET_QUALIFICATION.md).
 - Provider dispatch admission, absolute deadlines and installed qualification protocol v2: [Live-model qualification](../lifecycle/LIVE_MODEL_QUALIFICATION.md) and the current [verification report](../05_verification_report.md).
 - Renewable worker ownership and atomic publication: [Worker lease patch contract](renewable_worker_leases.md).
+- Healthy release selection, release-lock loss and qualification state: [Release recovery qualification](../lifecycle/RELEASE_RECOVERY_QUALIFICATION.md).
