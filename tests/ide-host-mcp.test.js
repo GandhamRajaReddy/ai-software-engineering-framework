@@ -46,7 +46,7 @@ test('ASEF MCP rejects production and malformed starts without creating pipeline
     params: { name: 'asef_start_project', arguments: { problemStatement: 'Build a website', deploymentTarget: 'production' } }
   });
   assert.equal(invalid.result.isError, true);
-  assert.match(invalid.result.content[0].text, /Production release requires/);
+  assert.match(invalid.result.content[0].text, /workspace and create deployment artifacts only|live staging and production promotion/i);
   assert.equal(fs.existsSync(path.join(projectDir, '.asef', 'pipeline-state.json')), false);
 
   const empty = await server.handleMessage({
