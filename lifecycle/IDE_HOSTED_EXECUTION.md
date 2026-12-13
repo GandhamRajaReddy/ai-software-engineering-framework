@@ -42,7 +42,7 @@ The adapter tracks local text-length token estimates, execution deadlines, retry
 - The adapter does not turn reading AI_ENTRYPOINT.md into an executable runtime. The initializer wires the local MCP server; the user's first task prompt causes the IDE agent to call it.
 - The isolated verifier requires the configured local digest-pinned Node runner image. It executes node --test / node --check; npm test is a bounded alias for Node's built-in test runner, not a general npm script invocation. It does not install or resolve arbitrary package dependencies.
 - The production release profile remains node-http-single-host-v1. General Next.js/PostgreSQL or other full-stack stacks are not automatically qualified because corresponding deployment, dependency, migration, and runtime acceptance profiles have not been qualified.
-- IDE-hosted starts are limited to none and staging. Production approval remains a separate, authenticated operator action bound to the exact artifact and environment.
+- IDE-hosted starts currently verify the workspace and prepare deployment artifacts only. Live staging/production promotion remains a separate operator-controlled path with a separate, authenticated approval bound to the exact artifact and environment.
 
 ## Troubleshooting
 
