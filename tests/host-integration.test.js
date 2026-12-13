@@ -53,7 +53,7 @@ test('connectProject refuses to follow a symlink parent outside the project', t 
   const root = tempProject(t);
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-host-outside-'));
   t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
-  fs.symlinkSync(outside, path.join(root, '.agents'), 'dir');
+  fs.symlinkSync(outside, path.join(root, '.agents'), process.platform === 'win32' ? 'junction' : 'dir');
 
   assert.throws(() => connectProject(root), /symlink|non-directory parent/i);
   assert.equal(fs.existsSync(path.join(outside, 'mcp_config.json')), false);
