@@ -2,7 +2,33 @@
 
 > **Framework:** AI Software Engineering Framework (ASEF) v1.0.0  
 > **Repository:** [https://github.com/GandhamRajaReddy/ai-software-engineering-framework](https://github.com/GandhamRajaReddy/ai-software-engineering-framework)  
-> **Loading Rule:** Every agent turn in Claude Code, Cursor, Antigravity, Windsurf, or Codex begins here.
+> **Loading Rule:** Native IDE instructions load this document for software tasks. This Markdown file is guidance, not an executable orchestrator; initialized workspaces connect the IDE's authenticated model session to ASEF through its local MCP server.
+
+---
+
+## Primary Runtime: IDE-Hosted ASEF Orchestration
+
+For Antigravity, Codex, and Claude Code, the intended execution path is the IDE-hosted model session. The IDE supplies inference; ASEF remains the control plane. Do not start a second model provider, request an LLM API key, or launch a separate Claude/Codex CLI subprocess.
+
+Initialize a product workspace from the ASEF checkout:
+
+    node /path/to/ai-software-engineering-framework/bin/asef.js init /path/to/product-workspace --ide all
+
+This installs the project instructions and merges an ASEF MCP server entry into the selected IDE's workspace configuration. Review and trust the workspace/MCP server when the IDE asks, then reload the workspace.
+
+When the user gives a product request:
+
+1. Call asef_start_project with the full problem statement and constraints.
+2. Call asef_next_assignment to receive the next controller-issued lifecycle or DAG task.
+3. Execute that exact assignment with the model already authenticated in the IDE. Respect the assigned specialist, loaded skills, templates, file scope, and verification contract.
+4. Submit the complete filepath:relative/path fenced artifact output with asef_submit_result.
+5. Repeat until asef_get_status reports a terminal state. Use asef_pause_project for a controlled pause and asef_resume_project after an IDE/MCP restart.
+
+ASEF remains the authority for lifecycle state, planning, task dependencies, skill/template selection, retry and rework limits, artifact collection, independent verification, evidence, and release policy. The IDE agent is a model worker; its response is not proof that a task passed.
+
+**Important boundaries:** Opening a workspace does not itself start a model turn; the user's first natural-language software request triggers the tools. IDE-host billing and provider token telemetry are not exposed to ASEF, so this mode cannot enforce an exact provider USD spend cap. It enforces local estimated token volume, retries, rework, and wall-clock limits. The current qualified production profile remains node-http-single-host-v1; general Next.js/PostgreSQL or other stack deployment is not implicitly production-qualified. This MCP path permits none or staging, not autonomous production release.
+
+If the ASEF MCP tools are unavailable, stop and initialize/reload the workspace. Reading this document alone does not start the engine.
 
 ---
 
