@@ -246,6 +246,31 @@ class MetricsCollector {
     return this._update(() => this._recordUsage(usage));
   }
 
+  /**
+   * Record an IDE-host invocation without fabricating provider token or cost data.
+   * Host billing is outside ASEF unless the host supplies authenticated telemetry.
+   */
+  recordUnmeteredExecution({ stageIndex = null, provider = 'ide-host', durationMs = 0 } = {}) {
+    if (typeof provider !== 'string' || !provider || !Number.isFinite(durationMs) || durationMs < 0 ||
+        (stageIndex !== null && !Number.isSafeInteger(stageIndex))) {
+      throw new Error('Invalid unmetered execution record.');
+    }
+    return this._update(() => {
+      this.data.unmeteredExecutions ||= { totalCalls: 0, byProvider: {}, byStage: {} };
+      const stats = this.data.unmeteredExecutions;
+      stats.totalCalls += 1;
+      stats.byProvider[provider] ||= { calls: 0, totalDurationMs: 0 };
+      stats.byProvider[provider].calls += 1;
+      stats.byProvider[provider].totalDurationMs += durationMs;
+      if (stageIndex !== null) {
+        const key = `stage_${stageIndex}`;
+        stats.byStage[key] ||= { calls: 0, totalDurationMs: 0 };
+        stats.byStage[key].calls += 1;
+        stats.byStage[key].totalDurationMs += durationMs;
+      }
+    });
+  }
+
   _recordUsage({ stageIndex = null, provider = 'direct-llm', usage = {}, costUsd = 0, durationMs = 0 }) {
     this._validateUsage({ usage, costUsd, durationMs });
     const prompt = usage.promptTokens || 0;
