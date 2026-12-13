@@ -77,17 +77,22 @@ test('IDE-host execution kind is persisted distinctly from generic injected test
   }), 'injected');
 });
 
-test('IDE-host backend cannot be used to cross the production release approval boundary', async t => {
+test('IDE-host backend is rejected by admission before production authority is constructed', async t => {
   const projectDir = makeWorkspace(t);
-  const lifecycle = new LifecycleController(projectDir);
-  const coordinator = new ExecutionCoordinator(projectDir, lifecycle, {
+  const orchestrator = new AutonomousOrchestrator(projectDir);
+  const state = orchestrator.lifecycle.initializePipeline({
+    projectId: 'ide-host-production-boundary',
+    projectName: 'ide-host-production-boundary',
+    problemStatement: 'Build a website.',
+    deploymentTarget: 'production'
+  });
+  const admitted = await orchestrator._admit(state, {
     backend: 'ide-host',
     trustedFixture: false,
     deploymentTarget: 'production',
-    executorFn: async () => ({ content: 'response' })
+    executorFn: async () => ({ content: 'must-not-run' })
   });
-  await assert.rejects(
-    coordinator.prepareExecution({ selectedStack: 'modern-ts-fullstack' }, 'Build a website'),
-    /cannot authorize a production release/i
-  );
+  assert.equal(admitted.success, false);
+  assert.match(admitted.error, /cannot authorize a production release/i);
+  assert.equal(admitted.coordinator, undefined);
 });
