@@ -114,8 +114,8 @@ function createAsefMcpServer({ projectDir, host = 'unknown', timeoutMs = 20 * 60
       throw new Error('problemStatement exceeds the 64 KiB limit.');
     }
     const deploymentTarget = args.deploymentTarget || 'none';
-    if (!['none', 'staging'].includes(deploymentTarget)) {
-      throw new Error('IDE-hosted runs support none or staging here. Production release requires the separately qualified operator-controlled release path.');
+    if (deploymentTarget !== 'none') {
+      throw new Error('IDE-hosted runs currently verify the workspace and create deployment artifacts only. Live staging and production promotion require the separately qualified operator-controlled release path.');
     }
     if (workspaceHasExistingRun()) {
       throw new Error('This workspace already has ASEF pipeline state. Inspect it with asef_get_status and continue it with asef_resume_project; do not overwrite a prior run.');
@@ -248,7 +248,7 @@ function createAsefMcpServer({ projectDir, host = 'unknown', timeoutMs = 20 * 60
   const toolDefinitions = [
     {
       name: 'asef_start_project',
-      description: 'Start the durable ASEF software lifecycle in the current workspace using the already-authenticated IDE model session. No direct LLM API key is used. Start a single project run, then obtain work through asef_next_assignment and submit each completed specialist result.',
+      description: 'Start a single durable ASEF software lifecycle in the current workspace using the already-authenticated IDE model session. No direct LLM API key is used. The current IDE adapter verifies the workspace and produces deployable artifacts; it does not perform live staging or production promotion.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -258,7 +258,7 @@ function createAsefMcpServer({ projectDir, host = 'unknown', timeoutMs = 20 * 60
           projectName: { type: 'string', maxLength: MAX_PROJECT_NAME },
           projectId: { type: 'string', maxLength: MAX_PROJECT_NAME },
           proposedStack: { type: 'string', maxLength: 100 },
-          deploymentTarget: { type: 'string', enum: ['none', 'staging'], default: 'none' },
+          deploymentTarget: { type: 'string', enum: ['none'], default: 'none', description: 'Workspace verification and deployment-artifact generation only. Live promotion is a separate operator-controlled path.' },
           tokenBudget: { type: 'integer', minimum: 1000, maximum: 2000000, default: 250000 },
           wallClockMs: { type: 'integer', minimum: 60000, maximum: 28800000, default: 1800000 },
           maxReworkCycles: { type: 'integer', minimum: 0, maximum: 5, default: 1 },
