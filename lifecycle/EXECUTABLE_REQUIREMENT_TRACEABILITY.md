@@ -79,6 +79,8 @@ Supplying a contract makes executable coverage mandatory. `requireRequirementCov
 
 The normal workflow and `asef verify` accept `--traceability-contract /absolute/private-controller/traceability.json`. The contract option is also available as `traceabilityContractPath` in orchestration settings. Admission binds the contract digest so a resumed workflow cannot silently change its acceptance definition.
 
+Use the two-argument form exactly once. Missing, empty, duplicate or inline `--traceability-contract=...` arguments are rejected before workspace initialization, verification or gate evaluation. A malformed acceptance argument cannot silently select ordinary unit-test verification. `--host-fixture` cannot execute an acceptance contract.
+
 The dedicated functions in `engine/verification/requirement-traceability.js` are:
 
 | Function | Result |
@@ -98,10 +100,14 @@ On first execution, the controller creates `.traceability-evidence.key` alongsid
 
 Before execution, the controller durably writes `<contract-path>.latest.json` as a signed running attempt. It commits a passing or failed result only after recording evidence. A failed retry, cancellation, crash or missing registry write therefore cannot fall back to an earlier passing attempt. A subsequent real execution is the recovery path. Do not manually remove a latest-attempt record to recover a passing state. The authority lock uses the existing single-host dead-owner recovery; concurrent attempts for the same contract fail closed.
 
+Workflow resume derives its acceptance obligation from the original persisted run policy and checks the latest authority again whenever it considers reusing Stage 5, including immediately before packaging. Fresh unit-test evidence cannot substitute for an expired, missing or superseded acceptance receipt. Resume requeues verification or blocks within the original run limits; it does not replace the contract or restore a spending allowance.
+
 Keep the contract, external key and latest-attempt state together in protected controller backups. The trusted host/operator can still replace that entire authority with an internally consistent earlier backup. Detecting rollback of the complete authority requires an independent monotonic witness and is outside this single-host profile. The adapter proves the operator's explicit observable CLI assertions; it cannot prove that those assertions fully describe the intended product.
 
 ## Verification and qualification
 
 `node --test tests/requirement-traceability.test.js` covers the report validator, file authority restrictions, exact mappings, stdout forgery, missing/duplicate/skipped IDs, fresh binding checks, mock quarantine, external-signature verification, attempt fencing and equal-timestamp registry selection.
+
+`tests/traceability-resume.test.js` checks persisted-policy freshness and public resume decisions with explicitly signed authority fixtures. `tests/cli-traceability-arguments.test.js` exercises the public CLI and proves malformed contract arguments cannot execute ordinary verification or initialize a product workspace. Neither unit suite substitutes for real isolated acceptance execution.
 
 `tests/requirement-traceability.integration.js` requires real Docker and `ASEF_RUNNER_IMAGE` set to a trusted locally installed Node image by digest. It exercises the verifier API with actual CLI executions, stdin, an expected nonzero application exit, the isolation/secret boundary, forged stdout, skipped builder tests and rollback after an aborted retry. The integration suite deliberately fails when Docker is unavailable; unit fixtures do not substitute for this qualification.

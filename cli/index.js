@@ -40,6 +40,7 @@ Core Autonomous Factory Command:
     [--max-rework-cycles <count>] [--task-retries <count>]
     [--timeout-ms <milliseconds>] [--wall-clock-ms <milliseconds>]
     [--stack <name>] [--dir <targetDir>] [--persistent] [--dry-run] [--ephemeral-key]
+    [--traceability-contract <path>]  Require operator-owned executable acceptance evidence
   qualify --config <json>           Run one budgeted installed-package live-model trial
     [--preflight | --collect]        Check prerequisites or collect a later approved release
   benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
@@ -69,10 +70,12 @@ Tool & Audit Commands:
   init [targetDir]                  Scaffold the 6-stage lifecycle & contracts in a project
   evaluate-stack [options]          Evaluate user-proposed stack vs optimal architecture
   verify [testCommand]              Execute tests and collect audit-grade verification evidence
+    [--traceability-contract <path>]  Require current isolated requirement-to-test acceptance
   supervise --config <path>         Observe or recover retained approved releases (operator-installed service)
   scan-skill <path>                 Run local static checks on skills, MCP configs, or prompts
   drift-detect [specFile]           Detect architectural drift between design spec and source code
   gate-check [projectDir]           Audit project against the 7 production readiness release gates
+    [--traceability-contract <path>]  Evaluate Gate 5 against the pinned acceptance contract
   doctor                            Check local isolated execution prerequisites
   version                           Print version information
 
@@ -176,9 +179,9 @@ function handleEvaluateStack(args) {
 
 async function handleVerify(argOrArgs = 'npm test') {
   const args = Array.isArray(argOrArgs) ? argOrArgs : [argOrArgs];
+  const traceabilityContractPath = _getStrictOptionalPathFlag(args, '--traceability-contract');
   const allowHost = args.includes('--host-fixture');
   const targetDir = path.resolve(_getFlag(args, '--dir', '.'));
-  const traceabilityContractPath = _getFlag(args, '--traceability-contract', null);
   const testCommand = args.find((a, i) => a && !a.startsWith('--') && !['--dir', '--traceability-contract'].includes(args[i - 1])) || 'npm test';
   if (traceabilityContractPath) {
     if (allowHost) throw new Error('Executable requirement traceability cannot use a host fixture.');
@@ -234,10 +237,11 @@ function handleDriftDetect(specFile) {
 
 function handleGateCheck(argOrArgs = '.') {
   const args = Array.isArray(argOrArgs) ? argOrArgs : [argOrArgs];
+  const traceabilityContractPath = _getStrictOptionalPathFlag(args, '--traceability-contract');
   const projectDir = args.find((value, i) => !value.startsWith('--') && args[i - 1] !== '--traceability-contract') || '.';
   const full = path.resolve(process.cwd(), projectDir);
   console.log(`🚪 Evaluating 7 Production Readiness Release Gates in: ${full}`);
-  const result = checkReleaseGate(full, {}, { traceabilityContractPath: _getFlag(args, '--traceability-contract', null) });
+  const result = checkReleaseGate(full, {}, { traceabilityContractPath });
   const report = formatReleaseGateMarkdown(result);
   console.log(report);
   return result;
@@ -502,6 +506,20 @@ function _getFlag(args, flag, defaultVal = null) {
   return defaultVal;
 }
 
+function _getStrictOptionalPathFlag(args, flag) {
+  if (args.some(arg => arg.startsWith(`${flag}=`))) {
+    throw new Error(`${flag} requires a separate path argument: ${flag} <path>.`);
+  }
+  const occurrences = args.reduce((count, arg) => count + Number(arg === flag), 0);
+  if (occurrences === 0) return undefined;
+  if (occurrences > 1) throw new Error(`${flag} may be supplied only once.`);
+  const value = args[args.indexOf(flag) + 1];
+  if (typeof value !== 'string' || !value.trim() || value.startsWith('-')) {
+    throw new Error(`${flag} requires a non-empty path argument.`);
+  }
+  return value;
+}
+
 function _printFactorySummary(res, meta = {}) {
   console.log(`\nASEF SOFTWARE FACTORY`);
   if (meta.isSimulation) {
@@ -527,6 +545,7 @@ function _printFactorySummary(res, meta = {}) {
 }
 
 async function handleCreate(args = []) {
+  const traceabilityContractPath = _getStrictOptionalPathFlag(args, '--traceability-contract');
   const problemStatement = _getFlag(args, '--problem', '');
   if (!problemStatement) {
     console.error('Error: --problem "<description>" is required.');
@@ -562,7 +581,7 @@ async function handleCreate(args = []) {
     backend,
     allowMockFallback: allowMock,
     allowMockVerification: allowMock,
-    traceabilityContractPath: _getFlag(args, '--traceability-contract', null) || undefined,
+    traceabilityContractPath,
     requireRequirementCoverage: args.includes('--require-requirement-coverage') || undefined,
     persistentDeployment: args.includes('--persistent') ? true : undefined,
     dryRunDeployment: args.includes('--dry-run'),

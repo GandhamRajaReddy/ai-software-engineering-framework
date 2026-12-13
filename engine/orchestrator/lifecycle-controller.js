@@ -14,6 +14,7 @@ const { createPersistenceAdapter } = require('../persistence/persistence-adapter
 const { STAGES } = require('../../cli/stages-config');
 const { SchemaValidator } = require('../../cli/schema-validator');
 const { computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-registry');
+const { getRequirementTraceabilityEvidence } = require('../verification/requirement-traceability');
 
 class LifecycleController {
   constructor(projectDir, options = {}) {
@@ -380,6 +381,19 @@ class LifecycleController {
       const ev = getValidEvidence(this.projectDir, 'TEST_EXECUTION');
       if (!ev.valid && !(allowMockVerification && ev.isMock && ev.record?.passed)) return false;
       if (runnerIdentity && ev.record?.details?.runnerIdentity !== runnerIdentity) return false;
+    }
+    // Acceptance is an obligation of the persisted run, not a caller override.
+    // Source-bound unit evidence alone cannot renew expired or superseded proof.
+    const policy = state.runPolicy || {};
+    const profile = policy.executionProfile || {};
+    if (policy.requireRequirementCoverage || policy.traceabilityContractPath || profile.traceabilityContractDigest) {
+      if (!policy.traceabilityContractPath || !/^[a-f0-9]{64}$/.test(profile.traceabilityContractDigest || '') ||
+          !profile.runnerImage || runnerIdentity && runnerIdentity !== profile.runnerImage) return false;
+      const acceptance = getRequirementTraceabilityEvidence(this.projectDir, {
+        contractPath: policy.traceabilityContractPath, runnerImage: profile.runnerImage
+      });
+      if (!acceptance.valid ||
+          acceptance.record?.details?.traceability?.receipt?.contractDigest !== profile.traceabilityContractDigest) return false;
     }
     return true;
   }

@@ -129,7 +129,9 @@ Existing budget APIs are synchronous. The adapter starts a fixed Node helper wit
 
 The child process prevents asynchronous HTTP from changing the budget transaction contract; it does not make synchronous waiting nonblocking. One operation can perform several fresh lookups and a commit. Production worker leases must accommodate these synchronous critical sections, and the ownership guard must recheck its fence before side effects. A witness outage stops authority operations; it must not become an excuse to extend a lease or release an uncertain charge.
 
-Use `assertRunDeadline()` only for frequent watchdog observation. It compares the original scalar deadline from a previously verified load or successful commit without a network request. It does not authorize dispatch or spending and does not replace `assertRunActive()`, `read()`, claims, reservations or commits. Normal authority operations always require their fresh checkpoint check.
+Use `assertRunDeadline()` for cheap deadline observation. It compares the original scalar deadline from a previously verified load or successful commit without a network request. It does not authorize dispatch or spending and does not replace `assertRunActive()`, `read()`, claims, reservations or commits. Normal authority operations always require their fresh checkpoint check.
+
+The provider-dispatch callback rechecks local pipeline control, local worker ownership, cancellation and this original deadline after the final durable dispatch acknowledgement. It performs no new remote read in that final interval. A synchronous witness wait can prevent timer callbacks from firing, so an abort signal alone is insufficient. If the deadline or lease expired while the commit waited, transport is blocked and the dispatched reservation remains conservatively uncertain; it is not refunded or recreated.
 
 Cleartext HTTP exists only for explicitly requested loopback tests. It cannot satisfy `requireBudgetCheckpoint: true`; even a supplied `allowInsecureLoopback` option is rejected by strict admission. The regression/installed-CLI fixture instead uses a real separate HTTPS service and an ephemeral test CA.
 

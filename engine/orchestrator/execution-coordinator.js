@@ -266,7 +266,8 @@ class ExecutionCoordinator {
   /**
    * Executes a single agent invocation with full telemetry, trace logging, and circuit breaking
    */
-  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [], abortController = null, leaseGuard = null }) {
+  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [],
+    abortController = null, leaseGuard = null, dispatchLeaseGuard = null }) {
     const guard = () => {
       this._guardPreFlight(abortController);
       leaseGuard?.();
@@ -325,8 +326,18 @@ class ExecutionCoordinator {
       }
       const onDispatch = () => {
         guard();
+        if (leaseGuard && typeof dispatchLeaseGuard !== 'function') {
+          throw new Error('Leased provider execution requires a separate local dispatch lease guard.');
+        }
         if (!task) this.metrics.claimStageAttempt(`${stage?.index ?? 'unknown'}:${agentId || stage?.agent || 'unknown'}`);
         if (reservation) this.metrics.markDispatched(reservation);
+        // Witness CAS can block past a deadline/lease while timer callbacks are
+        // unable to run. Recheck locally after all durable writes; the ordinary
+        // guard performs remote reads and must not reopen that waiting window.
+        this.lifecycle.executionGuard?.();
+        dispatchLeaseGuard?.();
+        abortController?.signal?.throwIfAborted();
+        this.metrics.assertRunDeadline();
       };
       guard();
       if (typeof this.options.executorFn === 'function') {
@@ -807,7 +818,8 @@ class ExecutionCoordinator {
               agentId: tk.assignedAgent,
               promptContext,
               abortController: runCtx.abortSignal ? { signal: runCtx.abortSignal } : abortController,
-              leaseGuard: runCtx.leaseGuard
+              leaseGuard: runCtx.leaseGuard,
+              dispatchLeaseGuard: leaseCtx?.assertLeaseOwned
             });
 
             const completeness = AntiHallucinationEnforcer.verifyOutputCompleteness(res.content || '');

@@ -374,6 +374,13 @@ class AutonomousOrchestrator {
         }
 
         // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
+        if (!this.lifecycle.isVerificationFresh(
+          coordinator.isFixture || Boolean(runOptions.allowMockVerification && runOptions.backend === 'mock'),
+          coordinator.isFixture ? null : process.env.ASEF_RUNNER_IMAGE
+        )) {
+          this.lifecycle.invalidateStaleVerification('Stage 5 verification or acceptance authority is no longer current before packaging.');
+          throw new Error('Current Stage 5 verification and required acceptance evidence must be restored before packaging.');
+        }
         const persistedDeploymentRework = Math.max(this.lifecycle.getState().deploymentReworkCount || 0,
           coordinator.metrics.reworkCount('deployment'));
         const canReworkDeployment = runOptions.allowDeploymentRework !== false && persistedDeploymentRework < maxDeploymentRework;
