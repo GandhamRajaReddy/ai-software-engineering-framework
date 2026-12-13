@@ -37,6 +37,7 @@ function checkDir(directory) {
 
 for (const directory of directories) checkDir(path.join(root, directory));
 checkDir(path.join(root, 'contracts'));
+checkDir(path.join(root, '.github', 'rulesets'));
 checkDir(path.join(root, 'tests'));
 checkJsonFile(path.join(root, 'package.json'));
 

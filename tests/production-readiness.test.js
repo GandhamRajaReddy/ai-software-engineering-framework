@@ -496,7 +496,8 @@ test('direct provider dispatch reserves durable budget before sending and settle
     const persisted = new MetricsCollector(dir);
     assert.equal(Object.keys(persisted.data.reservations).length, 1);
     await hold;
-    return { content: 'completed', actualBackend: 'direct-llm', usage: { totalTokens: 100 } };
+    return { content: 'completed', actualBackend: 'direct-llm', usageSource: 'provider-reported',
+      usage: { promptTokens: 80, completionTokens: 20, totalTokens: 100 } };
   };
   const call = () => coordinator._dispatchAgentCall({ stage: { index: 4 }, agentId: 'senior_builder', prompt: 'Implement the task.' });
   const first = call();

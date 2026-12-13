@@ -13,6 +13,23 @@ const { sanitizeEnvironment, killProcessTree } = require('./execution-sandbox');
 
 const SUPPORTED_BACKENDS = new Set(['direct-llm', 'claude-code', 'codex', 'mock']);
 
+function responseProvenance(result) {
+  return {
+    provider: result.provider || null,
+    model: result.model || null,
+    usage: result.usage || null,
+    usageSource: result.usageSource || 'unavailable',
+    usageDetails: result.usageDetails || {},
+    accountingSupported: result.accountingSupported !== false,
+    executionProvider: result.executionProvider || null,
+    requestId: result.requestId || null,
+    completionId: result.completionId || null,
+    finishReason: result.finishReason || null,
+    refused: Boolean(result.refused),
+    providerAttempts: result.providerAttempts || []
+  };
+}
+
 class ProviderExecutionManager {
   constructor(options = {}) {
     this.requestedBackend = options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
@@ -27,6 +44,16 @@ class ProviderExecutionManager {
    * Dispatches task to provider with full fallback tracking, health verification, and rate limiting
    */
   async execute(prompt, stage, options = {}) {
+    const assertActive = result => {
+      const signal = [options.signal, options.abortSignal].find(item => item?.aborted);
+      if (signal) {
+        const error = new Error('Provider execution cancelled.', { cause: signal.reason });
+        error.name = signal.reason?.name === 'TimeoutError' ? 'TimeoutError' : 'AbortError';
+        error.providerEvidence = result?.providerEvidence || null;
+        throw error;
+      }
+    };
+    assertActive();
     const fallbackChain = [];
     const targetBackend = options.backend || this.requestedBackend;
     if (!SUPPORTED_BACKENDS.has(targetBackend)) {
@@ -55,6 +82,7 @@ class ProviderExecutionManager {
       if (!health.healthy) {
         result.error = `Provider ${targetBackend} health check failed: ${health.reason || 'unhealthy'}`;
       } else {
+        assertActive();
         result = await this.tryBackend(targetBackend, prompt, stage, options);
         if (result.success) {
           this.providerManager.recordSuccess(targetBackend);
@@ -64,10 +92,13 @@ class ProviderExecutionManager {
       }
     }
 
+    assertActive(result);
+
     fallbackChain.push({
       backend: targetBackend,
       success: result.success,
       error: result.error || null,
+      evidence: result.providerEvidence || null,
       timestamp: new Date().toISOString()
     });
 
@@ -76,19 +107,19 @@ class ProviderExecutionManager {
         content: result.content,
         requestedBackend: targetBackend,
         actualBackend: targetBackend,
-        provider: result.provider || targetBackend,
-        model: result.model || null,
-        usage: result.usage || null,
-        requestId: result.requestId || null,
-        completionId: result.completionId || null,
-        finishReason: result.finishReason || null,
-        refused: Boolean(result.refused),
+        ...responseProvenance({ ...result, provider: result.provider || targetBackend }),
         isMock: targetBackend === 'mock',
         fallbackChain
       };
     }
 
-    if (options.strictProvider) throw new Error(result.error || 'Pinned provider dispatch failed.');
+    if (options.strictProvider || ['cancelled', 'timeout'].includes(result.providerEvidence?.failureKind)) {
+      const error = new Error(result.error || 'Pinned provider dispatch failed.');
+      error.name = result.errorName || 'Error';
+      error.providerEvidence = result.providerEvidence || null;
+      error.providerAttempts = result.providerAttempts || [];
+      throw error;
+    }
 
     // 2. Select next healthy fallback provider
     const candidateFallbacks = [
@@ -102,6 +133,13 @@ class ProviderExecutionManager {
       const fbBucket = this.providerManager.getTokenBucket('direct-llm');
       if (fbBucket.tryConsume(1)) {
         const fallbackResult = await this.tryBackend('direct-llm', prompt, stage, options);
+        assertActive(fallbackResult);
+        if (['cancelled', 'timeout'].includes(fallbackResult.providerEvidence?.failureKind)) {
+          const error = new Error(fallbackResult.error);
+          error.name = fallbackResult.errorName || 'Error';
+          error.providerEvidence = fallbackResult.providerEvidence;
+          throw error;
+        }
         if (fallbackResult.success) {
           this.providerManager.recordSuccess('direct-llm');
         } else if (fallbackResult.error && (fallbackResult.error.includes('429') || fallbackResult.error.includes('rate limit'))) {
@@ -112,6 +150,7 @@ class ProviderExecutionManager {
           backend: 'direct-llm',
           success: fallbackResult.success,
           error: fallbackResult.error || null,
+          evidence: fallbackResult.providerEvidence || null,
           timestamp: new Date().toISOString()
         });
 
@@ -120,9 +159,7 @@ class ProviderExecutionManager {
             content: fallbackResult.content,
             requestedBackend: targetBackend,
             actualBackend: 'direct-llm',
-            provider: fallbackResult.provider || 'direct-llm',
-            model: fallbackResult.model || null,
-            usage: fallbackResult.usage || null,
+            ...responseProvenance({ ...fallbackResult, provider: fallbackResult.provider || 'direct-llm' }),
             isMock: false,
             fallbackChain
           };
@@ -132,6 +169,7 @@ class ProviderExecutionManager {
 
     // 3. Fallback to Mock if permitted by configuration
     if (this.allowMockFallback) {
+      assertActive();
       const mockResult = await this.tryBackend('mock', prompt, stage);
       fallbackChain.push({
         backend: 'mock',
@@ -314,16 +352,11 @@ class ProviderExecutionManager {
       return {
         success: true,
         content,
-        provider: response.provider || 'direct-llm',
-        model: response.model || null,
-        usage: response.usage || null,
-        requestId: response.requestId,
-        completionId: response.completionId,
-        finishReason: response.finishReason,
-        refused: response.refused
+        ...responseProvenance({ ...response, provider: response.provider || 'direct-llm' })
       };
     } catch (e) {
-      return { success: false, error: `Direct LLM client error: ${e.message}` };
+      return { success: false, error: `Direct LLM client error: ${e.message}`, errorName: e.name,
+        providerEvidence: e.providerEvidence || null, providerAttempts: e.providerAttempts || [] };
     }
 
   }

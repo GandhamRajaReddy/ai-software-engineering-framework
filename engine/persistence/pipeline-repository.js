@@ -266,17 +266,22 @@ class PipelineRepository {
       } catch (error) {
         if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
       }
+      const hadSnapshot = Boolean(state);
       let modified = !state;
       if (!state) {
         if (!manifest) throw new Error('Cannot restore the pipeline: the original run manifest is missing.');
         state = this.buildInitialState(manifest.intent);
       }
+      const snapshot = JSON.stringify(state);
       if (manifest) {
-        for (const [key, value] of Object.entries(manifest.intent)) {
-          if (JSON.stringify(state[key]) !== JSON.stringify(value)) {
-            state[key] = value;
-            modified = true;
-          }
+        // A snapshot is only a projection. Replay progress from genesis, including
+        // backwards correction when a complete JSON snapshot claims unrecorded work.
+        const initial = this.buildInitialState(manifest.intent);
+        state = { ...state, ...initial, updatedAt: state.updatedAt,
+          history: Array.isArray(state.history) ? state.history : initial.history };
+        if (!Object.hasOwn(manifest.intent, 'runPolicy')) delete state.runPolicy;
+        for (const key of ['planDigest', 'plannedTasks', 'pendingCandidateRework', 'releaseReference', 'verifiedSourceTreeHash']) {
+          delete state[key];
         }
       }
 
@@ -290,7 +295,7 @@ class PipelineRepository {
 
       for (const ev of events) {
         if ((ev.type.startsWith('STATE_') || ev.type === 'CRASH_RECOVERY') && ev.pipeline_state) {
-          if (ev.pipeline_state === PIPELINE_STATES.REWORK_REQUIRED) {
+          if (ev.type === 'STATE_REWORK_REQUIRED' && state.lifecycleState !== PIPELINE_STATES.REWORK_REQUIRED) {
             replayedReworkCount++;
             if (ev.payload && ev.payload.reworkKind === 'deployment') replayedDeployReworkCount++;
             else replayedVerifyReworkCount++;
@@ -369,6 +374,17 @@ class PipelineRepository {
             modified = true;
           }
         }
+
+        if (ev.type === 'PLAN_RECORDED') {
+          state.planDigest = ev.payload.planDigest;
+          state.plannedTasks = ev.payload.plannedTasks;
+        } else if (ev.type === 'CANDIDATE_REWORK_PENDING') {
+          state.pendingCandidateRework = ev.payload.pending;
+        } else if (ev.type === 'CANDIDATE_REWORK_VERIFIED' && state.pendingCandidateRework?.cycle === ev.payload.cycle) {
+          delete state.pendingCandidateRework;
+        } else if (ev.type === 'PRODUCTION_RELEASE_REFERENCE') {
+          state.releaseReference = ev.payload.reference;
+        }
       }
 
       if (replayedReworkCount > (state.reworkCount || 0)) {
@@ -383,6 +399,9 @@ class PipelineRepository {
         state.verificationReworkCount = replayedVerifyReworkCount;
         modified = true;
       }
+
+      // Replaying valid history need not itself create another recovery record.
+      if (manifest) modified = !hadSnapshot || snapshot !== JSON.stringify(state);
 
       if (modified) {
         this.adapter.writeJsonAtomic(this.stateFile, state);

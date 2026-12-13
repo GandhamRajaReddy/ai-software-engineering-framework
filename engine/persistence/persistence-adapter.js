@@ -1,7 +1,7 @@
 /**
  * Pluggable Durable Persistence Layer & Atomic File Locking
  * Provides:
- * - FileLock: cross-process exclusive O_EXCL locks with stale-lock recovery
+ * - FileLock: cross-process exclusive atomic-link locks with dead-owner recovery
  * - atomicWriteFileSync / atomicWriteJsonSync: fsync-flushed write + rename
  * - PersistenceAdapter (base interface)
  * - JsonFilePersistenceAdapter (zero-dependency durable local backend)
@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID, createHash } = require('node:crypto');
 
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 const PROCESS_LOCK_DEPTHS = new Map();
@@ -17,6 +18,35 @@ const PROCESS_LOCK_DEPTHS = new Map();
 function sleepSync(ms) {
   if (ms <= 0) return;
   Atomics.wait(WAIT_BUF, 0, 0, ms);
+}
+
+function publishLockOwner(filename, owner) {
+  // Publish complete metadata without a window in which an empty owner record
+  // could be mistaken for an abandoned lock. link is exclusive at the target.
+  const temp = `${filename}.tmp.${owner.token}`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+    fs.linkSync(temp, filename);
+  } finally { fs.rmSync(temp, { force: true }); }
+}
+
+function readLockOwner(filename) {
+  const fd = fs.openSync(filename, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const raw = fs.readFileSync(fd, 'utf8');
+    let owner;
+    try { owner = JSON.parse(raw); } catch { /* fail closed below */ }
+    if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0) {
+      throw new Error(`[FileLock] Invalid owner metadata in "${filename}"; explicit recovery is required.`);
+    }
+    return { owner, identity: createHash('sha256').update(`${stat.dev}:${stat.ino}:${raw}`).digest('hex') };
+  } finally { fs.closeSync(fd); }
+}
+
+function lockOwnerIsAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code !== 'ESRCH'; }
 }
 
 class FileLock {
@@ -27,9 +57,14 @@ class FileLock {
   }
 
   acquire() {
-    const curDepth = PROCESS_LOCK_DEPTHS.get(this.lockFilePath) || 0;
-    if (curDepth > 0) {
-      PROCESS_LOCK_DEPTHS.set(this.lockFilePath, curDepth + 1);
+    const held = PROCESS_LOCK_DEPTHS.get(this.lockFilePath);
+    if (held) {
+      let current;
+      try { current = readLockOwner(this.lockFilePath).owner; } catch { /* reject below */ }
+      if (current?.pid !== process.pid || current?.token !== held.token) {
+        throw new Error(`[FileLock] Ownership changed for "${this.lockFilePath}"; reentrant acquisition is fenced.`);
+      }
+      held.depth++;
       return true;
     }
 
@@ -39,37 +74,22 @@ class FileLock {
 
     while (true) {
       try {
-        const fd = fs.openSync(this.lockFilePath, 'wx');
-        try {
-          const meta = JSON.stringify({ pid: process.pid, acquiredAt: Date.now() });
-          fs.writeSync(fd, meta, 0, 'utf8');
-        } finally {
-          fs.closeSync(fd);
-        }
-        PROCESS_LOCK_DEPTHS.set(this.lockFilePath, 1);
+        const token = randomUUID();
+        publishLockOwner(this.lockFilePath, { pid: process.pid, token, acquiredAt: Date.now() });
+        PROCESS_LOCK_DEPTHS.set(this.lockFilePath, { depth: 1, token });
         return true;
       } catch (err) {
         if (err.code !== 'EEXIST') {
           throw err;
         }
 
-        // Reclaim stale lock if previous holder crashed
+        // Age alone cannot authorize removal of another live process's lock.
         try {
-          const stat = fs.statSync(this.lockFilePath);
-          let acquiredAt = stat.mtimeMs;
-          try {
-            const parsed = JSON.parse(fs.readFileSync(this.lockFilePath, 'utf8'));
-            if (parsed && typeof parsed.acquiredAt === 'number') {
-              acquiredAt = parsed.acquiredAt;
-            }
-          } catch (e) { /* incomplete lock metadata */ }
-
-          if ((Date.now() - acquiredAt) > this.staleMs) {
-            fs.rmSync(this.lockFilePath, { force: true });
-            continue;
-          }
-        } catch (statErr) {
-          if (statErr.code === 'ENOENT') continue;
+          const stale = readLockOwner(this.lockFilePath);
+          if (!lockOwnerIsAlive(stale.owner.pid) && this._reclaimDeadOwner(stale)) continue;
+        } catch (error) {
+          if (error.code === 'ENOENT') continue;
+          throw error;
         }
 
         if (Date.now() >= deadline) {
@@ -82,15 +102,65 @@ class FileLock {
     }
   }
 
+  _reclaimDeadOwner(stale) {
+    // Every observer of this exact dead owner follows one gate lineage. A
+    // crashed reaper gets an immutable successor gate, never a delete/recreate
+    // race on its gate. Revalidate the main lock only after owning that lineage.
+    let identity = stale.identity;
+    const gates = [];
+    let retired = false;
+    try {
+      for (let depth = 0; depth < 16; depth++) {
+        const filename = `${this.lockFilePath}.reap-${identity}`;
+        const owner = { pid: process.pid, token: randomUUID(), acquiredAt: Date.now() };
+        try {
+          publishLockOwner(filename, owner);
+          gates.push({ filename, owner });
+          let current;
+          try { current = readLockOwner(this.lockFilePath); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+          if (!current || current.identity !== stale.identity) {
+            retired = true;
+            return false;
+          }
+          if (lockOwnerIsAlive(current.owner.pid)) return false;
+          fs.unlinkSync(this.lockFilePath);
+          retired = true;
+          return true;
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          let prior;
+          try { prior = readLockOwner(filename); }
+          catch (readError) { if (readError.code === 'ENOENT') continue; throw readError; }
+          if (lockOwnerIsAlive(prior.owner.pid)) return false;
+          gates.push({ filename, owner: prior.owner });
+          identity = prior.identity;
+        }
+      }
+      throw new Error('[FileLock] Repeated interrupted lock recovery requires explicit inspection.');
+    } finally {
+      // Retire gates only after this old main-lock identity no longer exists.
+      // Late observers may create a new gate, but its identity check will fail.
+      if (retired) for (const gate of gates.reverse()) {
+        try {
+          const current = readLockOwner(gate.filename).owner;
+          if (current.token === gate.owner.token && current.pid === gate.owner.pid) fs.unlinkSync(gate.filename);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    }
+  }
+
   release() {
-    const curDepth = PROCESS_LOCK_DEPTHS.get(this.lockFilePath) || 0;
-    if (curDepth > 1) {
-      PROCESS_LOCK_DEPTHS.set(this.lockFilePath, curDepth - 1);
+    const held = PROCESS_LOCK_DEPTHS.get(this.lockFilePath);
+    if (!held) return;
+    if (held.depth > 1) {
+      held.depth--;
       return;
     }
     PROCESS_LOCK_DEPTHS.delete(this.lockFilePath);
     try {
-      fs.rmSync(this.lockFilePath, { force: true });
+      const owner = JSON.parse(fs.readFileSync(this.lockFilePath, 'utf8'));
+      if (owner.pid === process.pid && owner.token === held.token) fs.rmSync(this.lockFilePath, { force: true });
     } catch (e) {
       // Best-effort unlock
     }

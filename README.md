@@ -173,6 +173,21 @@ Use `asef deploy recover` after an interrupted release or Docker/controller rest
 
 CI exercises a deterministic provider fixture through generation and acceptance, plus the installed production CLI, independent operator credentials, controller interruption, Docker restart on a disposable CI host, rollback, and shutdown. Live-model reliability and an external production deployment are separate qualification results; passing fixtures do not establish them.
 
+### Qualify one real model-generated product
+
+`asef qualify` runs one explicitly budgeted trial through a SHA-256-pinned, locally installed npm archive. It records the exact provider/model policy, every invocation and uncertain reservation, independent verification, the accepted image, and a separate observation after signed approval. Start with a disposable staging environment and the existing stateless Node profile:
+
+```bash
+asef qualify --config /secure/qualification.json --preflight
+asef qualify --config /secure/qualification.json
+# Independently sign the exported request, submit approval, and resume with the trial's installed CLI.
+asef qualify --config /secure/qualification.json --collect
+```
+
+The command stops for operator approval. Failed trials are retained, and deterministic fixtures cannot produce a live qualification claim. A successful canary is evidence for that problem, model, package, contract and image; it does not establish a success rate for arbitrary products. See the [live qualification runbook](lifecycle/LIVE_MODEL_QUALIFICATION.md) for configuration, budgets, evidence and repeated-trial reporting.
+
+Enforce the release checks on `main` using the [repository governance instructions](lifecycle/GITHUB_GOVERNANCE.md) and versioned ruleset. Committing the ruleset file does not enable the GitHub setting.
+
 ```bash
 node bin/asef.js benchmark --backend mock --suite all
 npm run test:package

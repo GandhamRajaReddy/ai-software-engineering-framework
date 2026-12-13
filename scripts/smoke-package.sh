@@ -14,6 +14,7 @@ asef="$scratch_dir/node_modules/.bin/asef"
 
 "$asef" --help
 "$asef" version
+"$asef" qualify --help
 if "$asef" doctor; then
   printf 'Runner prerequisites are available.\n'
 else

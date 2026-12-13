@@ -16,6 +16,7 @@ const {
   handlePipeline,
   handleSignManifest,
   handleCreate,
+  handleQualify,
   handleDeploy,
   handleBenchmark
 } = require('../cli/index');
@@ -24,6 +25,13 @@ const args = process.argv.slice(2);
 const command = args[0] ? args[0].toLowerCase() : 'help';
 
 switch (command) {
+  case 'qualify':
+    handleQualify(args.slice(1)).catch(err => {
+      console.error(err.message || err);
+      process.exitCode = 1;
+    });
+    break;
+
   case 'create':
   case 'build':
     handleCreate(args.slice(1)).catch(err => {
