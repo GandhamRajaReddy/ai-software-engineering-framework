@@ -67,20 +67,22 @@ test('fenced task updates cannot overwrite a renewal with a stale task snapshot'
   assert.equal(saved.fenceToken, first.fenceToken);
 });
 
-test('healthy tasks remain owned for several TTLs and complete under the original fence', { timeout: 10000 }, async t => {
+test('healthy tasks remain owned for several TTLs and complete under the original fence', { timeout: 15000 }, async t => {
   const directory = workspace(t);
   const repository = new TaskRepository(directory);
   const pool = new WorkerPool({ taskRepository: repository, concurrencyLimit: 1 });
   const runner = new TaskRunner({ taskRepository: repository, maxRetries: 0 });
-  const task = { id: 'LONG', targetFiles: [], lease_ttl_ms: 450 };
+  // Real filesystem commits on Windows can consume a subsecond lease. Keep
+  // enough I/O headroom while still running for more than three whole TTLs.
+  const task = { id: 'LONG', targetFiles: [], lease_ttl_ms: 1500 };
   let originalExpiry;
   const result = await pool.executeBatch([task], (item, workerId, leaseCtx) => {
     originalExpiry = leaseCtx.lease.expiresAtMs;
     return runner.runTask(item, async () => {
-      await delay(1500);
+      await delay(5000);
       const fresh = new TaskRepository(directory);
       assert.equal(fresh.verifyLease(item.id, workerId, leaseCtx.fenceToken).valid, true);
-      assert.ok(fresh.getTask(item.id).lease.expiresAtMs > originalExpiry);
+      assert.ok(fresh.getTask(item.id).lease.expiresAtMs > originalExpiry + 2 * task.lease_ttl_ms);
       assert.equal(fresh.claimLease(item.id, 'contender', 1000).acquired, false);
       return { success: true, collectedFiles: [] };
     }, { workerId, fenceToken: leaseCtx.fenceToken, abortSignal: leaseCtx.signal,
