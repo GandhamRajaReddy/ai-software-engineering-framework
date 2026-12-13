@@ -58,6 +58,49 @@ authority and uncertain verification block execution or release.
 - [Operator-managed supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md)
 - [Pinned-package live-model qualification, protocol v3](lifecycle/LIVE_MODEL_QUALIFICATION.md)
 
+## IDE-hosted mode: Antigravity, Codex, and Claude Code
+
+ASEF can use the model session already authenticated by your IDE. The IDE supplies inference; ASEF remains the control plane. No separate OpenAI/Anthropic/Gemini API key or provider selection is needed for this mode.
+
+### One-time workspace setup
+
+1. Clone this framework and ensure Node.js 22+ and Docker with Linux-container support are installed.
+2. Keep the ASEF checkout at a stable local path. From that checkout, initialize your existing product repository:
+
+    node /path/to/ai-software-engineering-framework/bin/asef.js init /path/to/your-product --ide all
+
+3. Pull the pinned offline verification image once (the initializer writes its digest into the generated MCP configuration):
+
+    docker pull node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+
+4. Open the product directory in Antigravity, Codex, or Claude Code. Trust the workspace/MCP server when prompted and reload the IDE so its local ASEF MCP server starts.
+
+The initializer adds/merges the IDE-specific files without replacing other MCP servers:
+- Antigravity: .agents/mcp_config.json, GEMINI.md, and AGENTS.md
+- Codex: .codex/config.toml and AGENTS.md
+- Claude Code: .mcp.json and CLAUDE.md
+
+Generated MCP commands contain absolute local paths to the ASEF checkout and product workspace. Keep the checkout at that path or rerun init after moving it. Review the generated files before committing them to a shared repository.
+
+### Daily use
+
+Open the product workspace and give the IDE agent one normal request, for example: “Build a responsive appointment booking website for a small clinic. Include the user flows, accessibility requirements, tests, and deployment constraints.”
+
+The agent reads AI_ENTRYPOINT.md and starts asef_start_project. ASEF then issues specialist work through asef_next_assignment; the IDE model completes each task and submits artifacts through asef_submit_result. ASEF continues the lifecycle, runs its independent verifier, and returns the final state through asef_get_status. The agent must not bypass the task contract by directly writing implementation files.
+
+Available MCP operations are asef_start_project, asef_next_assignment, asef_submit_result, asef_get_status, asef_pause_project, and asef_resume_project. A paused or interrupted run remains in .asef/ and can be resumed after the host reconnects.
+
+### Honest qualification limits
+
+- The IDE-hosted adapter uses the existing IDE account/session; it does not spawn claude -p, codex exec, or call a direct provider API.
+- Provider billing and exact token counts are not exposed through this adapter. ASEF records character-based token estimates and enforces the estimated token, retry, rework, and wall-clock limits; it cannot enforce an exact provider USD cap in this mode.
+- The independent runner supports pinned Node.js images and offline node --test / node --check execution. Its npm test input is only a bounded alias for Node's built-in test runner; ASEF does not execute arbitrary npm scripts, install packages, or resolve frontend/database dependencies.
+- The qualified production release profile remains node-http-single-host-v1. This MCP workflow allows local/none or staging targets; production still requires a structured capability contract, independent budget witness, actual staging host, and separate operator approval. A successful IDE model response is never a production verification result.
+
+See the IDE-hosted execution runbook at lifecycle/IDE_HOSTED_EXECUTION.md for the protocol, recovery, and troubleshooting details.
+
+---
+
 ## 🔄 The 6-Stage Lifecycle & Release Gate
 
 ```mermaid
