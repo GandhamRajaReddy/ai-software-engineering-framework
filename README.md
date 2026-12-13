@@ -119,26 +119,43 @@ flowchart TD
 
 ---
 
-## ⚡ Quick Start
+## ⚡ Quick Start — IDE-hosted model mode
 
-### 1. Install or Scaffold in Any Project
+Use the model session already signed in to Antigravity, Codex or Claude Code. This mode does not ask you to configure a separate LLM API key.
+
+### 1. Clone ASEF and install its runtime prerequisites
 ```bash
-# Clone or install the CLI tool
 git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.git
 cd ai-software-engineering-framework
 npm ci
-npm test
 ```
 
-### 2. Scaffold into an Existing Project
+Configure the pinned isolated verification image in the environment inherited by the IDE, then pull it:
 ```bash
-node bin/asef.js init ./my-project
+export ASEF_RUNNER_IMAGE=node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+docker pull "$ASEF_RUNNER_IMAGE"
 ```
 
-### 3. Let Your AI Agent Run It
-Paste this prompt into **Claude Code**, **Cursor**, **Antigravity**, or **Windsurf**:
-> *"Read `AI_ENTRYPOINT.md` and initialize the lifecycle for: Build a privacy-first URL shortener with analytics and custom domains."*
+### 2. Connect the application workspace
 
+Run from the ASEF checkout; use the actual path to the product repository:
+```bash
+node bin/asef.js connect /absolute/path/to/my-application
+```
+
+This generates native Antigravity, Codex and Claude MCP configuration and project instructions. It preserves existing instruction files and ignores the machine-local absolute-path MCP configuration. Re-run it after moving the ASEF checkout or product workspace.
+
+### 3. Open the application repository in your IDE
+
+Reload the workspace and approve/trust the project-scoped MCP server. Give the IDE agent your normal product brief, for example:
+
+> Build a privacy-first URL shortener with analytics and custom domains. Define the user journeys, implement the application, add tests and security checks, fix failures, and prepare the verified release.
+
+The agent should call `asef_start_project`, pull assignments with `asef_next_work`, submit each assigned artifact through `asef_submit_work`, and continue until ASEF reports a terminal state. ASEF, not the model response, decides whether verification passed.
+
+See [IDE-hosted orchestration](lifecycle/IDE_HOSTED_ORCHESTRATION.md) for host setup, approvals, recovery and current limitations.
+
+**Important:** the default target is `none` (verified workspace, not a live deployment). The currently qualified production profile remains `node-http-single-host-v1`; an arbitrary Next.js/PostgreSQL or cloud application is not automatically production-qualified. IDE account billing is external to ASEF unless the host supplies verifiable usage telemetry.
 ---
 
 ## Orchestration Engine
