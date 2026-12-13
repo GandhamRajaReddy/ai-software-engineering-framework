@@ -114,11 +114,11 @@ function configureIdeHost(projectDir, frameworkRoot, requestedIde = 'all', optio
   const resolvedProject = fs.realpathSync(projectDir);
   const resolvedFramework = fs.realpathSync(frameworkRoot);
   const requested = String(requestedIde || 'all').toLowerCase();
-  const hosts = requested === 'all' || requested === 'auto'
+  const hosts = requested === 'all'
     ? ['antigravity', 'codex', 'claude']
     : [requested];
   if (!hosts.every(host => IDE_HOSTS.has(host))) {
-    throw new Error('Unsupported IDE host. Choose all, auto, antigravity, codex, or claude.');
+    throw new Error('Unsupported IDE host. Choose all, antigravity, codex, or claude.');
   }
   const serverPath = path.join(resolvedFramework, 'bin', 'asef-mcp.js');
   if (!fs.existsSync(serverPath)) throw new Error('ASEF MCP server is missing from the framework installation: ' + serverPath);
