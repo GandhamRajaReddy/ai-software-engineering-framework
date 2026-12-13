@@ -25,6 +25,13 @@ const args = process.argv.slice(2);
 const command = args[0] ? args[0].toLowerCase() : 'help';
 
 switch (command) {
+  case 'editor':
+    require('../engine/editor/cli').handleEditor(args.slice(1)).catch(err => {
+      console.error(err.message || err);
+      process.exitCode = 1;
+    });
+    break;
+
   case 'supervise':
     require('../engine/operations/release-supervisor').handleSupervise(args.slice(1)).catch(err => {
       console.error(err.message || err);
@@ -79,7 +86,8 @@ switch (command) {
     break;
 
   case 'init':
-    handleInit(args[1]);
+    try { handleInit(args.slice(1)); }
+    catch (error) { console.error(error.message || error); process.exitCode = 1; }
     break;
 
   case 'evaluate-stack':

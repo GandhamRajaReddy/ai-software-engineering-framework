@@ -1,151 +1,119 @@
 # AI Software Engineering Framework (ASEF)
 
-<div align="center">
+**Open your product in a coding editor, give its agent `AI_ENTRYPOINT.md` and a problem statement, and use ASEF to organize the work from requirements to implementation, verification, and deployment handoff.**
 
-```
-   █████╗ ███████╗███████╗███████╗
-  ██╔══██╗██╔════╝██╔════╝██╔════╝
-  ███████║███████╗█████╗  █████╗  
-  ██╔══██║╚════██║██╔══╝  ██╔══╝  
-  ██║  ██║███████║███████╗██║     
-  ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝     
-  AI SOFTWARE ENGINEERING FRAMEWORK
-```
-
-**An orchestration framework that connects problem statements, specialist skills, executable verification, and explicitly supported production release profiles.**
-
-<br/>
-
-[![Version](https://img.shields.io/badge/version-1.0.0-blueviolet.svg?style=for-the-badge&logo=rocket)](.)
-[![License](https://img.shields.io/badge/license-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![CI](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml)
 [![Package qualification](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml)
 
-[![Agent Compatibility](https://img.shields.io/badge/compatible%20with-Claude%20Code%20%7C%20Cursor%20%7C%20Antigravity%20%7C%20Windsurf-blue.svg?style=for-the-badge)](.)
-[![Author](https://img.shields.io/badge/author-Gandham%20Raja%20Reddy-ff6b6b.svg?style=for-the-badge)](https://github.com/GandhamRajaReddy)
+ASEF connects lifecycle guidance, specialist skills, templates, task dependencies, and verification records. Its editor workflow uses your existing Codex, Claude Code, or Antigravity agent. Its separate standalone controller provides a more narrowly qualified execution and production-release path.
 
-</div>
+No framework can guarantee zero bugs or turn every possible statement into a production-ready system. ASEF should build and verify the supported scope, retain failures, and report missing requirements or capabilities honestly.
 
----
+## Start in your website project
 
-## 🎯 The Core Philosophy: Evidence Over Speculation
+Use Node.js 22 or newer and a coding session with filesystem and terminal access.
 
-> **The Fundamental Engineering Constraint:**  
-> *No framework can guarantee zero bugs or reliably implement every possible problem statement. Release claims require executable evidence for a declared supported profile, with failures blocked or returned for bounded rework.*
->
-> We replace vibes with **evidence-based implementation**, **explicit assumptions**, **executable tests**, **independent security audits**, and **non-negotiable release gates**.  
-> **An unverified feature is NEVER reported as complete.**
+1. Open the folder containing the website you want to build or change. It can be an empty product folder or an existing application.
+2. Clone ASEF alongside it, or reuse an existing reviewed checkout.
+3. Initialize editor mode from the product folder:
 
----
+```bash
+git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.git ../ai-software-engineering-framework
+node ../ai-software-engineering-framework/bin/asef.js init . --editor
+```
 
-## Qualification boundary
+4. Attach or mention the generated root **`AI_ENTRYPOINT.md`** in Codex, Claude Code, or Antigravity and provide your problem statement:
 
-The supported production release profile is `node-http-single-host-v1`: a stateless
-Node.js service using built-in modules on one trusted Linux Docker host. The
-skills and template catalog contains broader guidance; it does not qualify every
-cataloged stack for deployment. Real-provider generation quality and an externally
-operated staging/production host still require retained qualification evidence.
+> Read AI_ENTRYPOINT.md and use ASEF editor mode to build this website in the current workspace: [your users, features, content, design direction, constraints, and hosting target]. Inspect existing code and preserve unrelated work. Select the relevant skills, implement the agreed features, run the build, functional, browser, accessibility, and security checks, and prepare deployment. Continue through the lifecycle and report real blockers and actual deployment status.
 
-The normal production workflow requires an operator-reviewed capability contract,
-independently checkpointed execution budgets, isolated verification, exact-image
-HTTP acceptance and a separate Ed25519 operator approval. Unknown scope, missing
-authority and uncertain verification block execution or release.
+The agent can perform initialization itself when you attach the checkout's entry point and the target project is clear. It must identify the product and framework roots first. If you opened ASEF itself, identify a separate product target; do not build the website over the framework's source.
 
-- [Production contract and migration](lifecycle/06_DEPLOYMENT.md)
+**No additional ASEF model API key is needed for editor mode.** The native editor agent does the generation using your existing session. Application integrations and hosting still need their own configuration/access where required.
+
+[Complete editor workflow and command reference](lifecycle/EDITOR_WORKFLOW.md)
+
+## What gets installed
+
+| Product path | Purpose |
+| --- | --- |
+| `AI_ENTRYPOINT.md` | Project entry point pointing to the pinned ASEF snapshot. |
+| `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` | Small project instruction bridges. Existing instructions are preserved; conflicts are reported. |
+| `.asef/framework/` | Pinned framework tools, lifecycle, contracts, skills, and resources. |
+| `.asef/editor/` | Separate editor workflow state, checkpoints, task handoffs, and command observations. |
+| `.asef/editor/artifacts/` | The product's requirements, architecture/design, plan, verification, deployment, and delivery documents. |
+
+The initializer does not replace the application's source, package manifest, Git history, or controller authority. Repeated installation is checked rather than silently overwriting a modified snapshot. Legacy `asef init <target>` remains a separate scaffolding operation; use `--editor` for this workflow.
+
+## How the editor orchestrates a build
+
+The native agent performs the work; the CLI reports and validates progress. It does not start a hidden second model session.
+
+| Stage | Outcome |
+| --- | --- |
+| Problem | Original objective, existing-project inventory, constraints, assumptions, and missing inputs. |
+| Requirements | Stable requirement IDs, user journeys, acceptance cases, and measurable expectations. |
+| Architecture and design | Stack decisions, component/data boundaries, visual direction, responsive layouts, and accessibility. |
+| Plan | Dependency-ordered tasks with files, checks, requirement mappings, and selected skill IDs. |
+| Implementation | Working product changes, meaningful tests, and recorded task completion. |
+| Verification | Actual build, functional, browser, accessibility, and security checks tied to the source and requirements. |
+| Deployment preparation | Build output, configuration, target prerequisites, deployment/recovery instructions, and real access blockers. |
+| Delivery | Product paths, reproducible commands, evidence references, observed deployment status, and limitations. |
+
+The agent obtains current-stage context, reads the selected skills, executes ready tasks, records results, and continues. Failed checks return to bounded repair. A conversation interruption can resume from persisted artifacts and the actual working tree.
+
+From the product root:
+
+```bash
+# Save the original problem in problem.md first.
+node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md
+node .asef/framework/bin/asef.js editor context --dir .
+
+# Resume an existing editor workflow.
+node .asef/framework/bin/asef.js editor status --dir .
+node .asef/framework/bin/asef.js editor context --dir .
+```
+
+Use the [editor guide](lifecycle/EDITOR_WORKFLOW.md) for task schemas, `checkpoint`, `reopen`, and `check --host-observation`. Do not use `asef create` or `pipeline resume` to drive the native editor workflow.
+
+### Website quality is part of the work
+
+A website needs working routes, navigation, forms, useful loading/empty/error states, responsive layouts, keyboard access, and actual integration behavior where specified. The agent should exercise those behaviors in a real browser and create repeatable checks. It should prepare appropriate security checks for the product and its dependencies.
+
+All five editor check categories—build, test, browser, accessibility, and security—must have fresh passing observations before the verification stage advances. Missing tools or a failing required check remain blockers. A command label does not prove semantic coverage: the agent and reviewer must inspect what the command actually tests. A decorative form, a screenshot, or framework tests alone cannot establish that the generated website satisfies its requirements.
+
+Editor observations run on the explicitly acknowledged host. They are not independent, isolated, or controller-authenticated release evidence. An editor can build a React, Next.js, static, or database-backed product with suitable tools, but those products do not automatically inherit ASEF's separate production-profile qualification.
+
+## Choose the execution mode explicitly
+
+| | Editor workflow | Standalone controller |
+| --- | --- | --- |
+| Generation | Native coding editor agent | ASEF's configured model-provider adapter |
+| Start | Attach `AI_ENTRYPOINT.md`; `init --editor`, then `editor start` | `asef create` in a fresh workspace |
+| Resume | `editor status` and `editor context` | `pipeline resume` |
+| Skills | Current-stage/task bundle read by the editor agent | Required skill bundle attached to controller execution |
+| State and observations | `.asef/editor`; explicit host observations | Controller-owned lifecycle, budget, task, test, and release authority |
+| Production claim | Requires actual target qualification and release evidence; editor completion alone is insufficient | Only the explicitly supported profile, exact artifact acceptance, and authenticated approval |
+
+For editor use, the product's platform bridges make the entry point discoverable. Current conventions include Codex `AGENTS.md`, Claude's `CLAUDE.md` imports, and Antigravity `AGENTS.md`/`GEMINI.md` plus `.agents/` customizations. If automatic loading is unavailable, explicitly attach the entry point. CLI tests do not establish that a particular vendor editor has completed a live website build; retain real editor trials separately. See the [platform references and limits](lifecycle/EDITOR_WORKFLOW.md#platform-integration-and-qualification-scope).
+
+## Standalone production qualification boundary
+
+The supported release-controller profile is **`node-http-single-host-v1`**: a stateless Node.js HTTP service using built-in modules on one trusted Linux Docker host. The broader skill catalog is engineering guidance, not qualification for every stack.
+
+The production controller requires an operator-reviewed capability contract, independently checkpointed execution budgets, isolated verification, acceptance against the exact immutable image, and a separate Ed25519 operator approval. Unknown scope, missing authority, stale evidence, and uncertain outcomes block execution or release.
+
+Database-backed generated products, package installation inside the supported runtime, runtime-secret injection, outbound API dependencies, and distributed scheduling remain outside this profile. Ingress/TLS and host operations need their own configuration and evidence. Live-model reliability and externally operated staging/production are separate qualification results.
+
+- [Production contract, approval, deployment, and migration](lifecycle/06_DEPLOYMENT.md)
 - [Structured capability admission](lifecycle/PRODUCTION_CAPABILITY_ADMISSION.md)
-- [Independent budget witness](lifecycle/EXTERNAL_BUDGET_CHECKPOINT.md)
+- [Independent execution-budget witness](lifecycle/EXTERNAL_BUDGET_CHECKPOINT.md)
 - [Executable CLI requirement traceability](lifecycle/EXECUTABLE_REQUIREMENT_TRACEABILITY.md)
-- [Operator-managed supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md)
-- [Pinned-package live-model qualification, protocol v3](lifecycle/LIVE_MODEL_QUALIFICATION.md)
+- [Release supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md)
+- [Standalone orchestration engine](lifecycle/ORCHESTRATION_ENGINE.md)
 
-## 🔄 The 6-Stage Lifecycle & Release Gate
+### Standalone simulation
 
-```mermaid
-flowchart TD
-    IN(["Input: Problem Statement\n(Business requirements, constraints, users, and expected outcomes)"]) --> S1
-    
-    subgraph S1 ["01 Requirements"]
-        R1["Functional & Non-Functional Analysis"]
-        R2["Requirements Traceability Matrix (REQ-001..N)"]
-    end
-    
-    S1 --> S2
-    
-    subgraph S2 ["02 Architecture"]
-        A1["Evidence-Based Technology Selection"]
-        A2["C4 Architecture & Relational Data Models"]
-    end
-    
-    S2 --> S3
-    
-    subgraph S3 ["03 Planning"]
-        P1["Milestones & Sequenced Dependency Graph"]
-        P2["Atomic Tasks (<=50 lines) & Assumptions Ledger"]
-    end
-    
-    S3 --> S4
-    
-    subgraph S4 ["04 Implementation"]
-        I1["Senior Builder Ethos (Ponytail & Karpathy)"]
-        I2["Test-Driven Development (Red-Green-Refactor)"]
-        I3["Full Output Enforcement (Zero Truncation)"]
-    end
-    
-    S4 --> S5
-    
-    subgraph S5 ["05 Verification"]
-        V1["The Iron Law: Fresh Test Output (Exit 0)"]
-        V2["Static security checks and independent audit"]
-        V3["Filesystem & Symbol Grounding Check"]
-    end
-    
-    S5 --> S6
-    
-    subgraph S6 ["06 Deployment"]
-        D1["Multi-Stage Non-Root Dockerization"]
-        D2["Automated CI/CD Workflows & Health Probes"]
-        D3["Strict Boot-Time Environment Validation"]
-    end
-    
-    S6 --> RG
-    
-    subgraph RG ["Production release authority"]
-        G1["Independent acceptance of the immutable image"]
-        G2["Operator signature, controlled cutover, and recovery"]
-    end
-    
-    RG --> OUT(["🚀 Shipped to Production / Staging"])
-```
-
----
-
-## ⚡ Quick Start
-
-### 1. Install or Scaffold in Any Project
-```bash
-# Clone or install the CLI tool
-git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.git
-cd ai-software-engineering-framework
-npm ci
-npm test
-```
-
-### 2. Scaffold into an Existing Project
-```bash
-node bin/asef.js init ./my-project
-```
-
-### 3. Let Your AI Agent Run It
-Paste this prompt into **Claude Code**, **Cursor**, **Antigravity**, or **Windsurf**:
-> *"Read `AI_ENTRYPOINT.md` and initialize the lifecycle for: Build a privacy-first URL shortener with analytics and custom domains."*
-
----
-
-## Orchestration Engine
-
-ASEF connects problem intake, requirements, architecture, a dependency-ordered task plan, specialist prompts, artifact writes, and verification. Use a new workspace for each run.
-
-A reproducible simulation exercises the same isolated Node verification path without model-provider credentials.
+With Docker and the trusted runner image available, a simulation exercises the separate controller without provider credentials:
 
 ```bash
 export ASEF_RUNNER_IMAGE=node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
@@ -154,246 +122,66 @@ node bin/asef.js create --dir ./simulation-workspace --backend mock --target non
   --problem "Build a minimal Node.js HTTP JSON API with health checks"
 ```
 
-For model-backed generation, configure the [pinned provider, model, and estimated rates](lifecycle/06_DEPLOYMENT.md#single-host-production-release) and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
+Mock results remain quarantined and cannot authorize production. Configure the real provider, reviewed contract, witness, operator identity, and isolated runner according to the production runbook before using the controller for a live trial.
 
-`--target none` produces a workspace for inspection and verification. The `node-http-single-host-v1` production profile uses an operator-owned [release contract](lifecycle/06_DEPLOYMENT.md#single-host-production-release), an immutable Docker image, independent HTTP acceptance, and an approval scoped to the image and environment. The benchmark runs trusted fixtures. Distributed PostgreSQL task coordination and other production profiles remain outside this release boundary.
+### Qualify a real model-generated product
 
-### Complete production workflow
-
-The supported production profile is stateless Node HTTP using built-in modules on one Linux Docker host. Database-backed generated products, package installation, runtime secret injection, external API calls, ingress/TLS, and distributed scheduling require additional profiles. Provider transport remains outside the isolated product runtime.
-
-Configure the controller, operator-owned acceptance contract, independent operator public key, pinned runner image, and provider credentials using the [production runbook](lifecycle/06_DEPLOYMENT.md#single-host-production-release). Then use the following workflow with a fresh product directory matching that contract:
-
-```bash
-asef create --dir /srv/products/hello-api --backend direct-llm --target production \
-  --problem "Build a stateless Node HTTP greeting API without a database"
-
-# Use the approval ID printed after immutable-image acceptance succeeds.
-export ASEF_APPROVAL_TRANSFER_DIR=/secure/approval-transfer
-mkdir -p -m 700 "$ASEF_APPROVAL_TRANSFER_DIR"
-asef deploy approval-request --dir /srv/products/hello-api \
-  --approval-id APR-... > "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json"
-
-# Run on the operator's machine, using their private credential outside controller/product directories.
-asef deploy sign-approval --request "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json" \
-  --private-key /secure/operator/alice.pem --approver alice > "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
-
-# Transfer only the signed token back to the controller.
-asef deploy approve --dir /srv/products/hello-api --approval-id APR-... \
-  --approver alice --token-file "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
-asef pipeline resume --dir /srv/products/hello-api
-asef deploy status --dir /srv/products/hello-api
-```
-
-Keep the transfer directory outside both the product workspace and controller directory. Creating request or token files inside the product changes the qualified source hash. Review the public request before signing and transfer only the request/token between the controller and operator machines.
-
-Generation receives the approved requirement meanings, runtime file allowlist, and exact acceptance cases. Required skills and their dependency digests are attached to task execution; provider calls reserve budget durably. Failed candidate cases feed a bounded, persisted rework loop. Approval, configuration, and recovery failures block promotion instead of becoming prompts to change the product. The production controller requires the operator's Ed25519 signature for the exact image, contract, and environment; a supplied operator name or controller HMAC alone cannot approve it.
-
-Use `asef deploy recover` after an interrupted release or Docker/controller restart, `deploy rollback` to restore the retained approved image, and `deploy stop` for confirmed cleanup. Recovery uses authenticated state and preserves a pending stop intent. See the runbook before migrating an older controller or changing operator trust configuration.
-
-CI exercises a deterministic provider fixture through generation and acceptance, plus the installed production CLI, independent operator credentials, controller interruption, Docker restart on a disposable CI host, rollback, and shutdown. Live-model reliability and an external production deployment are separate qualification results; passing fixtures do not establish them.
-
-### Qualify one real model-generated product
-
-`asef qualify` runs one explicitly budgeted trial through a SHA-256-pinned, locally installed npm archive. It records the exact provider/model policy, every invocation and uncertain reservation, independent verification, the accepted image, and a separate observation after signed approval. Start with a disposable staging environment and the existing stateless Node profile:
+`asef qualify` uses an exact SHA-256-pinned package and budgeted configuration. It retains provider/model identity, usage, attempts, failures, acceptance, and release observations. The candidate stops at the independent operator approval boundary.
 
 ```bash
 asef qualify --config /secure/qualification.json --preflight
 asef qualify --config /secure/qualification.json
-# Independently sign the exported request, submit approval, and resume with the trial's installed CLI.
+# Independently review/sign, submit approval, and resume with the trial's installed CLI.
 asef qualify --config /secure/qualification.json --collect
 ```
 
-The command stops for operator approval. Failed trials are retained, and deterministic fixtures cannot produce a live qualification claim. A successful canary is evidence for that problem, model, package, contract and image; it does not establish a success rate for arbitrary products. See the [live qualification runbook](lifecycle/LIVE_MODEL_QUALIFICATION.md) for configuration, budgets, evidence and repeated-trial reporting.
+Follow [LIVE_MODEL_QUALIFICATION.md](lifecycle/LIVE_MODEL_QUALIFICATION.md). A deterministic fixture or one successful trial does not establish reliability across arbitrary products. Publish failed and blocked trials as well as successful ones.
 
-Enforce the release checks on `main` using the [repository governance instructions](lifecycle/GITHUB_GOVERNANCE.md) and versioned ruleset. Committing the ruleset file does not enable the GitHub setting.
+## Existing skills and resources
+
+The [skill catalog](skills/) includes frontend design, responsive/UI guidance, browser testing, backend architecture, API contracts, security, databases, migrations, observability, reliability, and stack-specific engineering. The registry resolves requested skills and dependencies and screens required bundles before use. The agent should select the relevant bundle for the product and task, then read the actual instructions.
+
+Useful starting areas:
+
+- Frontend and interaction: [frontend design](skills/frontend-design/SKILL.md), [design taste](skills/design-taste-frontend/SKILL.md), [web design guidelines](skills/web-design-guidelines/SKILL.md).
+- Product verification: [webapp testing](skills/webapp-testing/SKILL.md), [verification before completion](skills/verification-before-completion/SKILL.md), [API contract testing](skills/api-contract-testing/SKILL.md).
+- Backend and data: [backend architecture](skills/backend-architecture/SKILL.md), [database engineering](skills/database-engineering/SKILL.md), [backend security](skills/backend-security/SKILL.md), and the stack-specific skill folders.
+- Optional integrations: [tool integration guides](resources/tool_integrations/), [senior development tools](resources/senior_dev_tools/), [public API catalog](resources/public_apis/), and [model-provider resources](resources/free_llm_apis/).
+
+Inspect current upstream documentation, licenses, access requirements, and the local script before using an optional integration. A resource listing does not provision credentials, install a service, or grant permission to contact it.
+
+The bundled `scan-skill` scanner performs configured local pattern checks. It complements dependency, application, browser, and runtime security testing; it does not establish the absence of every vulnerability.
+
+## Develop or verify ASEF itself
+
+Run these from the framework checkout, not as substitutes for the generated product's tests:
 
 ```bash
-node bin/asef.js benchmark --backend mock --suite all
+npm ci
+npm run lint
+npm test
 npm run test:package
+```
+
+Docker-qualified checks require the documented runner/runtime prerequisites:
+
+```bash
 npm run test:isolation
 npm run test:production
 ```
 
-See the [orchestration engine documentation](lifecycle/ORCHESTRATION_ENGINE.md) for the controller and task model.
+See the [verification report](05_verification_report.md), required [CI workflow](.github/workflows/ci.yml), and [package qualification](.github/workflows/release-gate.yml). Repository governance is documented in [GITHUB_GOVERNANCE.md](lifecycle/GITHUB_GOVERNANCE.md); a committed ruleset file does not by itself activate the GitHub setting.
 
----
+## Repository map
 
-## 🧠 Evidence-Based Technology Selection Engine
+| Path | Responsibility |
+| --- | --- |
+| `AI_ENTRYPOINT.md` | Resolve the product/framework roots and start the appropriate workflow. |
+| `bin/`, `cli/`, `engine/` | CLI, editor coordination, standalone control plane, and release runtime. |
+| `lifecycle/`, `contracts/` | Procedures, schemas, and handoff templates. |
+| `agents/`, `skills/` | Engineering roles and selectively loaded reusable guidance. |
+| `resources/` | Optional integration and tool references. |
+| `operations/` | Explicitly installed operational supervision examples. |
+| `tests/`, `benchmarks/`, `examples/` | Framework tests, controlled benchmarks, and reference applications. |
 
-This is **not a monolithic application**. It does not force every project into React, MERN, or any single stack.
-
-When a user suggests a stack (e.g. *"Use MERN stack"*), the framework runs an objective multi-criteria evaluation analyzing **ACID transaction guarantees**, **SEO / SSR performance**, **end-to-end type safety**, **concurrency (RPS)**, and **developer velocity**:
-
-```bash
-node bin/asef.js evaluate-stack --proposed mern --acid true --seo true --rps 2000
-```
-
-### Output Trade-Off Matrix:
-```markdown
-# Architecture & Technology Selection Record
-> Status: OVERRIDDEN / OPTIMIZED (Alternative Stack Recommended)
-
-| Rank | Architecture / Stack | Score | Key Rationale |
-|:----:|:---------------------|:-----:|:--------------|
-| #1 | Modern TypeScript (Next.js, PostgreSQL, Drizzle, Tailwind) | 76/100 | Relational ACID foreign keys & Server-Side SEO |
-| #2 | Python High-Performance (FastAPI, PostgreSQL, Redis) | 70/100 | Async I/O, OpenAPI docs, and native AI integration |
-| #3 | Python Batteries-Included (Django 5, DRF, PostgreSQL, Celery) | 68/100 | Admin dashboard, ORM security defaults, background jobs |
-| #4 | Go High-Throughput (Go Gin, PostgreSQL, Redis) | 69/100 | Sub-millisecond p99 latency & <20MB RAM footprint |
-| #5 | Java Enterprise (Spring Boot 3, Spring Data JPA, Docker) | 65/100 | Enterprise dependency injection & Virtual Threads |
-| #6 | MERN Stack (MongoDB, Express, React SPA, Node.js) | 41/100 | Document modeling and client-side rendering trade-offs |
-```
-
----
-
-## 🏗️ Stack-Neutral Backend Engineering Skill Family
-
-Our framework is strictly **stack-neutral** and does not assume every backend uses Node.js or Express. It includes a comprehensive, independently selectable suite of **18 backend skills** organized across four engineering pillars:
-
-```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │                   BACKEND ENGINEERING SKILL FAMILY                     │
- ├────────────────────────────────┬───────────────────────────────────────┤
- │ 1. Backend Architecture        │ 2. Stack-Specific Implementation      │
- │ • backend-architecture (Clean) │ • fastapi-engineering (Python)        │
- │ • api-design-principles (REST) │ • django-drf-engineering (Python)     │
- │ • microservices-engineering    │ • golang-backend-engineering (Go)     │
- │ • distributed-systems-         │ • springboot-engineering (Java)       │
- │   reliability (Sagas, Outbox)  │ • nodejs-backend-engineering (Node/TS)│
- ├────────────────────────────────┼───────────────────────────────────────┤
- │ 3. Data Engineering            │ 4. Backend Quality & Infrastructure   │
- │ • database-engineering         │ • backend-security (OWASP Top 10)     │
- │   (PostgreSQL, MySQL, MongoDB) │ • backend-testing (TDD, Rollbacks)    │
- │ • database-migrations          │ • api-contract-testing (Pact, OpenAPI)│
- │ • caching-performance (Redis)  │ • backend-performance-engineering     │
- │                                │ • async-background-processing (Queues)│
- │                                │ • backend-observability (OpenTelemetry│
- └────────────────────────────────┴───────────────────────────────────────┘
-```
-
-When a stack is chosen or evaluated, the Orchestration Engine dynamically loads the exact stack-specific backend skill content and transitive dependencies via the built-in **Skill Registry**, preventing generic Express guidance from being fed into a FastAPI or Go project.
-
----
-
-## 🔒 Hardened Orchestration Runtime & Evidence Integrity
-
-To prevent path traversal, code injection, and counterfeit claims, the orchestration runtime enforces 5 critical security and evidence layers:
-
-1. **Artifact Integrity Manager (`cli/artifact-integrity-manager.js`):** Enforces strict project root containment. Blocks path traversal (`../../`), writes to protected paths (`.git/`, `.env*`, `node_modules/`, `bin/`), and prevents execution of dangerous extensions (`.exe`, `.bat`, `.ps1`). Computes SHA-256 for all writes.
-2. **Execution Sandbox (`cli/execution-sandbox.js`):** Subprocesses execute shell-free (`shell: false`) with strict binary allowlisting (`npm`, `git`, `python`, `node`, `pytest`, `go`, `docker`). Secret environment variables are automatically scrubbed, and runaway processes are killed on timeout.
-3. **Immutable Evidence Registry (`cli/evidence-registry.js`):** Test and review evidence is cryptographically bound to a SHA-256 tree hash of all project source code. Any source mutation immediately invalidates test evidence (`stale: true`).
-4. **Mock Mode Quarantine:** Any output produced by mock execution (`isMock: true`) is strictly blocked from satisfying real release gates.
-5. **Release Policy Engine (`cli/release-policy-engine.js`):** Zero caller-controlled success overrides. Every release gate is evaluated purely from physical files and immutable evidence.
-
-
----
-
-## 🛡️ The Anti-Hallucination & Token Optimization Core
-
-### 1. Context-Aware Selective Loading (70% Token Savings)
-Monolithic prompts dump the entire codebase into context, causing model attention saturation and hallucinations. ASEF uses smart routing:
-
-| Active Phase | Files Loaded | Token Footprint |
-|:-------------|:-------------|:---------------:|
-| Problem Ingestion | `lifecycle/00_PROBLEM_INGESTION.md` | ~800 tokens |
-| Requirements | `lifecycle/01_REQUIREMENTS.md` | ~1,200 tokens |
-| Stack Selection | `lifecycle/02_ARCHITECTURE.md`, `cli/stack-evaluator.js` | ~1,800 tokens |
-| Atomic Implementation | Active task contract, target file, associated test | ~2,500 tokens |
-| Test Verification | `lifecycle/05_VERIFICATION.md`, command output | ~1,000 tokens |
-
-### 2. The Iron Law of Verification
-```
-NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE
-```
-- If you have not executed the test command in the current message and confirmed Exit Code 0, you are forbidden from claiming the feature works.
-- Expressions like *"should work now"* or *"probably fixed"* are strictly rejected.
-
-### 3. Google Elephant-Goldfish Model (EGM) Drift Detection
-Prevents architectural drift over long sessions. Run:
-```bash
-node bin/asef.js drift-detect 01_requirements_spec.md
-```
-Detects missing database models, unimplemented API routes, and placeholder shortcuts.
-
----
-
-## Local Skill Security Checks
-
-The bundled scanner uses seven local pattern checks. Use the official NVIDIA SkillSpector separately when its scan report is required.
-```bash
-node bin/asef.js scan-skill skills/
-```
-
-### Scanned Vulnerability Classes:
-- **SEC-001:** Prompt Injection & System Jailbreak Overrides
-- **SEC-002:** Data Exfiltration (curl/wget/fetch with env tokens)
-- **SEC-003:** Unsafe Subprocess Shell Invocations (`eval()`, `child_process.exec`)
-- **SEC-004:** Privilege Escalation (`sudo`, `chmod 777`)
-- **SEC-005:** Tool Poisoning & Shadowing
-- **SEC-006:** Plaintext Secrets & API Tokens
-- **SEC-007:** Unpinned Shell Execution (`curl | bash`)
-
----
-
-## 🚪 The 7 Production Readiness Release Gates
-
-To prevent shipping buggy or half-finished code, every release must achieve a **100/100 score**:
-
-```bash
-node bin/asef.js gate-check .
-```
-
-| Gate | Check Item | Weight | Pass Requirement |
-|:----:|:-----------|:------:|:-----------------|
-| **GATE-1** | **Requirements Traceability** | 15% | All P0/P1 FRs mapped to tests |
-| **GATE-2** | **Executable Test Evidence** | 25% | Fresh test output with Exit Code 0 |
-| **GATE-3** | **Security & SkillSpector** | 20% | 0 Critical, 0 High vulnerabilities |
-| **GATE-4** | **Filesystem Grounding** | 15% | Zero hallucinated imports or phantom files |
-| **GATE-5** | **Independent Review & Scope** | 10% | Surgical changes (<= 50 lines / patch) |
-| **GATE-6** | **Deployment Artifacts** | 10% | Dockerfile, health probe (`/healthz`), `.env.example` |
-| **GATE-7** | **Release Manifest & Rollback** | 5% | Signed manifest and rollback runbook |
-
----
-
-## 🧰 Curated Resources & Senior Dev Toolkits
-
-- **[Free LLM API Directory](resources/free_llm_apis/):** Production failover client (`unified_llm_client.js`) routing across Google Gemini, Groq, OpenRouter, and GitHub Models.
-- **[Public APIs Registry](resources/public_apis/):** Vetted, zero-cost public APIs (Geocoding, Weather, Finance, Mock data) maintained from [GandhamRajaReddy/public-apis](https://github.com/GandhamRajaReddy/public-apis).
-- **[NVIDIA SkillSpector Setup](resources/tool_integrations/skillspector_setup.md):** Security gate instructions.
-- **[FreeLLMAPI Setup](resources/tool_integrations/freellmapi_setup.md):** Local failover proxy guide.
-- **[Lemo-Opuscar Setup](resources/tool_integrations/lemo_opuscar_setup.md):** Programmatic video & UI asset generation.
-- **[Ponytail Setup](resources/tool_integrations/ponytail_setup.md):** Lazy senior developer minimization heuristics.
-- **[Agent-Reach Setup](resources/tool_integrations/agent_reach_setup.md):** Structured web and platform scraping.
-- **[Senior Dev Tools](resources/senior_dev_tools/):** In-depth guides for Context7, Graphify, Magic MCP (21st.dev), and Strix Security.
-
----
-
-## 📁 Repository Structure
-
-```
-ai-software-engineering-framework/
-├── .github/workflows/         # CI/CD, SkillSpector scans, PostgreSQL RLS, and release gates
-├── bin/asef.js                # Executable CLI entrypoint
-├── engine/                    # Modular Autonomous Control Plane (orchestrator, persistence, planning, registries, governance, runtime, verification, deployment, observability)
-├── benchmarks/                # Clean-room generation benchmarks & external evaluation harness
-├── cli/                       # CLI adapters, sandbox, integrity guards, release policy & facade
-├── lifecycle/                 # The 8-Stage Core (00 through 07)
-├── contracts/                 # Canonical JSON schemas and Markdown templates
-├── anti_hallucination/        # Iron laws, token budget heuristics, grounding rules
-├── agents/                    # Multi-agent specialist personas (Orchestrator, Architect, Builder...)
-├── skills/                    # Reusable agent skills with YAML frontmatter
-├── resources/                 # Free LLM APIs, Public APIs, and Tool Setup Guides
-├── examples/                  # Reference projects (SaaS URL Shortener & Backend Service)
-├── tests/                     # Automated test suite for all framework & engine modules
-├── AI_ENTRYPOINT.md           # Universal smart entrypoint with selective context loading
-└── package.json               # NPM package manifest
-```
-
----
-
-## 🤝 Contributing & License
-
-Contributions, bug reports, and pull requests are welcome!
-
-- **License:** MIT License — see [LICENSE](LICENSE)
-- **Author & Maintainer:** [Gandham Raja Reddy](https://github.com/GandhamRajaReddy)
+License: [MIT](LICENSE). Maintainer: [Gandham Raja Reddy](https://github.com/GandhamRajaReddy).

@@ -1,67 +1,46 @@
-# Common Agent Operational Contract
+# Common agent operational contract
 
-## Standard Specification for Autonomous Engineering Agents
+This contract applies to ASEF engineering work in two distinct execution modes. Follow the user's authorized scope and the active host's permissions in both.
 
-This document defines the universal protocol, operational boundaries, security restrictions, and verification obligations that govern every agent operating within the AI Software Engineering Framework (ASEF).
+## 1. Identify the execution authority
 
----
+| Mode | Execution and records | What it establishes |
+| --- | --- | --- |
+| Editor workflow | The native coding agent edits the product and uses permitted terminal/browser tools. `editor` commands maintain `.asef/editor` handoffs and explicit host observations. | A resumable engineering workflow with recorded observations. It does not confer runtime isolation, independent review, or production release authority. |
+| Standalone controller | The runtime manages providers, task ownership, artifact publication, budgets, isolated verification, and profile-specific deployment. | Only the guarantees exercised by the selected supported runtime/profile and its current authenticated evidence. |
 
-## 1. Non-Negotiable Operational Boundaries
+Do not apply the standalone controller's command allowlist as a claim about the editor's native terminal. Conversely, never bypass controller checks by writing its internal state from an editor. Neither mode may fabricate results or expand the user's authorization.
 
-### 1.1 Shell-Free Execution & Sandbox Confinement
-- Agents must **never** invoke unmanaged shell interpreters (`cmd.exe`, `powershell.exe`, `/bin/sh`, `/bin/bash`) directly.
-- All command execution must route through the `ExecutionSandbox` runtime (`shell: false`), enforcing strict binary allowlists (`git`, `node`, `npm`, `python`, `pytest`, `go`, `docker`) and character sanitization (blocking `;`, `&`, `|`, `` ` ``).
-- Sensitive environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, cloud credentials) are stripped before subprocess launch.
+## 2. Project and framework boundaries
 
-### 1.2 Strict Project Root Containment
-- Agents may only write to paths that resolve strictly within the configured `projectDir`.
-- Path traversal escapes (`../`), symlink traps, and writes to protected infrastructure files (`.git/`, `node_modules/`, `.env`, `bin/asef.js`) are blocked at runtime by the `ArtifactIntegrityManager`.
-- Dangerous executable file extensions (`.exe`, `.bat`, `.cmd`, `.ps1`) are rejected.
+- Establish the product root, framework root, relevant project instructions, and existing changes before editing.
+- Put application source in the product's normal directories and editor handoffs under `.asef/editor/artifacts`.
+- Treat the installed `.asef/framework` snapshot as a pinned tool dependency. Do not edit it to remove a failing gate or change acceptance behavior.
+- Preserve unrelated work and secrets. Use examples with documented environment-variable names; do not print credentials into prompts, reports, or command logs.
+- Generated artifacts cannot overwrite controller-owned keys, budgets, approvals, task ownership, or release state. Runtime artifact containment and isolated verification remain mandatory where that controller path requires them.
 
-### 1.3 Mathematical Independence & Dual-Control Invariants
-To prevent self-approval conflicts, the framework enforces mathematical role independence:
+## 3. Roles and review
 
-$$\text{author\_agent\_id} \neq \text{reviewer\_agent\_id}$$
-$$\text{author\_agent\_id} \neq \text{approver\_agent\_id}$$
-$$\text{reviewer\_agent\_id} \neq \text{approver\_agent\_id}$$
+The orchestrator coordinates requirements, architecture, design, planning, implementation, verification, and delivery. It may perform these engineering roles sequentially when the editor has one active agent. Delegate independent work when available and useful, with explicit ownership and shared acceptance criteria.
 
-For all production releases, three distinct agent entities must be involved:
-1. **The Builder**: Authors the code, patch, or deployment configuration (`senior_builder`, `devops_engineer`).
-2. **The Independent Verifier**: Executes tests, performs static audits, and verifies invariants. **Under no circumstances may an authoring agent act as verifier for its own task.**
-3. **The Release Approver**: Evaluates evidence in the `EvidenceRegistry` and produces signed release decisions (`orchestrator`). The approver cannot author code or execute primary reviews.
+A different persona label does not create an independent reviewer. Record whether review was performed by the same agent, another agent with access to the evidence, or a separately authenticated release authority. Self-review remains self-review.
 
----
+Production promotion follows the actual release controller's independent operator signature and artifact/environment scope. An agent must not sign for a human operator, invent an approver, or produce an approval by checking a Markdown box.
 
-## 2. Reviewer Specialist Capabilities & Disjoint Roles
+## 4. Evidence obligations
 
-To eliminate self-review ambiguity, reviewer capabilities are assigned to independent reviewer agents:
+1. Every declared deliverable must exist and match the intended product path.
+2. Requirements must map to concrete acceptance behavior and relevant executed checks. Test names or requirement IDs appearing in source are not proof of coverage.
+3. Record the actual command, execution result, source identity, and observed limitations. A successful command is evidence only for what it exercised.
+4. Editor host observations remain separate from controller-authenticated test and release evidence. Do not import or re-sign them as independently trusted records.
+5. Source changes invalidate affected prior verification. Re-run appropriate checks before a fresh completion or release claim.
+6. Missing tooling, skipped checks, unsuccessful commands, uncertain outcomes, and incomplete deployment remain visible. No unknown result becomes success.
+7. Simulation and deterministic-provider tests are labeled accordingly and cannot qualify live-model generation.
 
-| Specialist Capability | Independent Reviewer Agent | Disjoint Author Role (Cannot Self-Review) | Review Mandate |
-|:----------------------|:---------------------------|:------------------------------------------|:---------------|
-| **Backend Architecture Reviewer** | `system_architect` | `senior_builder` | Audits service boundaries, domain invariant encapsulation, clean layer isolation, data ownership, and aggregate consistency. |
-| **Database Reliability Reviewer** | `system_architect` | `senior_builder` | Audits SQL query plans, index efficiency, connection pool sizing, transaction boundaries (`select_for_update`), deadlock prevention, and migration reversibility. |
-| **Identity & Authorization Reviewer** | `security_auditor` | `senior_builder` | Audits OAuth2/OIDC flows, JWT cryptographic validation, refresh token rotation, RBAC/ABAC policy engines, and multi-tenant isolation boundaries. |
-| **SRE / Reliability Reviewer** | `test_lead` | `devops_engineer` | Audits Service Level Objectives (SLOs), error budgets, multi-window burn-rate alerts, circuit breaker fallbacks, load shedding, and runbook coverage. |
-| **Independent API Contract Reviewer**| `test_lead` | `senior_builder` | Audits OpenAPI 3.1 specification parity, consumer-driven contract (Pact) test coverage, webhook replay defense, and breaking change detection. |
+## 5. Repair, continuation, and blockers
 
----
+Use the persisted task dependencies and rework limits. Diagnose ordinary build/test failures and repair within the authorized scope; a failing check is not automatically a reason to stop and ask the user to do the implementation.
 
-## 3. Machine-Verifiable Evidence Obligations
+Block the affected operation when requirements are materially ambiguous, access is missing, authority/integrity fails, a required acceptance check cannot run, or remediation would require an unapproved destructive change. Continue independent useful work when it does not depend on that blocker. Report the concrete cause and next required input.
 
-No stage may advance or be marked as passed based on textual claims or assertions alone:
-
-1. **Physical Artifact Proof**: Every declared artifact must physically exist on disk within `projectDir`.
-2. **Deterministic Source Tree Hash**: All verification and test results are cryptographically bound to the SHA-256 hash of the working tree. Any modification to source files immediately invalidates downstream evidence.
-3. **Mock Mode Quarantine**: Any execution produced under mock or simulation backends (`isMock: true`) is permanently quarantined in the `EvidenceRegistry` and cannot satisfy production release criteria.
-4. **Zero Exit Code Verification**: Test evidence records must capture the raw standard output, standard error, duration, and a clean exit code (`0`).
-5. **Cryptographic Manifest Signature**: Release manifests must contain an Ed25519 digital signature binding the Git commit SHA, source tree hash, release version, and evidence IDs.
-
----
-
-## 4. Escalation & Halt Conditions
-
-An agent must immediately halt execution and trigger human escalation when:
-- Ambiguous or conflicting requirements are discovered that affect data durability or security.
-- A cryptographic integrity or path containment check fails.
-- Critical or High severity vulnerabilities are detected by NVIDIA SkillSpector.
-- Test suites fail or contract breaking changes are detected without an approved migration plan.
+Do not remove a failed observation, reset a budget, weaken a test, or change an approved requirement to obtain a passing status. Use the appropriate editor reopen or controller recovery operation and retain the history.

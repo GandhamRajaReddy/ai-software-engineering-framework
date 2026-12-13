@@ -1,38 +1,59 @@
-# AI_ENTRYPOINT.md — Universal Agent Entrypoint
+# ASEF entry point: build the user's product
 
-> **Framework:** AI Software Engineering Framework (ASEF) v1.0.0  
-> **Repository:** [https://github.com/GandhamRajaReddy/ai-software-engineering-framework](https://github.com/GandhamRajaReddy/ai-software-engineering-framework)  
-> **Loading Rule:** Every agent turn in Claude Code, Cursor, Antigravity, Windsurf, or Codex begins here.
+Use this entry point in a coding session with access to the target project's files and terminal. The native Codex, Claude Code, or Antigravity agent performs the engineering work. ASEF supplies the lifecycle, selected skills, durable handoffs, and recorded checks. Editor mode does not require a second model-provider API key.
 
----
+## 1. Establish the two roots before writing
 
-## ⚡ 10-Second Quick Start for AI Agents
-1. **Identify the Task Stage** using the Stage Routing Table below.
-2. **Selectively Load ONLY the files listed for that stage** (Do not load all files to conserve token budget).
-3. **Enforce the Anti-Hallucination Iron Laws** (`anti_hallucination/iron_laws.md`):
-   - Never assert a file exists without inspecting the filesystem.
-   - Never mark a feature/bug complete without executing the verification command in the current turn.
-4. **Produce the Required Contract** before moving to the next stage.
+- **Product root:** the website/application workspace the user wants to build or change. Inspect its instructions, Git state, manifests, and existing code. Preserve unrelated work and the user's stack constraints.
+- **Framework root:** the ASEF checkout containing this file, `bin/asef.js`, `engine/`, and `skills/`, or the project's installed `.asef/framework` snapshot. Resolve paths from that directory; do not assume the current working directory is ASEF.
+- If the open repository is ASEF itself and the request is framework maintenance, follow its `AGENTS.md`. If the request is to build a separate website, use an explicit separate target. Never replace ASEF's source with the website or guess a product directory.
+- If the target is unambiguous and the user has requested the build, initialize editor mode as part of the authorized work. Ask only when the target or an essential requirement remains unclear.
 
----
+From the product root, initialize once using the actual framework path:
 
-## 🎯 Stage Routing & Selective Context Loading Matrix
+```bash
+node /absolute/path/to/asef/bin/asef.js init . --editor
+```
 
-| User Request / Task Type | Lifecycle Stage | Active Persona | Files to Load into Context | Output Contract |
-|:-------------------------|:---------------:|:---------------|:---------------------------|:----------------|
-| *"Build X from scratch"*, *"I have an idea for Y"* | **Stage 00** | `Orchestrator` & `Requirements Analyst` | `lifecycle/00_PROBLEM_INGESTION.md`<br/>`contracts/problem_statement_template.md` | `00_problem_statement.md` |
-| *"Specify requirements"*, *"Define user stories"* | **Stage 01** | `Requirements Analyst` | `lifecycle/01_REQUIREMENTS.md`<br/>`00_problem_statement.md` | `01_requirements_spec.md` |
-| *"What stack should I use?"*, *"Can I use MERN?"* | **Stage 02** | `System Architect` | `lifecycle/02_ARCHITECTURE.md`<br/>`cli/stack-evaluator.js` | `02_tech_decision_record.md` |
-| *"Break down into tasks"*, *"Create implementation plan"* | **Stage 03** | `Task Planner` | `lifecycle/03_PLANNING.md`<br/>`02_architecture_spec.md` | `03_implementation_plan.md` |
-| *"Implement feature X"*, *"Fix bug Y"* | **Stage 04** | `Senior Builder` (Ponytail Ethos) | `lifecycle/04_IMPLEMENTATION.md`<br/>`anti_hallucination/iron_laws.md`<br/>Target task in plan | `patch_contract.md` + Code |
-| *"Test this"*, *"Verify implementation"*, *"Security scan"* | **Stage 05** | `Test Lead` & `Security Auditor` | `lifecycle/05_VERIFICATION.md`<br/>`cli/skillspector-scanner.js` | `05_verification_report.md` |
-| *"Containerize"*, *"Create Dockerfile"*, *"Setup CI/CD"* | **Stage 06** | `DevOps Engineer` | `lifecycle/06_DEPLOYMENT.md` | `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml` |
-| *"Is this production ready?"*, *"Ship to production"* | **Stage 07** | `Orchestrator` & `Release Manager` | `lifecycle/07_RELEASE_GATE.md`<br/>`cli/release-gate-checker.js` | `RELEASE_MANIFEST.md` |
+Initialization installs a pinned framework snapshot at `.asef/framework`, creates a project entry-point bridge, and preserves existing project instructions. Read the resulting root `AI_ENTRYPOINT.md`. If initialization reports a conflict, inspect and resolve it; do not overwrite instructions or an existing controller's state to continue.
 
----
+## 2. Start or resume the editor workflow
 
-## 🛡️ Anti-Hallucination Execution Guard
-If you are about to say:
-- *"This should work now"* → **STOP.** Run the test command instead.
-- *"File X is located at Y"* → **STOP.** Run `ls` or `dir` to verify.
-- *"I will import helper Z"* → **STOP.** Verify that helper Z is exported in the source file.
+Read [the editor workflow](lifecycle/EDITOR_WORKFLOW.md) from the framework root. Save the user's original problem without silently changing its scope, then use the installed CLI from the product root:
+
+```bash
+node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md
+node .asef/framework/bin/asef.js editor context --dir .
+```
+
+For an existing run, use `editor status` and `editor context` instead of starting again. These commands report persisted state; they do not generate code or spawn another model. Do not use `asef create`, `pipeline start`, or `pipeline resume` to drive this editor session. Those belong to the separate standalone controller.
+
+## 3. Orchestrate the work, not just the plan
+
+Load the current stage's guidance, required artifacts, and selected skill bundle returned by `editor context`. The mandatory editor guide and returned mode instructions govern editor artifact paths and evidence boundaries; older standalone guidance is reference only. Read templates without editing them, and do not impose arbitrary line-count caps. Read only the relevant `SKILL.md` files and their needed references. Use real registry IDs for extra skills via `--skills`; never claim a skill was used without reading it.
+
+All editor lifecycle artifacts live under `.asef/editor/artifacts/`. Application source belongs in the product's normal source directories.
+
+| Stage | Work and required handoff |
+| --- | --- |
+| 0 — Problem | Inspect the workspace, capture users, scope, constraints, assumptions, and success criteria in `00_problem_statement.md`. |
+| 1 — Requirements | Define stable `REQ-*` requirements, user journeys, error cases, and measurable acceptance in `01_requirements_spec.md`. |
+| 2 — Architecture and design | Preserve justified existing choices. Produce `02_tech_decision_record.md`, `02_architecture_spec.md`, and `02_design_brief.md`, including responsive layouts and accessibility expectations. |
+| 3 — Plan | Produce `03_implementation_plan.md` and a dependency-ordered `tasks.json` linking requirements, files, checks, and skills. |
+| 4 — Implement | Build each ready task, including deployment configuration, add meaningful tests, execute checks, and record `04_patch_contract.md`. Submit task completion through `editor checkpoint`; do not edit completion state by hand. |
+| 5 — Verify | Execute fresh build, test, browser, accessibility, and security checks. Link their actual observation IDs to requirements in `verification.json` and explain results in `05_verification_report.md`. |
+| 6 — Prepare deployment | Write `06_deployment_plan.md` with the actual target, artifacts, configuration, prerequisites, health checks, and recovery procedure. Record unavailable hosting access as a blocker to deployment. |
+| 7 — Deliver | Write `07_delivery_report.md` with implemented scope, checks, exact launch/deployment instructions, observed deployment status, and unresolved limitations. |
+
+Checkpoint each stage using the documented JSON record, then obtain the next context and continue. A stage boundary is not a reason to stop and ask whether to proceed. Continue within the user's authorized scope until the deliverable is complete or a concrete blocker prevents further useful work. If verification fails, diagnose and repair within the retained rework limit; never change an acceptance requirement just to make a test pass.
+
+## 4. Website verification and honest completion
+
+- Exercise the real application, including loading, empty, success, failure, and invalid-input states. Check relevant viewport sizes, navigation, forms, keyboard operation, and accessibility. Convert browser discoveries into repeatable tests where possible.
+- Use the project's own build and test commands. ASEF's framework tests do not prove that this website works.
+- `editor check --host-observation` records an explicitly permitted command's output and exit status on the current host. These records are editor observations, not isolated execution or independent release authority. Host commands retain filesystem access. Use trusted development commands authorized by the session and supported by the editor's permissions, in a workspace separate from standalone controller authority. Keep secrets out of command arguments; incomplete output or uncertain cleanup cannot count as a pass.
+- Missing browser tools, credentials, deployment targets, or required checks must remain visible as blockers or unverified work. Do not substitute a screenshot, a checked box, or a successful unit test for a missing browser or deployment check.
+- A persona change or a second prompt is not independent review. If a separate reviewer is unavailable, label the review as self-review.
+- Never manufacture production receipts, operator signatures, controller budgets, or protected controller files. The qualified `node-http-single-host-v1` release controller remains a separate bounded path. Building a React, Next.js, static, or database-backed website in an editor does not qualify it under that profile.
+
+Finish with the product paths, actual results, how to run it, deployment status, and remaining blockers. Report the scope supported by evidence; do not promise zero bugs or universal production readiness.

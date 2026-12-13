@@ -31,6 +31,12 @@ function printHelp() {
 
 Usage: asef <command> [options]
 
+Editor Website Workflow (Codex, Claude Code, Antigravity):
+  init <projectDir> --editor         Install pinned guidance and preserve project instructions
+  editor start|context|status        Start or resume using the model already in your IDE
+  editor check|checkpoint|reopen     Record actual host checks and durable stage handoffs
+  editor --help                     Show the editor workflow commands and evidence boundary
+
 Core Autonomous Factory Command:
   create --problem "..." --dir <path> Build and verify a product in an isolated workspace
     [--mode autonomous|supervised|assisted]
@@ -98,6 +104,25 @@ Examples:
 }
 
 function handleInit(targetDir = '.') {
+  if (Array.isArray(targetDir)) {
+    const args = targetDir;
+    const editor = args.includes('--editor');
+    const positional = args.filter(value => value !== '--editor');
+    if (args.filter(value => value === '--editor').length > 1 || positional.length > 1 ||
+        positional.some(value => !value || value.startsWith('-'))) {
+      throw new Error('Usage: asef init [projectDir] [--editor]');
+    }
+    targetDir = positional[0] || '.';
+    if (editor) {
+      const { installEditorProject } = require('../engine/editor/installer');
+      const installed = installEditorProject(path.resolve(targetDir));
+      const summary = { mode: 'editor', projectDir: installed.projectDir, frameworkRoot: installed.frameworkRoot,
+        entrypoint: installed.entrypoint, frameworkDigest: installed.frameworkDigest,
+        copiedFiles: Object.keys(installed.manifest.files).length, productionQualified: false };
+      console.log(JSON.stringify(summary, null, 2));
+      return summary;
+    }
+  }
   const resolved = path.resolve(process.cwd(), targetDir);
   console.log(`🚀 Initializing AI Software Engineering Framework in: ${resolved}`);
 

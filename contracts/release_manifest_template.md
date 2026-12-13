@@ -1,39 +1,54 @@
-# Production Release Manifest
+# Release assessment and deployment handoff
 
-> **Release Version:** [vX.Y.Z]  
-> **Release Date:** [YYYY-MM-DD]  
-> **Git Commit / Hash:** [Commit SHA]  
-> **Release Status:** [PROD_READY]
+> **Status:** UNVERIFIED — template only
+> **Execution mode:** [editor observation / standalone controller]
+> **Product and revision:** [actual product path, commit, and source identity]
+> **Assessment date:** [date]
+> **Target environment/profile:** [declared target, or NOT CONFIGURED]
 
----
+Complete this document from actual results. It is a human-readable handoff, not an authenticated release receipt or permission to promote. Do not pre-check gates, invent evidence IDs/signatures, or replace missing checks with a claimed score.
 
-## 1. Release Scorecard (7 Iron Gates)
-- [x] **Gate 1:** Requirements Traceability (15/15)
-- [x] **Gate 2:** Executable Test Evidence (25/25)
-- [x] **Gate 3:** Security & SkillSpector Scan (20/20)
-- [x] **Gate 4:** Filesystem Grounding (15/15)
-- [x] **Gate 5:** Independent Review (10/10)
-- [x] **Gate 6:** Deployment Artifacts & Health Checks (10/10)
-- [x] **Gate 7:** Release Manifest & Rollback Runbook (5/5)
-- **Total Production Score:** **100 / 100**
+## 1. Requirements and implementation
 
----
+| Requirement | Delivered behavior | Actual acceptance/check references | Remaining limitation |
+| --- | --- | --- | --- |
+| [REQ-ID] | [implemented behavior] | [existing record/test identifiers] | [limitation or none observed] |
 
-## 2. Included Features & Changelog
-- **[REQ-001]:** [Feature description]
-- **[REQ-002]:** [Feature description]
+List all required features, including error paths. Identify omitted or blocked scope explicitly.
 
----
+## 2. Verification assessment
 
-## 3. Deployment Artifacts
-- **Docker Image Tag:** `[registry/image:vX.Y.Z]`
-- **Container Port:** `[3000]`
-- **Health Check Endpoint:** `http://localhost:3000/healthz`
-- **Configuration Schema:** Documented in `.env.example`
+| Area | Status: UNVERIFIED / PASSED / FAILED / BLOCKED / NOT APPLICABLE | Evidence and scope |
+| --- | --- | --- |
+| Requirements coverage | UNVERIFIED | [actual mappings and unmet requirements] |
+| Build and functional tests | UNVERIFIED | [commands, source identity, outcomes, skipped checks] |
+| Browser and accessibility | UNVERIFIED | [real user journeys, viewport/keyboard checks, limitations] |
+| Security and dependencies | UNVERIFIED | [actual scanner/configuration scope and unresolved findings] |
+| Review | UNVERIFIED | [reviewer and whether independent or self-review] |
+| Deployment qualification | UNVERIFIED | [built artifact, environment, acceptance and readiness results] |
+| Release authority | UNVERIFIED | [actual controller approval/receipt references if applicable] |
 
----
+Justify every NOT APPLICABLE entry. The editor workflow's required checks still apply; this template cannot waive them. Retain failures and stale observations rather than copying their former passing status.
 
-## 4. Disaster Recovery & Rollback Procedure
-1. **Rollback Trigger Conditions:** Error rate > 1% on `/healthz` or p99 latency > 1000ms.
-2. **Reversion Step:** Execute `docker compose -f docker-compose.yml down && docker run [previous_stable_image]`
-3. **Database Rollback:** Run `npm run db:migrate:down` or restore pre-deploy snapshot.
+## 3. Deployment handoff
+
+- Artifact and immutable identity: [actual built output/image and digest, or NOT BUILT]
+- Target and endpoint: [configured target and observed URL, or NOT DEPLOYED]
+- Configuration: [required variable names and secret provisioning location; no secret values]
+- Launch/deployment procedure: [commands verified for this product and target]
+- Liveness, readiness, and business acceptance: [actual checks and results]
+- Supervision, logs, and alerts: [configured controls and their verification status]
+- Deployment authorization: [scope/approval required or actually granted]
+
+## 4. Recovery and data safety
+
+- Define the failure conditions and verified healthy recovery destination.
+- Document a target-specific traffic restoration procedure and how it will be checked.
+- Identify stateful components, migration compatibility, backup ownership, and the tested restore procedure where applicable.
+- State which recovery operations were rehearsed and which remain unverified.
+
+Do not substitute generic container-stop or database-downgrade commands for a reviewed recovery plan. Destructive migration reversal or restoring an old backup can lose data; use the product's approved, tested procedure.
+
+## 5. Final observed status
+
+[State what was implemented, verified, packaged, and actually deployed separately. Identify remaining blockers and the next necessary input. A deployed URL alone does not establish production qualification.]

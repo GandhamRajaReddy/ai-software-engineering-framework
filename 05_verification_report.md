@@ -1,3 +1,51 @@
+# Native editor website orchestration qualification
+
+Date: 13 December 2026. Base: `902f5ebce49c4563239c56e5f7149279e8c5ea63` (merged PR #6). This increment connects the user's existing Codex, Claude Code, or Antigravity coding session to ASEF's lifecycle and skill registry. It does not invoke a second model provider or expand the standalone production release profile.
+
+## Changes
+
+- **Product bootstrap:** `asef init <product> --editor` installs a complete, pinned framework snapshot and project `AI_ENTRYPOINT.md`. Managed blocks preserve existing `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` instructions. Conflicts, modified snapshots, linked paths, interrupted publication and mixed standalone controller authority fail explicitly. The copied CLI works after the original checkout is removed.
+- **Resumable workflow:** `editor start`, `context`, `checkpoint`, `status`, and `reopen` retain the original goal, task dependency plan, selected skills, current artifacts, failures and bounded rework. Native-editor guidance takes precedence over incompatible standalone instructions. Templates remain read-only; product records have explicit canonical paths. Planned dependent tasks may extend the same source file; unrelated edits invalidate completion.
+- **Actual command observations:** `editor check --host-observation` runs an allowed executable and argument array without a shell, captures bounded output and exit status, and binds the result to observed source inputs. Provider credentials and environment loaders are removed from the child environment. Common credential-bearing arguments are rejected before dispatch or recording. Timeouts, incomplete output, source mutation and uncertain detached-process cleanup cannot pass.
+- **Website verification:** all five categories (build, test, browser, accessibility and security) and every declared requirement need fresh passing observation references. Missing or modified logs, deleted latest failures, later failing attempts and changed source invalidate the handoff. Categories and requirement mappings remain engineering claims to inspect; they do not establish arbitrary semantic coverage.
+- **Truthful delivery:** editor progress cannot mint controller evidence, provider-budget authority, independent acceptance or operator approval. Deployment preparation and an actually observed deployment remain distinct. The existing `node-http-single-host-v1` controller keeps its own qualification boundary.
+
+## Verification scope
+
+The public CLI integration fixture initializes a project with existing instructions, uses the copied CLI, traverses all stages, records real child-command results, blocks missing check kinds, resumes the original goal, and invalidates a previously completed handoff after a new failure. Its browser/accessibility category commands are deliberately labeled protocol fixtures; they are not real browser or accessibility qualification. The separate reference-application browser job remains its own evidence.
+
+Focused negative tests cover preserved user instructions, package portability, installation integrity, controller-authority separation, task dependency cycles, Windows path aliases, selective mandatory skills, stale artifacts, requirement references, retained rework, shell-free arguments, credential rejection, failed-attempt deletion, output truncation, log tampering, source mutation, and a real detached descendant retaining output pipes.
+
+### Local results
+
+| Check | Observed result |
+| --- | --- |
+| `npm test` | **387 passed, 0 failed, 0 skipped**, Node 24 on Linux; approximately 112 seconds. |
+| New editor coverage | **51 tests**: installer 15, workflow 25, command observations 9, public CLI journey/arguments 2. Included in the full run. |
+| `npm run lint` | **121 JavaScript files, 16 JSON files**, zero configured critical/high scan findings. |
+| `npm run test:package` | Passed clean pack/install, legacy initialization, portable editor initialization/repeat initialization, installed start/context/status and authority separation. |
+| `git diff --check` | Passed. |
+
+The first full run passed 386/387: an existing HTTPS transport test reused its deliberately tight 250 ms fault-injection deadline for a healthy recovery lookup under concurrent load. Its focused rerun passed. The final test keeps all short-timeout fault assertions and uses the fixture's normal configured transport budget for the separate healthy recovery assertion; no production timeout, retry, witness or release behavior changed. The full rerun above passed.
+
+Docker is unavailable locally. Fresh GitHub CI, Windows, both Node package jobs and the installed production qualification remain mandatory for the published revision before merge. No live Codex/Claude Code/Antigravity product-generation session, paid model call, external deployment or vendor-specific UI automation is claimed by these tests.
+
+### Boundaries
+
+Host checks use the native editor/caller permissions. Environment filtering does not restrict filesystem access or guarantee cleanup of deliberately detached descendants. Use a trusted development workspace separate from standalone controller authority. Source freshness excludes generated output, caches and private environment files; it is not an immutable deployed-artifact attestation. Ordinary editor state can be edited by the same user and is not a cryptographic release authority. A held-out campaign of actual editor-generated websites and independently checked deployments remains necessary before claiming reliable autonomous product generation.
+
+Procedure: [Editor website workflow](lifecycle/EDITOR_WORKFLOW.md). The root [entry point](AI_ENTRYPOINT.md) and [README](README.md) describe the supported user journey.
+
+### Existing MCP proposals
+
+Read-only review of [PR #7](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/pull/7) at `cd77369` and [PR #8](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/pull/8) at `f02bc6c` found competing adapters for the same controlled `ide-host` backend. They should be consolidated into one adapter before merging. Both retain the existing constrained offline Node/Docker verifier, so neither replaces the native website build/browser/accessibility workflow delivered here.
+
+Temporary reproductions confirmed that both bridges accept an advertised-expired response when the event loop delays its timeout callback, and that PR #7's setup can write through a symlinked configuration parent outside the product. Source review also found unbounded line buffering before PR #8's response-size check and a conflict between its relocation instructions and refusal to replace changed MCP paths. These findings do not establish a production-release bypass. The existing PRs and branches were left unchanged.
+
+Useful future consolidation: PR #8's normal provider-manager integration, durable unmetered invocation accounting and work lease tokens; PR #7's explicit production-target prohibition and bounded transport; this increment's pinned installation and clear editor/controller authority separation. An actual host startup and complete assignment canary remains required before claiming live MCP integration.
+
+---
+
 # Structured assurance and operational supervision qualification
 
 Date: 13 December 2026. Base: `9124faf3f7e97e9bac725a65eab524696650f964` (merged reliability PRs #1–#5). This increment preserves the `node-http-single-host-v1` production boundary and integrates the assurance controls into the normal public workflow. It does not establish a general-purpose autonomous software factory.
