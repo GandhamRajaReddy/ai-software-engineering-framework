@@ -323,5 +323,9 @@ test('HTTPS transport rejects redirects and oversized responses and bounds an un
     if (mode === 'redirect') assert.deepEqual(fs.readFileSync(remote.faultFile + '.requests', 'utf8').trim().split('\n'), ['/v1/checkpoint']);
     fs.rmSync(remote.faultFile);
   }
-  assert.equal(client.lookup().generation, -1);
+  // The 250 ms client above deliberately tests fault termination. Recovery is
+  // an availability assertion, so use the ordinary fixture transport budget
+  // rather than requiring a healthy TLS round trip to win that stress deadline.
+  const recovered = new RemoteBudgetCheckpoint(remote.config, { projectDir: dir, required: true });
+  assert.equal(recovered.lookup().generation, -1);
 });

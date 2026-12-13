@@ -1,0 +1,218 @@
+# Build a website from your coding editor
+
+## What this workflow does
+
+Open the product workspace in Codex, Claude Code, or Antigravity and give its coding agent `AI_ENTRYPOINT.md` plus your problem statement. The native agent plans and builds the website using ASEF's existing skills and lifecycle. ASEF's local editor CLI tracks the stages, task dependencies, handoffs, selected skills, and actual command observations.
+
+This mode uses the model session you already opened. ASEF does not call a second model provider or request an additional model API key. The editor's account usage, permissions, terminal, and browser capabilities remain those of that editor. Hosting credentials and application integrations are separate prerequisites when your product needs them.
+
+## 1. Open the product, keep the framework separate
+
+Use Node.js 22 or newer. Open the website/application folder, whether empty or already containing a project. Inspect existing instructions and changes before adding ASEF.
+
+Clone ASEF alongside that folder, or use an existing reviewed checkout. From the product folder, for example:
+
+```bash
+git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.git ../ai-software-engineering-framework
+node ../ai-software-engineering-framework/bin/asef.js init . --editor
+```
+
+Use the actual checkout path when it differs. The initializer installs a pinned snapshot in `.asef/framework` and project-facing instruction bridges. It preserves application code and existing instructions; conflicts are reported instead of being resolved by silently replacing user content. Re-running the same installation is supported. Review an intentional framework upgrade separately rather than editing the installed snapshot.
+
+The generated root `AI_ENTRYPOINT.md` identifies the installed framework. Editor artifacts and observations stay under `.asef/editor`; they are separate from the standalone controller's state and evidence. Initialization and host checks reject a workspace that contains standalone controller authority; use a separate development workspace.
+
+You can also attach the original checkout's `AI_ENTRYPOINT.md` to the editor and ask the agent to initialize the currently open product. The agent must resolve both roots before writing. Opening ASEF itself is a framework-maintenance context; a new website needs a separately identified target folder.
+
+## 2. Give the agent a concrete problem
+
+Attach or mention the product's root `AI_ENTRYPOINT.md`, then use a prompt such as:
+
+> Read AI_ENTRYPOINT.md and use ASEF editor mode to build this website in the current product workspace: a responsive portfolio for an independent photographer, with a project gallery, project detail pages, an about page, and an accessible contact form. Preserve existing work. Select the relevant skills, implement the complete agreed scope, run build, functional, browser, accessibility, and security checks, and prepare deployment instructions. Continue through the lifecycle; report concrete blockers and the actual deployment status.
+
+Add your real constraints: existing stack, content, branding, user journeys, accessibility needs, integrations, data retention, authentication, and hosting target. If a form must deliver email or save data, say so; a decorative success message is not a working integration. If you want an actual deployment, identify the target and make its access available through the editor's permitted credential mechanism.
+
+The agent should resolve routine implementation choices and proceed. Missing business requirements, unknown destinations, or unavailable access are appropriate clarification points; an ordinary stage boundary is not.
+
+## 3. Start or resume
+
+The following commands run from the product root. Save the original user problem in a UTF-8 file such as `problem.md`:
+
+```bash
+node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md --max-rework-cycles 3
+node .asef/framework/bin/asef.js editor context --dir .
+```
+
+`--problem "..."` is an alternative to `--problem-file`; supply one. The command creates a workflow record, not application code. The native agent reads the returned context and performs the work.
+
+After interruption, context compaction, or moving to another supported editor, use:
+
+```bash
+node .asef/framework/bin/asef.js editor status --dir .
+node .asef/framework/bin/asef.js editor context --dir .
+```
+
+Read the current artifacts, task state, observations, blockers, and actual Git diff before continuing. Do not restart the workflow to erase failures or replace its rework allowance. Do not use `pipeline resume` for editor state.
+
+## 4. Select skills and complete the lifecycle
+
+The context command returns this editor guide as mandatory guidance at every stage and resolves selected skills through the framework registry. Follow its editor-mode instructions, canonical artifact paths, and evidence boundaries when older lifecycle, persona, or skill text describes the standalone controller. Standalone lifecycle documents are optional reference. Templates are read-only examples: write their instantiated outputs under `.asef/editor/artifacts/`, never into the pinned framework. Use cohesive task scope rather than arbitrary line-count caps. Read selected skill files and the references needed for the task; do not load every skill into the prompt. To add relevant existing skills explicitly:
+
+```bash
+node .asef/framework/bin/asef.js editor context --dir . --skills frontend-design,webapp-testing
+```
+
+Choose IDs that actually exist and fit the task. The framework checks required skills and their dependencies; a missing or rejected skill is a blocker to investigate, not a reason to rename it or invent its contents.
+
+Write these artifacts under `.asef/editor/artifacts/`:
+
+| Stage | Required files | Engineering outcome |
+| --- | --- | --- |
+| 0 | `00_problem_statement.md` | Original objective, existing-project inventory, scope, constraints, assumptions, and open questions. |
+| 1 | `01_requirements_spec.md` | Stable `REQ-*` IDs, acceptance cases, user journeys, errors, and non-functional expectations. |
+| 2 | `02_tech_decision_record.md`, `02_architecture_spec.md`, `02_design_brief.md` | Justified stack, component/data boundaries, content and visual direction, responsive states, accessibility, and deployment assumptions. |
+| 3 | `03_implementation_plan.md`, `tasks.json` | Dependency-ordered tasks with requirement mappings, files, checks, and actual skill IDs. |
+| 4 | `04_patch_contract.md` | Implemented tasks, concrete changes, checks, and remaining issues. Application source lives in normal product paths. |
+| 5 | `05_verification_report.md`, `verification.json` | Fresh recorded checks and explicit requirement mappings; failed and missing checks remain visible. |
+| 6 | `06_deployment_plan.md` | Actual build output, configuration, target prerequisites, launch/deploy steps, health checks, supervision, and safe recovery. |
+| 7 | `07_delivery_report.md` | Implemented scope, reproducible commands, evidence references, observed deployment status, limitations, and next inputs. |
+
+The requirement and design documents should drive implementation. For a website, specify important routes, empty/loading/error states, content, breakpoints, keyboard behavior, validation, authentication boundaries where relevant, and the expected server/client behavior.
+
+### Task plan
+
+A minimal `tasks.json` shape is:
+
+```json
+{
+  "schemaVersion": 1,
+  "requirements": ["REQ-001"],
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "requirementIds": ["REQ-001"],
+      "dependsOn": [],
+      "files": ["src/app.js"],
+      "checks": ["npm test"],
+      "skills": ["frontend-design"],
+      "status": "pending"
+    }
+  ]
+}
+```
+
+Replace the example with the real product plan. Initially every task is pending. Select a task whose dependencies are complete, read its skills, implement it, and execute its checks. Submit completion through a checkpoint; do not directly edit its persisted completion status. Tasks should form cohesive, reviewable changes. Tasks that edit the same product file must have an explicit dependency order. Planned dependent edits are permitted; unrelated changes to a completed task's output invalidate its completion. An arbitrary line-count limit is not a quality gate. Implement deployment configuration and scripts during stage 4 so final verification covers those inputs.
+
+### Stage checkpoint
+
+Write a JSON record outside the pinned framework, for example `.asef/editor/checkpoint.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "stage": 0,
+  "summary": "Recorded the requested portfolio scope and existing project inventory.",
+  "blockers": []
+}
+```
+
+Then advance using:
+
+```bash
+node .asef/framework/bin/asef.js editor checkpoint --dir . --record .asef/editor/checkpoint.json
+node .asef/framework/bin/asef.js editor context --dir .
+```
+
+Use the actual current stage number and an accurate summary. Required artifacts must exist before a successful checkpoint. At stage 4, a record may additionally contain task updates:
+
+```json
+{
+  "schemaVersion": 1,
+  "stage": 4,
+  "summary": "Implemented the gallery task and recorded its checks.",
+  "blockers": [],
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "status": "completed",
+      "summary": "Implemented the agreed gallery behavior.",
+      "observationIds": ["OBS-REPLACE-WITH-ACTUAL-RECORDED-ID"]
+    }
+  ]
+}
+```
+
+Use only observation IDs returned by actual checks. A partial task checkpoint remains at implementation until all planned tasks are complete. Blockers keep the affected stage blocked; record a precise explanation rather than a guessed successful artifact.
+
+## 5. Execute and record checks
+
+The agent first inspects the product manifest and creates meaningful tests and scripts appropriate to its stack. The following examples assume those scripts exist and perform the named checks:
+
+```bash
+node .asef/framework/bin/asef.js editor check --dir . --kind build --host-observation -- npm run build
+node .asef/framework/bin/asef.js editor check --dir . --kind test --host-observation -- npm test
+node .asef/framework/bin/asef.js editor check --dir . --kind browser --host-observation -- npm run test:e2e
+node .asef/framework/bin/asef.js editor check --dir . --kind accessibility --host-observation -- npm run test:a11y
+node .asef/framework/bin/asef.js editor check --dir . --kind security --host-observation -- npm run test:security
+```
+
+Each check receives an allowed executable and arguments after `--`, with shell execution disabled; do not combine shell pipelines or multiple commands into one string. A bounded `--timeout-ms` can be supplied when appropriate. Use the editor's permitted credential mechanism, not command arguments: common secret flags, authorization values, and credential-bearing URLs are rejected before dispatch. Timeout cleanup has a bounded grace period; uncertain cleanup or incomplete output cannot produce a passing observation. Inspect the output and actual scope of the check, including failed/skipped assertions and missing dependencies.
+
+`--host-observation` explicitly acknowledges that the command runs on the current host through the editor's permitted environment. These records are neither a Docker-isolation claim nor independent acceptance authority. A sanitized child-process environment does not restrict filesystem access: host commands can still read files such as project `.env` files. Run trusted development commands under the editor's existing permissions. A label such as `browser` records the intended check category; naming a no-op command that way does not make it a browser test. The agent and reviewer must inspect what the command actually exercises.
+
+All five kinds are required for the editor website verification stage. Use real browser tests for important user journeys and responsive behavior; include keyboard and accessibility assertions and appropriate security checks. A native browser inspection is useful, but convert its findings into repeatable executable checks for the recorded gate. If browser tooling or another required check cannot run, leave verification blocked and explain the missing prerequisite.
+
+Prepare `verification.json` using only fresh passing observation IDs at the current source revision. The source identity excludes dependency/cache directories, generated outputs such as `dist`, `build`, `out`, and `.next`, ASEF state, and `.env` files except `.env.example`; it checks local source freshness and does not attest the deployment artifact. The latest attempt for a check remains authoritative: deleting a failed result cannot revive an older pass. Rerun the actual check to recover a passing observation. Observations expire after 60 minutes. The workflow revalidates them after stage 5, so an expired observation or a later unsuperseded failing/running check blocks delivery even when an older passing ID remains mapped.
+
+Example mapping:
+
+```json
+{
+  "schemaVersion": 1,
+  "requirements": [
+    { "id": "REQ-001", "observationIds": ["OBS-ACTUAL-FUNCTIONAL-RESULT"] }
+  ],
+  "checks": [
+    { "kind": "build", "observationIds": ["OBS-ACTUAL-BUILD-RESULT"] },
+    { "kind": "test", "observationIds": ["OBS-ACTUAL-TEST-RESULT"] },
+    { "kind": "browser", "observationIds": ["OBS-ACTUAL-BROWSER-RESULT"] },
+    { "kind": "accessibility", "observationIds": ["OBS-ACTUAL-ACCESSIBILITY-RESULT"] },
+    { "kind": "security", "observationIds": ["OBS-ACTUAL-SECURITY-RESULT"] }
+  ]
+}
+```
+
+These are illustrative placeholders, not existing observations. Map every actual requirement to the checks that exercise it. The editor's mapping records an engineering claim; the standalone production controller has separate independent acceptance authority. A fresh passing command cannot prove that its assertions cover every intended behavior.
+
+### Repair and reopen
+
+A failed check should lead to diagnosis and repair within the original scope and retained rework limit. For example:
+
+```bash
+node .asef/framework/bin/asef.js editor reopen --dir . --stage 4 --reason "Browser acceptance exposed an invalid form submission path."
+```
+
+Resume implementation, fix the defect, and repeat affected checks. Do not change requirement meanings to match incorrect behavior. Do not delete failed records or edit internal workflow state to make a gate pass.
+
+## 6. Prepare deployment and deliver
+
+Stage 6 records deployment preparation and the handoff for configuration already implemented and verified. Provide the actual build output, target-specific configuration, environment-variable names, documented installation/run steps, health checks, monitoring needs, and a recovery procedure. If deployment preparation requires changing product source, configuration, or scripts, reopen stage 4 and repeat the affected checks before recording verification again. Record deployment as not performed when it was not performed.
+
+Deploy the built website and its required application runtime. Keep `.asef/`, the framework checkout, Git metadata, and development records out of publicly served files and deployment bundles. Configure the product's build and hosting rules accordingly, and check the actual published file set.
+
+If the user has authorized an actual deployment and the target/access are available, the native editor may perform it using its permitted tools and the target's supported procedure. Check the running product's expected behavior and record the observed destination and release identity. If access is unavailable, complete useful local preparation and report the concrete deployment blocker. Do not invent a live URL or a successful release.
+
+A static, React, Next.js, or database-backed website built in editor mode is not automatically qualified by ASEF's standalone `node-http-single-host-v1` profile. That controller remains limited to the separately documented stateless Node HTTP/Linux Docker boundary, with its own capability contract, witness, immutable-image acceptance, and independent operator approval. See [the production runbook](06_DEPLOYMENT.md).
+
+The final response should state what was built, where it lives, the actual checks and their limits, how to run/deploy it, whether deployment was observed, and what remains blocked. A completed editor handoff is not a signed production release.
+
+## Platform integration and qualification scope
+
+The initializer uses project instruction bridges rather than assuming a repository filename is automatically recognized everywhere. Existing project instructions remain in force.
+
+- **Codex:** the project `AGENTS.md` bridge points to ASEF's entry point. See [official AGENTS.md guidance](https://developers.openai.com/codex/guides/agents-md).
+- **Claude Code:** a `CLAUDE.md` import uses `@AI_ENTRYPOINT.md`. Imported paths resolve from that file. See [official project-memory guidance](https://code.claude.com/docs/en/memory).
+- **Antigravity:** `GEMINI.md`/`AGENTS.md` are documented project instructions. Its inline include syntax is `@[label](path)`; bare `@filename` is a reference. New native customizations use `.agents/`; `.agent/` is legacy-compatible. `.antigravityrules` is not a documented current discovery mechanism. See [rules](https://antigravity.google/docs/rules/) and [discovery](https://antigravity.google/docs/customization-discovery/).
+
+If automatic loading is unavailable in a specific client/version, explicitly attach the root `AI_ENTRYPOINT.md` and ask the coding agent to read it and follow the editor workflow. Confirm what the client actually loaded; attaching a file does not grant terminal or deployment access.
+
+CLI/bootstrap tests establish the generated files and local workflow behavior. They do not establish that a real Codex, Claude Code, or Antigravity session has completed a website. That requires a retained trial in the actual editor, including its real browser/tool behavior and the generated product's acceptance results.

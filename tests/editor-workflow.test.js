@@ -1,0 +1,261 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const frameworkRoot = path.resolve(__dirname, '..');
+const load = () => require('../engine/editor/workflow');
+
+function fixture(t) {
+  const projectDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'asef-editor-workflow-')));
+  t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(projectDir, '.asef', 'editor'), { recursive: true });
+  const installer = require('../engine/editor/installer');
+  t.mock.method(installer, 'verifyEditorInstallation', () => ({ projectDir, frameworkRoot,
+    frameworkDigest: '1'.repeat(64), manifest: { schemaVersion: 1 } }));
+  const observations = require('../engine/editor/observations');
+  const records = [];
+  // Trusted recorder API fixtures test workflow decisions. Actual host command
+  // execution, receipt validation and installed-package behavior are tested separately.
+  t.mock.method(observations, 'readEditorObservations', () => records);
+  const api = load();
+  api.startEditorWorkflow(projectDir, { problemStatement: 'Build a greeting website with a keyboard-operable menu.', maxReworkCycles: 2 });
+  const artifactDir = path.join(projectDir, '.asef', 'editor', 'artifacts');
+  const write = (name, value) => fs.writeFileSync(path.join(artifactDir, name),
+    typeof value === 'string' ? value : JSON.stringify(value, null, 2));
+  const plan = { schemaVersion: 1, requirements: ['REQ-001', 'REQ-002'], tasks: [
+    { id: 'TASK-001', requirementIds: ['REQ-001'], dependsOn: [], files: ['site/index.html'],
+      checks: ['node --test'], skills: ['frontend-design'], status: 'pending' },
+    { id: 'TASK-002', requirementIds: ['REQ-002'], dependsOn: ['TASK-001'], files: ['site/menu.js'],
+      checks: ['node --test'], skills: ['web-design-guidelines'], status: 'pending' }
+  ] };
+  const checkpoint = (stage, extra = {}) => api.checkpointEditorWorkflow(projectDir,
+    { schemaVersion: 1, stage, summary: `Completed stage ${stage} with observed work.`, blockers: [], ...extra });
+  const artifacts = stage => {
+    for (const name of api.EDITOR_STAGES[stage].artifacts) write(name, `# Stage ${stage}\nConcrete project information for ${name}.\n`);
+    if (stage === 1) write('01_requirements_spec.md', '# Requirements\nREQ-001: Show the greeting.\nREQ-002: Keyboard menu works.\n');
+    if (stage === 3) write('tasks.json', plan);
+  };
+  const advance = until => {
+    for (let stage = api.getEditorStatus(projectDir).currentStage; stage < until; stage++) {
+      artifacts(stage); checkpoint(stage);
+    }
+  };
+  const completeTasks = () => {
+    fs.mkdirSync(path.join(projectDir, 'site'), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, 'site', 'index.html'), '<h1>Hello</h1>');
+    fs.writeFileSync(path.join(projectDir, 'site', 'menu.js'), 'export const open = true;\n');
+    artifacts(4);
+    return checkpoint(4, { tasks: plan.tasks.map(task => ({ id: task.id, status: 'completed', summary: 'Implemented the specified task.' })) });
+  };
+  const observe = () => {
+    for (const kind of ['build', 'test', 'browser', 'accessibility', 'security']) records.push({
+      schemaVersion: 1, id: `OBS-${crypto.randomUUID()}`, kind, argv: ['node', '--test'], exitCode: 0,
+      passed: true, sourceHash: observations.computeEditorSourceHash(projectDir), startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(), authority: 'editor-host-observation', productionQualified: false
+    });
+    write('verification.json', { schemaVersion: 1,
+      requirements: plan.requirements.map(id => ({ id, observationIds: [records.find(r => r.kind === 'test').id] })),
+      checks: records.map(r => ({ kind: r.kind, observationIds: [r.id] })) });
+    write('05_verification_report.md', '# Verification\nCommands were observed by the editor recorder.\n');
+  };
+  return { api, projectDir, artifactDir, write, plan, records, checkpoint, artifacts, advance, completeTasks, observe };
+}
+
+test('editor start is idempotent and retains the original goal and rework limit', t => {
+  const f = fixture(t);
+  const prior = f.api.getEditorStatus(f.projectDir);
+  const next = f.api.startEditorWorkflow(f.projectDir, { problemStatement: prior.goal, maxReworkCycles: 2 });
+  assert.equal(next.goal, prior.goal);
+  assert.equal(next.createdAt, prior.createdAt);
+  assert.equal(next.productionReady, false);
+  assert.throws(() => f.api.startEditorWorkflow(f.projectDir, { problemStatement: 'Replace the original goal.' }), /original|already|different/i);
+  assert.equal(fs.existsSync(path.join(f.projectDir, '.asef', 'pipeline-state.json')), false);
+});
+
+test('context resolves full stage guidance and a bounded required skill closure', t => {
+  const f = fixture(t); f.advance(2);
+  const context = f.api.getEditorContext(f.projectDir);
+  assert.equal(context.currentStage, 2);
+  assert.ok(context.guidance.skills.some(skill => skill.id === 'frontend-design'));
+  assert.ok(context.guidance.skills.some(skill => skill.id === 'web-design-guidelines'));
+  assert.ok(context.guidance.skills.length < 12);
+  for (const item of [...context.guidance.skills, ...context.guidance.personas, ...context.guidance.templates, context.guidance.lifecycle]) {
+    assert.ok(fs.statSync(item.path).isFile());
+    assert.match(item.sha256, /^[a-f0-9]{64}$/);
+  }
+  assert.throws(() => f.api.getEditorContext(f.projectDir, { additionalSkills: ['invented-skill'] }), /Missing skill|mandatory/i);
+});
+
+test('native-editor context scopes legacy guidance to the editor lifecycle through implementation and delivery', t => {
+  const f = fixture(t); f.advance(4);
+  const inspect = stage => {
+    const context = f.api.getEditorContext(f.projectDir);
+    assert.equal(context.currentStage, stage);
+    assert.equal(context.guidance.lifecycle.path, path.join(frameworkRoot, 'lifecycle', 'EDITOR_WORKFLOW.md'));
+    assert.equal(context.guidance.mode, 'native-editor');
+    assert.equal(context.guidance.artifactDirectory, f.artifactDir);
+    assert.equal(context.guidance.frameworkReadOnly, true);
+    assert.match(context.guidance.precedence, /user.*native.*instructions.*remain/i);
+    assert.match(context.guidance.precedence, /editor.*override.*standalone/i);
+    assert.ok(context.guidance.optionalReferences.every(reference => reference.required === false));
+    assert.match(context.guidance.executionPolicy, /editor context.*editor check.*editor checkpoint.*editor reopen/);
+    assert.match(context.guidance.completionPolicy, /not.*production.*authority/i);
+    assert.match(context.guidance.templatePolicy, /read.only.*examples/i);
+    assert.ok(context.guidance.skills.length > 0 && context.guidance.skills.length < 12);
+    for (const item of context.guidance.templates) assert.equal(item.readOnly, true);
+    return context;
+  };
+  const implementation = inspect(4);
+  assert.ok(implementation.guidance.skills.some(skill => skill.id === 'frontend-design'));
+  assert.ok(implementation.guidance.skills.some(skill => skill.id === 'surgical-implementation-tdd'));
+  f.completeTasks(); f.observe(); f.checkpoint(5);
+  const deployment = inspect(6);
+  assert.match(deployment.guidance.completionPolicy, /chosen.*target/i);
+  assert.match(deployment.guidance.changePolicy, /reopen stage 4/i);
+  f.artifacts(6); f.checkpoint(6);
+  const delivery = inspect(7);
+  assert.deepEqual(delivery.stage.artifacts, ['07_delivery_report.md']);
+  assert.deepEqual(delivery.guidance.templates, []);
+  assert.ok(delivery.guidance.optionalReferences.some(reference => reference.path.endsWith('07_RELEASE_GATE.md')));
+});
+
+test('checkpoint cannot skip stages or complete a stage with missing artifacts', t => {
+  const f = fixture(t);
+  assert.throws(() => f.checkpoint(2), /current stage/i);
+  assert.throws(() => f.checkpoint(0), /artifact|exist/i);
+  f.checkpoint(0, { blockers: ['Hosting requirements need clarification.'] });
+  const blocked = f.api.getEditorStatus(f.projectDir);
+  assert.equal(blocked.status, 'BLOCKED');
+  assert.equal(blocked.currentStage, 0);
+  f.artifacts(0); f.checkpoint(0);
+  assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 1);
+});
+
+for (const [name, mutate] of [
+  ['orphan requirement', plan => { plan.tasks[1].requirementIds = ['REQ-001']; }],
+  ['unknown dependency', plan => { plan.tasks[1].dependsOn = ['TASK-999']; }],
+  ['cycle', plan => { plan.tasks[0].dependsOn = ['TASK-002']; }],
+  ['escaped product path', plan => { plan.tasks[0].files = ['../outside.js']; }],
+  ['case-aliased framework path', plan => { plan.tasks[0].files = ['.ASEF/editor/workflow.json']; }],
+  ['case-aliased Git path', plan => { plan.tasks[0].files = ['.Git/config']; }],
+  ['case-aliased dependency path', plan => { plan.tasks[0].files = ['NODE_MODULES/package.json']; }],
+  ['trailing-dot path alias', plan => { plan.tasks[0].files = ['.asef./editor/workflow.json']; }],
+  ['trailing-space path alias', plan => { plan.tasks[0].files = ['site /index.html']; }],
+  ['Windows device name', plan => { plan.tasks[0].files = ['site/NUL.html']; }],
+  ['missing required skill', plan => { plan.tasks[0].skills = ['invented-skill']; }],
+  ['unordered shared output', plan => { plan.tasks[1].dependsOn = []; plan.tasks[1].files = ['site/index.html']; }],
+  ['pre-completed planning claim', plan => { plan.tasks[0].status = 'completed'; }]
+]) {
+  test(`planning rejects ${name}`, t => {
+    const f = fixture(t); f.advance(3); f.artifacts(3); mutate(f.plan); f.write('tasks.json', f.plan);
+    assert.throws(() => f.checkpoint(3), /requirement|dependency|cycle|path|pending|completed|skill/i);
+    assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 3);
+  });
+}
+
+test('task completion validates outputs and dependencies while preserving partial progress', t => {
+  const f = fixture(t); f.advance(4); f.artifacts(4);
+  assert.equal(f.api.getEditorContext(f.projectDir).nextTask.id, 'TASK-001');
+  assert.throws(() => f.checkpoint(4, { tasks: [{ id: 'TASK-002', status: 'completed', summary: 'Claimed.' }] }), /dependenc|prerequisite/i);
+  assert.throws(() => f.checkpoint(4, { tasks: [{ id: 'TASK-001', status: 'completed', summary: 'Claimed.' }] }), /file|exist/i);
+  fs.mkdirSync(path.join(f.projectDir, 'site'));
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'index.html'), '<h1>Hello</h1>');
+  f.checkpoint(4, { tasks: [{ id: 'TASK-001', status: 'completed', summary: 'Greeting implemented.' }] });
+  assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 4);
+  assert.equal(f.api.getEditorContext(f.projectDir).nextTask.id, 'TASK-002');
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'index.html'), '<h1>Changed after completion</h1>');
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+});
+
+test('a planned dependent task can extend a completed task file without invalidating ordinary implementation', t => {
+  const f = fixture(t); f.advance(3);
+  f.plan.tasks[1].files = ['site/index.html', 'site/menu.js'];
+  f.artifacts(3); f.checkpoint(3); f.artifacts(4);
+  fs.mkdirSync(path.join(f.projectDir, 'site'));
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'index.html'), '<h1>Hello</h1>');
+  f.checkpoint(4, { tasks: [{ id: 'TASK-001', status: 'completed', summary: 'Greeting scaffold.' }] });
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'index.html'), '<h1>Hello</h1><button>Menu</button>');
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'menu.js'), 'export const open = true;');
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'ACTIVE');
+  assert.equal(f.api.getEditorContext(f.projectDir).nextTask.id, 'TASK-002');
+  f.checkpoint(4, { tasks: [{ id: 'TASK-002', status: 'completed', summary: 'Keyboard menu extends greeting.' }] });
+  assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 5);
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'ACTIVE');
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'index.html'), '<h1>Unplanned change</h1>');
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+});
+
+test('changed upstream artifacts invalidate downstream completion and bounded reopen retains original limits', t => {
+  const f = fixture(t); f.advance(4);
+  f.write('01_requirements_spec.md', 'REQ-001: Changed meaning.\nREQ-002: Keyboard menu works.\n');
+  const stale = f.api.getEditorStatus(f.projectDir);
+  assert.equal(stale.status, 'REWORK_REQUIRED');
+  assert.equal(stale.stale[0].stage, 1);
+  assert.throws(() => f.checkpoint(4), /stale|changed|reopen/i);
+  f.api.reopenEditorWorkflow(f.projectDir, { stage: 1, reason: 'Review changed requirement meaning.' });
+  assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 1);
+  assert.equal(f.api.getEditorStatus(f.projectDir).reworkCycles, 1);
+  f.api.reopenEditorWorkflow(f.projectDir, { stage: 1, reason: 'Second bounded correction.' });
+  assert.throws(() => f.api.reopenEditorWorkflow(f.projectDir, { stage: 1, reason: 'Cannot recreate allowance.' }), /rework.*limit|allowance/i);
+  assert.equal(f.api.getEditorStatus(f.projectDir).limits.maxReworkCycles, 2);
+});
+
+test('verification cannot accept fabricated IDs, missing checks or stale successful records', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe();
+  const record = JSON.parse(fs.readFileSync(path.join(f.artifactDir, 'verification.json')));
+  record.requirements[0].observationIds = ['OBS-invented']; f.write('verification.json', record);
+  assert.throws(() => f.checkpoint(5), /observation|evidence/i);
+  record.requirements[0].observationIds = [f.records[1].id]; record.checks.pop(); f.write('verification.json', record);
+  assert.throws(() => f.checkpoint(5), /security|check/i);
+  record.checks.push({ kind: 'security', observationIds: [f.records[4].id] }); f.write('verification.json', record);
+  f.records[0].passed = false; f.records[0].stale = true;
+  assert.throws(() => f.checkpoint(5), /fresh|observation|passed/i);
+});
+
+test('a complete editor journey retains observed checks without granting production readiness', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe(); f.checkpoint(5);
+  assert.equal(f.api.getEditorStatus(f.projectDir).verificationStatus, 'EDITOR_CHECKS_PASSED');
+  f.artifacts(6); f.checkpoint(6);
+  assert.equal(f.api.getEditorStatus(f.projectDir).deploymentStatus, 'DEPLOYMENT_PREPARED');
+  f.artifacts(7); f.checkpoint(7);
+  const result = f.api.getEditorStatus(f.projectDir);
+  assert.equal(result.status, 'DELIVERY_RECORDED');
+  assert.equal(result.productionReady, false);
+  assert.equal(result.authority, 'editor-progress');
+  assert.equal(fs.existsSync(path.join(f.projectDir, '.asef', 'evidence-registry.json')), false);
+  fs.writeFileSync(path.join(f.projectDir, 'site', 'menu.js'), 'export const open = false;');
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+});
+
+test('removed observations and new failing commands invalidate already accepted editor verification', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe(); f.checkpoint(5);
+  const saved = f.records.pop();
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+  f.records.push(saved, { ...saved, id: `OBS-${crypto.randomUUID()}`, argv: ['node', 'different-security-check.js'],
+    passed: false, exitCode: 1, superseded: false });
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+  f.artifacts(6);
+  assert.throws(() => f.checkpoint(6), /reopen stage 5/i);
+});
+
+test('earlier planning recovery can replace a corrupt downstream task plan', t => {
+  const f = fixture(t); f.advance(4);
+  f.write('tasks.json', '{interrupted editor write');
+  assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+  const reopened = f.api.reopenEditorWorkflow(f.projectDir, { stage: 3, reason: 'Rebuild the damaged plan from retained requirements.' });
+  assert.equal(reopened.currentStage, 3);
+  assert.equal(reopened.reworkCycles, 1);
+  assert.equal(fs.readFileSync(path.join(f.artifactDir, 'tasks.json'), 'utf8'), '{interrupted editor write');
+});
+
+test('symlinked workflow state or artifacts are refused without writing their targets', { skip: process.platform === 'win32' }, t => {
+  const f = fixture(t);
+  const outside = path.join(os.tmpdir(), `asef-editor-outside-${crypto.randomUUID()}.json`);
+  fs.writeFileSync(outside, 'retained'); t.after(() => fs.rmSync(outside, { force: true }));
+  fs.symlinkSync(outside, path.join(f.artifactDir, '00_problem_statement.md'));
+  assert.throws(() => f.checkpoint(0), /symlink|regular/i);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'retained');
+});

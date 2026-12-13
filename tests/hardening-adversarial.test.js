@@ -385,6 +385,13 @@ test('3-Layer Evaluator Anti-Inflation: Filename-Only Stubs Fail and Mock Runs C
 test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclaim, Stale-Worker Rejection & Concurrent Event Appends', async () => {
   const dir = makeTmpDir('asef-adv-multiproc-');
   const repoRoot = path.resolve(__dirname, '..');
+  const workers = [];
+  let failure;
+  const cleanupErrors = [];
+  const waitForClose = worker => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Worker ${worker.child.pid || 'unstarted'} did not close after termination; retained ${dir}`)), 5000);
+    worker.closedPromise.then(() => { clearTimeout(timer); resolve(); });
+  });
   try {
     const taskRepo = new TaskRepository(dir);
     taskRepo.upsertTask({ id: 'TASK-MP', status: 'READY', title: 'Multi-process task' });
@@ -421,18 +428,46 @@ test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclai
     ].join('\n'), 'utf8');
 
     const runProc = (args) => new Promise((resolve, reject) => {
-      const ch = spawn(process.execPath, [workerScript, dir, ...args], { cwd: dir, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      const ch = spawn(process.execPath, [workerScript, dir, ...args], { cwd: dir, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let markClosed;
+      const worker = { child: ch, closed: false, closedPromise: new Promise(done => { markClosed = done; }) };
+      workers.push(worker);
       let out = '';
       let err = '';
+      let workerError;
+      let closeDeadline;
+      const timeout = setTimeout(() => {
+        workerError = new Error(`Worker ${args.join(' ')} exceeded its 15-second deadline.`);
+        try { ch.kill('SIGKILL'); } catch (error) { workerError.cause = error; }
+        closeDeadline = setTimeout(() => reject(workerError), 5000);
+      }, 15000);
       ch.stdout.on('data', d => { out += d.toString(); });
       ch.stderr.on('data', d => { err += d.toString(); });
-      ch.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(`Worker exited ${code}: ${err}`)));
+      ch.on('error', error => { workerError = error; });
+      ch.on('close', (code, signal) => {
+        worker.closed = true;
+        clearTimeout(timeout);
+        clearTimeout(closeDeadline);
+        markClosed();
+        if (workerError) reject(workerError);
+        else if (code !== 0) reject(new Error(`Worker ${args.join(' ')} exited ${code} (${signal || 'no signal'}): ${err}`));
+        else resolve(out.trim());
+      });
     });
+    const runTogether = async batches => {
+      // Join every child even when another fails, so cleanup cannot race a
+      // sibling that still holds this directory as its Windows working directory.
+      const results = await Promise.allSettled(batches.map(runProc));
+      const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
+      if (errors.length === 1) throw errors[0];
+      if (errors.length) throw new AggregateError(errors, 'Concurrent fixture workers failed.');
+      return results.map(result => result.value);
+    };
 
     // 1. Two independent OS processes race to claim TASK-MP simultaneously
-    const [outA, outB] = await Promise.all([
-      runProc(['claim-hold', 'proc-worker-1']),
-      runProc(['claim-hold', 'proc-worker-2'])
+    const [outA, outB] = await runTogether([
+      ['claim-hold', 'proc-worker-1'],
+      ['claim-hold', 'proc-worker-2']
     ]);
     const claim1 = JSON.parse(outA);
     const claim2 = JSON.parse(outB);
@@ -453,18 +488,32 @@ test('OS Multi-Process Contention: Parallel Worker Lease Claiming, Expiry Reclai
     assert.match(staleRes.error, /Fencing Violation/i);
 
     // 4. Two concurrent OS processes append 12 events each (24 total) -> valid hash chain 0..23
-    const [a1, a2] = await Promise.all([
-      runProc(['append-events', 'evt-proc-1']),
-      runProc(['append-events', 'evt-proc-2'])
+    const [a1, a2] = await runTogether([
+      ['append-events', 'evt-proc-1'],
+      ['append-events', 'evt-proc-2']
     ]);
     assert.equal(a1, 'APPEND_OK');
     assert.equal(a2, 'APPEND_OK');
     const chain = new EventStore(dir).verifyIntegrity({ requireNonEmpty: true });
     assert.equal(chain.valid, true, chain.reason);
     assert.equal(chain.eventCount, 24);
+  } catch (error) {
+    failure = error;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    for (const worker of workers.filter(item => !item.closed)) {
+      try { worker.child.kill('SIGKILL'); } catch (error) { cleanupErrors.push(error); }
+    }
+    const shutdowns = await Promise.allSettled(workers.map(waitForClose));
+    cleanupErrors.push(...shutdowns.filter(result => result.status === 'rejected').map(result => result.reason));
+    if (workers.every(worker => worker.closed)) {
+      // Retry transient Windows handle release only after all actual close events.
+      try { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+      catch (error) { cleanupErrors.push(error); }
+    }
   }
+  if (failure && cleanupErrors.length) throw new AggregateError([failure, ...cleanupErrors], 'Multi-process fixture failed and cleanup also failed.', { cause: failure });
+  if (failure) throw failure;
+  if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'Multi-process fixture cleanup failed.');
 });
 
 test('Crash-Injection Reconciliation: Chronological Event Replay Reconciles Stale Snapshots and Post-Verification Invalidations', () => {

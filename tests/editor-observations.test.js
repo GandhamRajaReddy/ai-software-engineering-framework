@@ -1,0 +1,171 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { installEditorProject } = require('../engine/editor/installer');
+const { observeEditorCommand, readEditorObservations, computeEditorSourceHash } = require('../engine/editor/observations');
+
+function project(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef editor checks '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  installEditorProject(dir);
+  fs.writeFileSync(path.join(dir, 'app.js'), 'module.exports = 42;\n');
+  return dir;
+}
+
+test('editor checks require explicit host observation and cannot mint controller evidence', async t => {
+  const dir = project(t);
+  await assert.rejects(observeEditorCommand(dir, { kind: 'test', argv: ['node', '-e', 'process.exit(0)'] }), /host.observation/i);
+  assert.equal(fs.existsSync(path.join(dir, '.asef/editor/observations')), false);
+  const record = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '--test', 'test.cjs'] });
+  assert.equal(record.passed, false);
+  assert.equal(record.authority, 'editor-host-observation');
+  assert.equal(record.productionQualified, false);
+  assert.equal(fs.existsSync(path.join(dir, '.asef/evidence-registry.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, '.asef/pipeline-state.json')), false);
+});
+
+test('actual passing output is captured shell-free and source changes stale the observation', async t => {
+  const dir = project(t);
+  const literal = 'quoted value; echo injected $(false)';
+  const record = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '-e', 'process.stdout.write(process.argv[1])', literal] });
+  assert.equal(record.passed, true);
+  assert.equal(record.exitCode, 0);
+  assert.equal(fs.readFileSync(path.join(dir, record.stdoutPath), 'utf8'), literal);
+  assert.equal(readEditorObservations(dir)[0].passed, true);
+  fs.writeFileSync(path.join(dir, 'app.js'), 'module.exports = 43;\n');
+  const stale = readEditorObservations(dir)[0];
+  assert.equal(stale.stale, true);
+  assert.equal(stale.passed, false);
+  assert.equal(stale.recordedPassed, true);
+});
+
+test('a failed later attempt supersedes a previous pass for the same check', async t => {
+  const dir = project(t);
+  fs.writeFileSync(path.join(dir, 'check.cjs'),
+    "process.exit(require('node:fs').existsSync('.asef/editor/fail') ? 1 : 0);\n");
+  const options = { kind: 'test', hostObservation: true, argv: ['node', 'check.cjs'] };
+  const first = await observeEditorCommand(dir, options);
+  assert.equal(first.passed, true);
+  fs.writeFileSync(path.join(dir, '.asef/editor/fail'), 'fail');
+  const second = await observeEditorCommand(dir, options);
+  assert.equal(second.passed, false);
+  const records = readEditorObservations(dir);
+  assert.equal(records.find(item => item.id === first.id).superseded, true);
+  assert.equal(records.find(item => item.id === first.id).passed, false);
+  assert.equal(records.find(item => item.id === second.id).exitCode, 1);
+  fs.unlinkSync(path.join(dir, `.asef/editor/observations/${second.id}.json`));
+  const removed = readEditorObservations(dir);
+  assert.equal(removed.find(item => item.id === first.id).passed, false);
+  assert.equal(removed.find(item => item.id === second.id).status, 'MISSING');
+  fs.unlinkSync(path.join(dir, '.asef/editor/fail'));
+  const retry = await observeEditorCommand(dir, options);
+  assert.equal(retry.passed, true);
+  assert.equal(readEditorObservations(dir).find(item => item.id === second.id).superseded, true);
+});
+
+test('timeouts and incomplete output cannot count as passing editor checks', async t => {
+  const dir = project(t);
+  const timed = await observeEditorCommand(dir, { kind: 'browser', hostObservation: true, timeoutMs: 100,
+    argv: ['node', '-e', 'setInterval(() => {}, 1000)'] });
+  assert.equal(timed.passed, false);
+  assert.equal(timed.exitCode, 124);
+  const overflow = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '-e', "process.stdout.write('x'.repeat(2 * 1024 * 1024))"] });
+  assert.equal(overflow.passed, false);
+  assert.equal(overflow.outputExceeded, true);
+});
+
+test('checks strip provider credentials and reject changing their own source inputs', async t => {
+  const dir = project(t);
+  const old = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'test-fixture-private-value';
+  t.after(() => { if (old === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = old; });
+  const clean = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '-e', "process.stdout.write(process.env.OPENAI_API_KEY || 'absent')"] });
+  assert.equal(fs.readFileSync(path.join(dir, clean.stdoutPath), 'utf8'), 'absent');
+  const mutation = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '-e', "require('node:fs').writeFileSync('app.js', 'changed')"] });
+  assert.equal(mutation.passed, false);
+  assert.equal(mutation.inputChanged, true);
+});
+
+test('credential arguments are rejected before dispatch or observation history is written', async t => {
+  const dir = project(t);
+  const synthetic = 'SYNTHETIC_AUDIT_VALUE';
+  for (const args of [
+    ['--api-key', synthetic], ['--token', synthetic], ['--password', synthetic],
+    [`--api-key=${synthetic}`], [`--access-token=${synthetic}`],
+    ['--authorization', synthetic], ['Authorization: Bearer ' + synthetic],
+    ['Bearer ' + synthetic], ['https://fixture-user:' + synthetic + '@example.invalid']
+  ]) {
+    await assert.rejects(observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+      argv: ['node', '-e', 'process.exit(0)', '--', ...args] }), error => {
+      assert.match(error.message, /arguments.*credentials/i);
+      assert.equal(error.message.includes(synthetic), false);
+      return true;
+    });
+  }
+  assert.equal(fs.existsSync(path.join(dir, '.asef/editor/observations')), false);
+  assert.equal(fs.existsSync(path.join(dir, '.asef/editor/observation-sequence.json')), false);
+});
+
+test('timeout settles when a detached descendant retains output pipes without claiming cleanup', {
+  skip: process.platform === 'win32' ? 'Reproduces POSIX detached process-group pipe inheritance.' : false
+}, async t => {
+  const dir = project(t);
+  const pidFile = path.join(dir, '.asef/editor/retained-pipe.pid');
+  const cleanup = () => {
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(-pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
+    }
+  };
+  t.after(cleanup);
+  const code = "const cp=require('node:child_process');const fs=require('node:fs');" +
+    "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'inherit'});" +
+    "fs.writeFileSync('.asef/editor/retained-pipe.pid',String(child.pid));child.unref();process.exit(0);";
+  let guard;
+  const deadline = new Promise((resolve, reject) => {
+    guard = setTimeout(() => { cleanup(); reject(new Error('Observation did not settle within its bounded termination grace.')); }, 8000);
+  });
+  try {
+    const record = await Promise.race([deadline, observeEditorCommand(dir, {
+      kind: 'browser', hostObservation: true, timeoutMs: 3000, argv: ['node', '-e', code]
+    })]);
+    assert.equal(fs.existsSync(pidFile), true, 'detached child must actually have started');
+    assert.equal(record.exitCode, 124);
+    assert.equal(record.passed, false);
+    assert.equal(record.cleanupUncertain, true);
+    assert.equal(record.outputIncomplete, true);
+    assert.equal(readEditorObservations(dir).find(item => item.id === record.id).passed, false);
+  } finally { clearTimeout(guard); cleanup(); }
+});
+
+test('build output is distinct from source freshness and captured logs are validated', async t => {
+  const dir = project(t);
+  const before = computeEditorSourceHash(dir);
+  const build = await observeEditorCommand(dir, { kind: 'build', hostObservation: true,
+    argv: ['node', '-e', "const fs = require('node:fs'); fs.mkdirSync('dist'); fs.writeFileSync('dist/index.html', '<h1>Hello</h1>'); console.log('built')"] });
+  assert.equal(build.passed, true);
+  assert.equal(computeEditorSourceHash(dir), before);
+  fs.writeFileSync(path.join(dir, build.stdoutPath), 'tampered');
+  assert.throws(() => readEditorObservations(dir), /observation|digest|modified/i);
+});
+
+test('managed observation destinations reject symlink and hardlink substitution', async t => {
+  const dir = project(t);
+  const record = await observeEditorCommand(dir, { kind: 'test', hostObservation: true, argv: ['node', '-e', 'process.exit(0)'] });
+  const original = path.join(dir, record.stdoutPath);
+  const outside = path.join(dir, 'outside.log');
+  fs.writeFileSync(outside, 'sentinel');
+  fs.unlinkSync(original);
+  fs.linkSync(outside, original);
+  assert.throws(() => readEditorObservations(dir), /link|regular|private|observation/i);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'sentinel');
+});
