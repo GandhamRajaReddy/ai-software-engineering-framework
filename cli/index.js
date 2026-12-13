@@ -21,6 +21,7 @@ const { ProductionRelease } = require('../engine/deployment/production-release')
 const { signOperatorApproval } = require('../engine/governance/operator-identity');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
+const { configureIdeHost } = require('./ide-host-setup');
 
 function printHelp() {
   console.log(`
@@ -67,7 +68,7 @@ Core Workflow Commands (Orchestration Engine):
   pipeline auto-run                 Run the isolated create workflow
 
 Tool & Audit Commands:
-  init [targetDir]                  Scaffold the 6-stage lifecycle & contracts in a project
+  init [targetDir] [--ide all|auto|antigravity|codex|claude]  Scaffold lifecycle and configure IDE-hosted MCP
   evaluate-stack [options]          Evaluate user-proposed stack vs optimal architecture
   verify [testCommand]              Execute tests and collect audit-grade verification evidence
     [--traceability-contract <path>]  Require current isolated requirement-to-test acceptance
@@ -97,7 +98,7 @@ Examples:
 `);
 }
 
-function handleInit(targetDir = '.') {
+function handleInit(targetDir = '.', options = {}) {
   const resolved = path.resolve(process.cwd(), targetDir);
   console.log(`🚀 Initializing AI Software Engineering Framework in: ${resolved}`);
 
@@ -138,7 +139,11 @@ function handleInit(targetDir = '.') {
     console.log(`  + Created ACTIVE_CONTEXT.md`);
   }
 
-  console.log(`\n✅ Framework initialization complete. Read AI_ENTRYPOINT.md to begin.`);
+  const ideSetup = configureIdeHost(resolved, frameworkRoot, options.ide || 'all');
+  console.log(`  + Configured ASEF MCP for: ${ideSetup.hosts.join(', ')}`);
+  console.log(`  + IDE MCP server: ${ideSetup.serverPath}`);
+  console.log(`  + Docker runner image: ${ideSetup.runnerImage}`);
+  console.log(`\n✅ Framework initialization complete. Restart/trust the IDE workspace, then describe the product to its agent.`);
 }
 
 function handleDoctor() {
