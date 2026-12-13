@@ -16,6 +16,7 @@ const {
   handlePipeline,
   handleSignManifest,
   handleCreate,
+  handleDeploy,
   handleBenchmark
 } = require('../cli/index');
 
@@ -51,6 +52,13 @@ switch (command) {
     });
     break;
 
+  case 'deploy':
+    Promise.resolve().then(() => handleDeploy(args.slice(1))).catch(err => {
+      console.error(err.message || err);
+      process.exit(1);
+    });
+    break;
+
   case 'doctor':
     process.exitCode = handleDoctor() ? 0 : 1;
     break;
@@ -64,13 +72,16 @@ switch (command) {
     handleEvaluateStack(args.slice(1));
     break;
 
-  case 'verify': {
-    const verifyRes = handleVerify(args[1] || 'npm test');
-    if (!verifyRes || !verifyRes.passed) {
+  case 'verify':
+    Promise.resolve().then(() => handleVerify(args.slice(1))).then(verifyRes => {
+      if (!verifyRes || !verifyRes.passed) {
+        process.exit(1);
+      }
+    }).catch(err => {
+      console.error(err.message || err);
       process.exit(1);
-    }
+    });
     break;
-  }
 
   case 'scan-skill':
   case 'scan': {

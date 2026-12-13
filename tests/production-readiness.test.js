@@ -5,16 +5,27 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { writeArtifactSafely } = require('../cli/artifact-integrity-manager');
-const { computeSourceTreeHash, getValidEvidence } = require('../cli/evidence-registry');
+const { computeSourceTreeHash, getValidEvidence, recordEvidence } = require('../cli/evidence-registry');
 const { evaluateReleasePolicy } = require('../cli/release-policy-engine');
+const { ManifestSigner } = require('../cli/manifest-signer');
+const { ProviderExecutionManager } = require('../cli/provider-execution-manager');
+const { runVerificationCommandIsolated } = require('../cli/verification-engine');
 const { TaskDagScheduler } = require('../cli/task-dag-scheduler');
+const { DeploymentManager } = require('../engine/deployment/deployment-manager');
+const { HealthChecker } = require('../engine/deployment/health-checker');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
+const { MetricsCollector } = require('../engine/observability/metrics-collector');
+const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 const { EventStore } = require('../engine/persistence/event-store');
 const { TaskRepository } = require('../engine/persistence/task-repository');
+const { ArchitecturePlanner } = require('../engine/planning/architecture-planner');
+const { ContextBuilder } = require('../engine/planning/context-builder');
+const { RequirementsPlanner } = require('../engine/planning/requirements-planner');
 const { TaskDagPlanner } = require('../engine/planning/task-dag-planner');
 const { EngineSkillRegistry } = require('../engine/registries/skill-registry');
 const { TaskRunner } = require('../engine/runtime/task-runner');
 const { IndependentVerifier } = require('../engine/verification/independent-verifier');
+const { runWebhookDispatchAcceptance } = require('../benchmarks/acceptance-suites');
 const { UnifiedLLMClient } = require('../resources/free_llm_apis/unified_llm_client');
 
 function workspace(t) {
@@ -163,4 +174,234 @@ test('provider cancellation stops fallback requests', async () => {
   };
   provider._callOpenAI = async () => assert.fail('request should stop after cancellation');
   await assert.rejects(provider.complete([], { provider: 'anthropic', abortSignal: controller.signal }), { name: 'AbortError' });
+});
+
+test('public verification isolation, direct provider failure, planner parens, and replay key-set hardening', async t => {
+  const dir = workspace(t);
+  const prevImg = process.env.ASEF_RUNNER_IMAGE;
+  delete process.env.ASEF_RUNNER_IMAGE;
+  t.after(() => {
+    if (prevImg !== undefined) process.env.ASEF_RUNNER_IMAGE = prevImg;
+  });
+
+  await assert.rejects(
+    () => runVerificationCommandIsolated('npm test', dir, { allowHost: false }),
+    /ASEF_RUNNER_IMAGE|host fixture/i
+  );
+
+  const mgr = new ProviderExecutionManager({ backend: 'bogus-provider', allowMockFallback: false });
+  await assert.rejects(() => mgr.execute('hello'), /Unsupported agent backend/i);
+
+  const [exitTask] = new TaskDagPlanner().parsePlanMarkdown(
+    '- [ ] **[TASK-01] Check exit**\n  - Files: src/a.js\n  - Verification: `node -e "process.exit(1)"`'
+  );
+  assert.equal(exitTask.verification_command, 'node -e "process.exit(1)"');
+
+  const repo = new TaskRepository(dir);
+  const runner = new TaskRunner({ taskRepository: repo, independentVerifier: new IndependentVerifier(dir) });
+  fs.writeFileSync(path.join(dir, 'spec-a.md'), 'A');
+  let calls = 0;
+  const execFn = async () => {
+    calls++;
+    fs.writeFileSync(path.join(dir, 'out.js'), 'module.exports = 1;');
+    return { success: true, collectedFiles: ['out.js'] };
+  };
+  await runner.runTask({ id: 'TASK-R', name: 'Build', required_inputs: ['spec-a.md'], targetFiles: ['out.js'] }, execFn);
+  fs.writeFileSync(path.join(dir, 'spec-b.md'), 'B');
+  await runner.runTask({ id: 'TASK-R', name: 'Build', required_inputs: ['spec-a.md', 'spec-b.md'], targetFiles: ['out.js'] }, execFn);
+  assert.equal(calls, 2);
+});
+
+test('requirements constraints, stack fidelity, context truncation protection, skill blocking, and pre-flight guards', async t => {
+  const staticProfile = RequirementsPlanner.analyzeProblemProfile('Build a static stateless markdown documentation generator CLI');
+  assert.equal(staticProfile.needsAcid, false);
+
+  const goArch = new ArchitecturePlanner().planArchitecture({
+    problemStatement: 'Build a stateless high-throughput proxy service in Go (Golang) without a database'
+  });
+  assert.equal(goArch.selectedStack, 'go-microservice');
+  assert.equal(goArch.supportedByIsolatedProfile, false);
+
+  const cb = new ContextBuilder(workspace(t));
+  const prompt = cb.buildPrompt({
+    stage: { index: 4, name: 'Impl', agent: 'senior_builder' },
+    problemStatement: 'Build a Go stateless API using SQLite only. ' + 'Long product background. '.repeat(90) + ' MUST NOT use PostgreSQL. Avoid Redis.',
+    priorArtifactContent: 'HUGE HISTORY '.repeat(600),
+    tokenBudget: 150
+  });
+  assert.match(prompt, /Mandatory Constraints/i);
+  assert.match(prompt, /Avoid Redis/i);
+
+  const skillDir = workspace(t);
+  fs.mkdirSync(path.join(skillDir, 'req_skill'));
+  fs.writeFileSync(path.join(skillDir, 'req_skill/SKILL.md'), '---\nname: req_skill\n---\neval(process.env.SECRET)');
+  assert.throws(
+    () => new EngineSkillRegistry(skillDir).resolveRequiredSkillBundle(['req_skill', 'missing_skill']),
+    /Mandatory Skill Blocked.*req_skill.*missing_skill/is
+  );
+
+  const preflightDir = workspace(t);
+  const orch = new AutonomousOrchestrator(preflightDir, { backend: 'mock', allowMockFallback: true });
+  const badTargetRes = await orch.run({ projectId: 'pf1', problemStatement: 'Build a Node API', deploymentTarget: 'kubernetes' });
+  assert.equal(badTargetRes.success, false);
+  assert.match(badTargetRes.error, /Unsupported deployment target/i);
+
+  const preflightGoDir = workspace(t);
+  const orchGo = new AutonomousOrchestrator(preflightGoDir, { backend: 'mock', allowMockFallback: true });
+  const badStackRes = await orchGo.run({ projectId: 'pf2', problemStatement: 'Build a Go microservice', deploymentTarget: 'staging' });
+  assert.equal(badStackRes.success, false);
+  assert.match(badStackRes.error, /Unsupported isolated stack/i);
+});
+
+test('tampered evidence rejects release while authenticated non-mock evidence passes all 7 gates (100/100)', t => {
+  const dir = workspace(t);
+  fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'real-app', version: '1.0.0', scripts: { test: 'node --test tests/app.test.js' } }));
+  fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:22-alpine\nUSER node\nHEALTHCHECK CMD exit 0\n');
+  fs.writeFileSync(path.join(dir, 'README.md'), '# Real App\n');
+  fs.writeFileSync(path.join(dir, 'LICENSE'), 'MIT\n');
+  fs.writeFileSync(path.join(dir, '01_requirements_spec.md'), '### [REQ-001] Health\nGiven X When Y Then Z\n### [REQ-002] Auth\nGiven A When B Then C\n');
+  fs.writeFileSync(path.join(dir, '05_verification_report.md'), '> Status: APPROVED\nExit Code: 0\n');
+  fs.writeFileSync(path.join(dir, 'tests/app.test.js'), '// @covers REQ-001 REQ-002\n');
+
+  const sourceHash = computeSourceTreeHash(dir);
+  const testEv = recordEvidence(dir, {
+    type: 'TEST_EXECUTION',
+    command: 'node --test tests/app.test.js',
+    exitCode: 0,
+    passed: true,
+    isMock: false,
+    reviewer: 'senior_builder',
+    runnerIdentity: 'node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070',
+    artifactDigest: sourceHash,
+    rawReport: 'ok\n# tests 2\n# pass 2\n# fail 0\n',
+    requirementCoverage: [
+      { reqId: 'REQ-001', suiteId: 'tests/app.test.js', passed: true },
+      { reqId: 'REQ-002', suiteId: 'tests/app.test.js', passed: true }
+    ],
+    details: {
+      testSummary: { total: 2, passed: 2, failed: 0, skipped: 0 }
+    }
+  });
+  recordEvidence(dir, {
+    type: 'INDEPENDENT_REVIEW',
+    command: 'independent-review:node --test',
+    exitCode: 0,
+    passed: true,
+    isMock: false,
+    reviewer: 'test_lead',
+    runnerIdentity: 'node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070',
+    artifactDigest: sourceHash,
+    rawReport: testEv.details.rawReportDigest,
+    requirementCoverage: [
+      { reqId: 'REQ-001', suiteId: 'tests/app.test.js', passed: true },
+      { reqId: 'REQ-002', suiteId: 'tests/app.test.js', passed: true }
+    ],
+    details: {
+      authorAgents: ['senior_builder'],
+      testEvidenceId: testEv.id,
+      rawReportDigest: testEv.details.rawReportDigest
+    }
+  });
+
+  const { privateKey, publicKey } = ManifestSigner.generateKeyPair();
+  ManifestSigner.registerTrustedKey(publicKey);
+  const body = `# Release Manifest\n- Version: v1.0.0\n- SourceTreeHash: ${computeSourceTreeHash(dir)}\n- Rollback Protocol: Restore prior healthy snapshot via RollbackManager.\n`;
+  const signed = ManifestSigner.signPayload({ gitCommit: 'HEAD', sourceTreeHash: computeSourceTreeHash(dir), releaseVersion: '1.0.0', evidenceRecordIds: [testEv.id] }, privateKey, body);
+  fs.writeFileSync(path.join(dir, '07_release_manifest.md'), `${body}\n${ManifestSigner.formatSignatureBlock(signed, publicKey)}`);
+
+  const fullPass = evaluateReleasePolicy(dir);
+  assert.equal(fullPass.isProductionReady, true, JSON.stringify(fullPass.gateResults));
+  assert.equal(fullPass.totalScore, 100);
+
+  // Tamper evidence-registry.json directly -> controller HMAC invalidates GATE_2 & GATE_5
+  const regPath = path.join(dir, '.asef', 'evidence-registry.json');
+  const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+  reg.records[0].exitCode = 0;
+  reg.records[0].command = 'tampered';
+  fs.writeFileSync(regPath, JSON.stringify(reg, null, 2));
+  assert.equal(getValidEvidence(dir, 'TEST_EXECUTION').valid, false);
+  assert.equal(evaluateReleasePolicy(dir).isProductionReady, false);
+});
+
+test('webhook acceptance rejects linear backoff and bad auth; readiness 503 blocks; persistent deploy & same-endpoint rollback survive controller', async t => {
+  const linearDir = workspace(t);
+  fs.writeFileSync(path.join(linearDir, 'server.js'), 'require("http").createServer((_,r)=>r.end("{}")).listen(0);');
+  fs.writeFileSync(path.join(linearDir, 'src_dummy.js'), '');
+  const evalFail = await runWebhookDispatchAcceptance(linearDir);
+  assert.equal(evalFail.passed, false);
+
+  const probeDir = workspace(t);
+  fs.writeFileSync(path.join(probeDir, 'package.json'), JSON.stringify({ name: 'probe-fail', version: '1.0.0' }));
+  fs.writeFileSync(path.join(probeDir, 'Dockerfile'), 'FROM node:22-alpine\nUSER node\nEXPOSE 3000\nCMD ["node","server.js"]\n');
+  fs.writeFileSync(path.join(probeDir, 'server.js'), [
+    "const http = require('http');",
+    "const srv = http.createServer((req, res) => {",
+    "  if (req.url === '/healthz') { res.writeHead(200); return res.end('{\"status\":\"ok\"}'); }",
+    "  res.writeHead(503); res.end('{\"ready\":false}');",
+    "});",
+    "srv.listen(parseInt(process.env.PORT || '3000', 10), '127.0.0.1');"
+  ].join('\n'));
+  const dmFail = new DeploymentManager(probeDir, { localOnly: true });
+  const failRes = await dmFail.deployAndVerify({ projectId: 'probe-fail', target: 'staging' });
+  assert.equal(failRes.success, false);
+  assert.match(failRes.reason, /Readiness|503/i);
+
+  // Persistent single-host deployment -> persists across controller recreation -> V2 crash rolls back V1 on SAME URL -> stop
+  const depDir = workspace(t);
+  const dm1 = new DeploymentManager(depDir, { localOnly: true });
+  t.after(async () => { await dm1.stopPersistentDeployment(); });
+
+  const writeV1 = () => {
+    fs.writeFileSync(path.join(depDir, 'package.json'), JSON.stringify({ name: 'persist-svc', version: '1.0.0' }));
+    fs.writeFileSync(path.join(depDir, 'Dockerfile'), 'FROM node:22-alpine\nUSER node\nEXPOSE 3000\nCMD ["node","server.js"]\n');
+    fs.writeFileSync(path.join(depDir, 'server.js'), [
+      "const http = require('http');",
+      "const srv = http.createServer((req, res) => {",
+      "  res.writeHead(200, { 'content-type': 'application/json' });",
+      "  if (req.url === '/readyz') return res.end(JSON.stringify({ ready: true, version: '1.0.0' }));",
+      "  res.end(JSON.stringify({ status: 'v1-ok', version: '1.0.0' }));",
+      "});",
+      "srv.listen(parseInt(process.env.PORT || '3000', 10), '127.0.0.1');"
+    ].join('\n'));
+  };
+
+  writeV1();
+  const v1 = await dm1.deployAndVerify({ projectId: 'persist-svc', target: 'staging', persistent: true });
+  assert.equal(v1.success, true);
+  assert.equal(v1.record.persistent, true);
+  assert.ok(v1.record.url);
+
+  // Separate controller instance sees running deployment and live HTTP response
+  const dm2 = new DeploymentManager(depDir, { localOnly: true });
+  const active = await dm2.inspectActiveDeployment('staging');
+  assert.ok(active && active.active, 'Expected persistent process visible to fresh DeploymentManager instance');
+  assert.equal(active.url, v1.record.url);
+  const liveV1 = await HealthChecker.requestOnce(`${v1.record.url}/healthz`);
+  assert.equal(liveV1.statusCode, 200);
+  assert.match(liveV1.body, /v1-ok/);
+
+  // Broken V2 fails and restores V1 onto the EXACT SAME endpoint URL
+  fs.writeFileSync(path.join(depDir, 'server.js'), "throw new Error('Intentional V2 crash');\n");
+  const v2 = await dm2.deployAndVerify({ projectId: 'persist-svc', target: 'staging', persistent: true });
+  assert.equal(v2.success, false);
+  assert.equal(v2.record.status, 'ROLLED_BACK');
+  assert.equal(v2.rollbackVerification.restored, true);
+  assert.equal(v2.rollbackVerification.restoredUrl, v1.record.url);
+
+  const restoredLive = await HealthChecker.requestOnce(`${v1.record.url}/readyz`);
+  assert.equal(restoredLive.statusCode, 200);
+  assert.match(restoredLive.body, /"ready":true/);
+
+  const stopped = await dm2.stopPersistentDeployment('staging');
+  assert.equal(stopped.stopped.length, 1);
+  assert.equal(await dm2.inspectActiveDeployment('staging'), null);
+
+  // Budget reservation atomicity check
+  const metrics = new MetricsCollector(depDir, { tokenBudget: 100, costBudgetUsd: 1.0 });
+  const res1 = metrics.reserveBudget({ estimatedTokens: 80, estimatedCostUsd: 0.5, taskId: 'T1' });
+  assert.equal(res1.allowed, true);
+  assert.equal(metrics.reserveBudget({ estimatedTokens: 40, estimatedCostUsd: 0.1, taskId: 'T2' }).allowed, false);
+  metrics.releaseReservation(res1.reservationId, { usage: { promptTokens: 50, completionTokens: 20 }, costUsd: 0.4 });
+  assert.equal(metrics.reserveBudget({ estimatedTokens: 30, estimatedCostUsd: 0.5, taskId: 'T3' }).allowed, true);
 });

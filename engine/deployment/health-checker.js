@@ -4,8 +4,52 @@
  */
 
 const http = require('http');
+const https = require('https');
 
 class HealthChecker {
+  static requestOnce(url, { method = 'GET', body = null, headers = {}, timeoutMs = 2500 } = {}) {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(url);
+      const client = parsed.protocol === 'https:' ? https : http;
+      const payload = body !== null && body !== undefined
+        ? (typeof body === 'string' ? body : JSON.stringify(body))
+        : null;
+      const reqHeaders = { ...headers };
+      if (payload !== null && !reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
+        reqHeaders['Content-Type'] = 'application/json';
+      }
+      if (payload !== null && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
+        reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+      }
+
+      const req = client.request(parsed, { method, headers: reqHeaders, timeout: timeoutMs }, (resp) => {
+        let respBody = '';
+        resp.on('data', d => { respBody += d.toString(); });
+        resp.on('end', () => {
+          resolve({ statusCode: resp.statusCode, body: respBody, headers: resp.headers });
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('HTTP probe request timeout'));
+      });
+      req.on('error', reject);
+      if (payload !== null) {
+        req.write(payload);
+      }
+      req.end();
+    });
+  }
+
+  static _tryParseJson(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+  }
+
   /**
    * Polls a target URL until HTTP 2xx or timeout expires
    */
@@ -17,20 +61,7 @@ class HealthChecker {
 
     while ((Date.now() - startTime) < timeoutMs) {
       try {
-        const res = await new Promise((resolve, reject) => {
-          const req = http.get(url, { timeout: 2500 }, (resp) => {
-            let body = '';
-            resp.on('data', d => { body += d.toString(); });
-            resp.on('end', () => {
-              resolve({ statusCode: resp.statusCode, body });
-            });
-          });
-          req.on('timeout', () => {
-            req.destroy();
-            reject(new Error('HTTP probe request timeout'));
-          });
-          req.on('error', reject);
-        });
+        const res = await this.requestOnce(url, { timeoutMs: Math.min(2500, timeoutMs) });
 
         lastStatus = res.statusCode;
         lastBody = res.body;
@@ -58,6 +89,160 @@ class HealthChecker {
       latencyMs: Date.now() - startTime,
       error: lastError || `Endpoint returned HTTP ${lastStatus}`,
       bodySnippet: lastBody ? lastBody.slice(0, 300) : null
+    };
+  }
+
+  /**
+   * Executes independent mandatory deployment probes:
+   * 1. Liveness (/healthz or /api/healthz)
+   * 2. Dependency Readiness (/readyz or /api/readyz) — never skipped when liveness returns 200
+   * 3. Optional Release Identity validation (service / version)
+   * 4. Optional Business Transaction verification
+   */
+  static async verifyMandatoryProbes(baseUrl, {
+    livenessPaths = ['/healthz', '/api/healthz'],
+    readinessPaths = ['/readyz', '/api/readyz'],
+    requireReady = true,
+    expectedService = null,
+    expectedVersion = null,
+    businessProbe = null,
+    timeoutMs = 6000,
+    intervalMs = 200
+  } = {}) {
+    const base = String(baseUrl || '').replace(/\/+$/, '');
+    const endpoints = [];
+    const reasons = [];
+
+    // 1. Liveness probe
+    let liveness = null;
+    for (const lp of livenessPaths) {
+      const probe = await this.probeEndpoint(`${base}${lp}`, {
+        timeoutMs: Math.min(timeoutMs, 2500),
+        intervalMs
+      });
+      endpoints.push({ kind: 'liveness', ...probe });
+      liveness = probe;
+      if (probe.passed) break;
+    }
+    if (!liveness || !liveness.passed) {
+      reasons.push(liveness?.error || 'Liveness probe failed (/healthz)');
+      return {
+        passed: false,
+        liveness,
+        readiness: null,
+        identity: { checked: false, passed: false },
+        business: null,
+        endpoints,
+        reason: reasons.join('; ')
+      };
+    }
+
+    // 2. Independent Readiness probe (must NOT short-circuit on liveness pass)
+    let readiness = null;
+    for (const rp of readinessPaths) {
+      const targetUrl = `${base}${rp}`;
+      const startTime = Date.now();
+      let res = null;
+      let errMsg = null;
+      while ((Date.now() - startTime) < Math.min(timeoutMs, 2000)) {
+        try {
+          res = await this.requestOnce(targetUrl, { timeoutMs: 2000 });
+          break;
+        } catch (err) {
+          errMsg = err.message;
+          await new Promise(r => setTimeout(r, intervalMs));
+        }
+      }
+
+      if (!res) {
+        readiness = { url: targetUrl, kind: 'readiness', passed: false, statusCode: null, error: errMsg || 'Readiness probe unreachable' };
+        endpoints.push(readiness);
+        continue;
+      }
+
+      // Allow fallback path (e.g. /api/readyz) only when /readyz is not routed (404/405)
+      if ((res.statusCode === 404 || res.statusCode === 405) && rp !== readinessPaths[readinessPaths.length - 1]) {
+        endpoints.push({ url: targetUrl, kind: 'readiness', passed: false, statusCode: res.statusCode, bodySnippet: res.body.slice(0, 300) });
+        continue;
+      }
+
+      const json = this._tryParseJson(res.body);
+      const semanticReady = !json || (json.ready !== false && !['unhealthy', 'degraded', 'not_ready'].includes(String(json.status || '').toLowerCase()));
+      const httpOk = res.statusCode >= 200 && res.statusCode < 300;
+      const passed = httpOk && semanticReady;
+
+      readiness = {
+        url: targetUrl,
+        kind: 'readiness',
+        passed,
+        statusCode: res.statusCode,
+        bodySnippet: res.body.slice(0, 300),
+        error: passed ? null : (!httpOk ? `Readiness returned HTTP ${res.statusCode}` : `Readiness reported not ready (${res.body.slice(0, 120)})`)
+      };
+      endpoints.push(readiness);
+      break;
+    }
+
+    if (requireReady && (!readiness || !readiness.passed)) {
+      reasons.push(readiness?.error || 'Readiness probe failed (/readyz)');
+    }
+
+    // 3. Optional Release Identity verification
+    const identity = { checked: Boolean(expectedService || expectedVersion), passed: true, mismatch: null };
+    if (identity.checked) {
+      const payload = this._tryParseJson(readiness?.bodySnippet) || this._tryParseJson(liveness?.bodySnippet) || {};
+      if (expectedService && payload.service && payload.service !== expectedService) {
+        identity.passed = false;
+        identity.mismatch = `Expected service "${expectedService}", got "${payload.service}"`;
+      }
+      if (expectedVersion && payload.version && payload.version !== expectedVersion) {
+        identity.passed = false;
+        identity.mismatch = `Expected version "${expectedVersion}", got "${payload.version}"`;
+      }
+      if (!identity.passed) {
+        reasons.push(identity.mismatch);
+      }
+    }
+
+    // 4. Optional Business Transaction verification
+    let business = null;
+    if (businessProbe && businessProbe.path) {
+      const targetUrl = `${base}${businessProbe.path}`;
+      try {
+        const res = await this.requestOnce(targetUrl, {
+          method: businessProbe.method || 'GET',
+          body: businessProbe.body ?? null,
+          headers: businessProbe.headers || {},
+          timeoutMs: 2500
+        });
+        const expected = businessProbe.expectedStatus || 200;
+        const statusOk = res.statusCode === expected || (!businessProbe.expectedStatus && res.statusCode >= 200 && res.statusCode < 300);
+        const bodyOk = typeof businessProbe.validateBody === 'function' ? Boolean(businessProbe.validateBody(res)) : true;
+        business = {
+          url: targetUrl,
+          kind: 'business',
+          passed: statusOk && bodyOk,
+          statusCode: res.statusCode,
+          bodySnippet: String(res.body || '').slice(0, 300),
+          error: (statusOk && bodyOk) ? null : `Business probe failed (HTTP ${res.statusCode})`
+        };
+      } catch (err) {
+        business = { url: targetUrl, kind: 'business', passed: false, statusCode: null, error: err.message };
+      }
+      endpoints.push(business);
+      if (!business.passed) {
+        reasons.push(business.error);
+      }
+    }
+
+    return {
+      passed: reasons.length === 0,
+      liveness,
+      readiness,
+      identity,
+      business,
+      endpoints,
+      reason: reasons.length > 0 ? reasons.join('; ') : null
     };
   }
 }

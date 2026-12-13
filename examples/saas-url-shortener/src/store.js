@@ -25,7 +25,7 @@ class LinkStore {
     this.clicks = []; // array of click events
     this.ipSalt = options.ipSalt || crypto.randomBytes(16).toString('hex');
     this.cache = new Map(); // LRU memory cache
-    this.maxCacheSize = 5000;
+    this.maxCacheSize = options.maxCacheSize || 5000;
     this.pgPool = null;
     this.isInitialized = false;
   }
@@ -108,8 +108,12 @@ class LinkStore {
           createdAt: row.created_at ? (row.created_at.toISOString ? row.created_at.toISOString() : String(row.created_at)) : new Date().toISOString(),
           clicksCount: parseInt(row.clicks_count || '0', 10)
         };
+        if (this.links.size >= this.maxCacheSize) {
+          const oldestLink = this.links.keys().next().value;
+          this.links.delete(oldestLink);
+        }
         this.links.set(record.slug, record);
-        this.cache.set(record.slug, record.destinationUrl);
+        this.updateCache(record.slug, record.destinationUrl);
       }
     } finally {
       client.release();
@@ -203,8 +207,12 @@ class LinkStore {
       );
     }
 
+    if (this.links.size >= this.maxCacheSize) {
+      const oldestLink = this.links.keys().next().value;
+      this.links.delete(oldestLink);
+    }
     this.links.set(slug, record);
-    this.cache.set(slug, record.destinationUrl);
+    this.updateCache(slug, record.destinationUrl);
     this.persist();
 
     return record;
@@ -215,7 +223,9 @@ class LinkStore {
    */
   async getDestination(slug) {
     if (this.cache.has(slug)) {
-      return this.cache.get(slug);
+      const val = this.cache.get(slug);
+      this.updateCache(slug, val);
+      return val;
     }
 
     if (this.links.has(slug)) {
@@ -225,7 +235,7 @@ class LinkStore {
     }
 
     if (this.pgPool) {
-      const res = await this.pgPool.query('SELECT destination_url FROM links WHERE slug = $1', [slug]);
+      const res = await this.pgPool.query('SELECT destination_url, tenant_id FROM links WHERE slug = $1', [slug]);
       if (res.rows.length > 0) {
         const dest = res.rows[0].destination_url;
         this.updateCache(slug, dest);
@@ -237,7 +247,9 @@ class LinkStore {
   }
 
   updateCache(slug, destinationUrl) {
-    if (this.cache.size >= this.maxCacheSize) {
+    if (this.cache.has(slug)) {
+      this.cache.delete(slug);
+    } else if (this.cache.size >= this.maxCacheSize) {
       const oldest = this.cache.keys().next().value;
       this.cache.delete(oldest);
     }
@@ -258,20 +270,25 @@ class LinkStore {
 
     const clickRecord = {
       slug,
-      tenantId: tenantId || 'default-tenant',
+      tenantId: tenantId || null,
       timestamp: new Date().toISOString(),
       visitorId: this.hashIp(ip),
       userAgent: (userAgent || 'unknown').slice(0, 150),
       referer: (referer || 'direct').slice(0, 200)
     };
 
-    this.clicks.push(clickRecord);
-
     if (this.pgPool) {
       const client = await this.pgPool.connect();
       try {
         await client.query('BEGIN');
-        await client.query('UPDATE links SET clicks_count = clicks_count + 1 WHERE slug = $1', [slug]);
+        const updRes = await client.query(
+          'UPDATE links SET clicks_count = clicks_count + 1 WHERE slug = $1 RETURNING tenant_id',
+          [slug]
+        );
+        const resolvedTenant = (updRes && Array.isArray(updRes.rows) && updRes.rows[0]?.tenant_id)
+          || tenantId
+          || 'default-tenant';
+        clickRecord.tenantId = resolvedTenant;
         await client.query(
           'INSERT INTO clicks (slug, tenant_id, visitor_id, user_agent, referer, timestamp) VALUES ($1, $2, $3, $4, $5, $6)',
           [clickRecord.slug, clickRecord.tenantId, clickRecord.visitorId, clickRecord.userAgent, clickRecord.referer, clickRecord.timestamp]
@@ -283,7 +300,14 @@ class LinkStore {
       } finally {
         client.release();
       }
+    } else {
+      clickRecord.tenantId = tenantId || 'default-tenant';
     }
+
+    if (this.clicks.length >= this.maxCacheSize) {
+      this.clicks.shift();
+    }
+    this.clicks.push(clickRecord);
 
     this.persist();
     return true;

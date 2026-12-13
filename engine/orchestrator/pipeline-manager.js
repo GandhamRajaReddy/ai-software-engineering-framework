@@ -12,6 +12,7 @@ const crypto = require('node:crypto');
 const path = require('path');
 const { LifecycleController, PIPELINE_STATES } = require('./lifecycle-controller');
 const { ExecutionCoordinator } = require('./execution-coordinator');
+const { DeploymentManager } = require('../deployment/deployment-manager');
 
 class AutonomousOrchestrator {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -106,7 +107,21 @@ class AutonomousOrchestrator {
     let executableTasks = [];
 
     try {
+      const targetCheck = DeploymentManager.validateTargetCapability(runOptions.deploymentTarget || 'staging');
+      if (!targetCheck.valid) {
+        throw new Error(targetCheck.reason);
+      }
+      const preflightArch = coordinator.archPlanner.planArchitecture({
+        problemStatement,
+        proposedStack: runOptions.proposedStack || state.selectedStack || state.proposedStack,
+        deploymentTarget: runOptions.deploymentTarget
+      });
+      if (!coordinator.isFixture && !preflightArch.supportedByIsolatedProfile) {
+        throw new Error(`Unsupported isolated stack "${preflightArch.selectedStack}". The current runtime supports Node.js.`);
+      }
+
       coordinator.prepareExecution();
+
       // 1. Problem Ingestion & Requirements
       if (state.currentStageIndex <= 1) {
         await coordinator.runAnalysisAndRequirements(problemStatement, runOptions, this.abortController);
@@ -213,9 +228,14 @@ class AutonomousOrchestrator {
         success: relRes.success,
         lifecycleState: finalState.lifecycleState,
         projectStatus: implRes.success ? 'VERIFIED' : 'FAILED',
-        deploymentStatus: relRes.deploymentResult?.success && relRes.deploymentResult.record && coordinator.isFixture
-          ? 'FIXTURE SMOKE CHECK'
-          : 'NOT DEPLOYED',
+        deploymentStatus: relRes.deploymentStatus
+          || (relRes.deploymentResult?.success && relRes.deploymentResult.record && coordinator.isFixture
+            ? 'FIXTURE SMOKE CHECK'
+            : (relRes.deploymentResult?.record?.status === 'HEALTHY' && relRes.deploymentResult?.record?.persistent
+              ? `ACTIVE (${relRes.deploymentResult.record.url})`
+              : (relRes.deploymentResult?.record?.status === 'ROLLED_BACK'
+                ? `ROLLED_BACK (${relRes.deploymentResult.record.url || 'restored'})`
+                : 'NOT DEPLOYED'))),
         releaseStatus: coordinator.isFixture && relRes.releaseStatus === 'APPROVED'
           ? 'FIXTURE PASSED'
           : relRes.releaseStatus || (relRes.awaitingApproval ? 'APPROVAL_REQUIRED' : 'BLOCKED'),

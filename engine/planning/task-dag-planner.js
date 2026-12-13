@@ -48,9 +48,14 @@ class TaskDagPlanner {
       }
 
       const verifyMatch = body.match(/Verification:\*{0,2}\s*([^\r\n]+)/i);
-      const verificationCommand = verifyMatch
-        ? verifyMatch[1].replace(/[`*]/g, '').replace(/\([^)]*\)/g, '').trim()
-        : null;
+      let verificationCommand = null;
+      if (verifyMatch) {
+        const rawVerify = verifyMatch[1].trim();
+        const backtickMatch = rawVerify.match(/`([^`]+)`/);
+        verificationCommand = backtickMatch
+          ? backtickMatch[1].trim()
+          : rawVerify.replace(/[*]/g, '').trim();
+      }
 
       const agentMatch = body.match(/Assigned Agent:\*{0,2}\s*([^\r\n]+)/i);
       const explicitAgent = agentMatch ? agentMatch[1].replace(/[`*\s]/g, '').trim().toLowerCase() : null;
@@ -106,9 +111,21 @@ class TaskDagPlanner {
    * Dynamically synthesizes a tailored DAG matching exact project needs (skipping UI on API-only apps!)
    */
   synthesizeDefaultDag({ profile = {}, architecture = {}, deploymentTarget = 'staging' } = {}) {
-    const isPython = (architecture.selectedStack || '').includes('fastapi') || (architecture.selectedStack || '').includes('django');
-    const isNode = !isPython && !(architecture.selectedStack || '').includes('go');
+    const stack = (architecture.selectedStack || '').toLowerCase();
+    const isGo = stack.includes('go');
+    const isJava = stack.includes('spring') || stack.includes('java');
+    const isPython = stack.includes('fastapi') || stack.includes('django');
+    const isNode = !isPython && !isGo && !isJava;
+    const needsDatabase = profile.explicitNoDatabase ? false : (profile.needsAcid !== false || !profile.explicitNoDatabase);
     const tasks = [];
+
+    const manifestFiles = isGo
+      ? ['go.mod', 'README.md', '.env.example', 'LICENSE']
+      : (isJava
+        ? ['pom.xml', 'README.md', '.env.example', 'LICENSE']
+        : (isPython
+          ? ['requirements.txt', 'README.md', '.env.example', 'LICENSE']
+          : ['package.json', 'README.md', '.env.example', 'LICENSE']));
 
     tasks.push({
       task_id: 'TASK-001',
@@ -117,66 +134,82 @@ class TaskDagPlanner {
       description: 'Initialize project manifest, environment schema, and README without placeholder stubs.',
       assigned_agent: 'senior_builder',
       dependencies: [],
-      target_files: isNode ? ['package.json', 'README.md', '.env.example', 'LICENSE'] : ['requirements.txt', 'README.md', '.env.example', 'LICENSE'],
+      target_files: manifestFiles,
       required_inputs: ['01_requirements_spec.md', '02_tech_decision_record.md'],
-      expected_artifacts: isNode ? ['package.json', 'README.md'] : ['requirements.txt', 'README.md'],
+      expected_artifacts: [manifestFiles[0], 'README.md'],
       skills: architecture.recommendedSkills || ['database-engineering']
     });
 
-    tasks.push({
-      task_id: 'TASK-002',
-      stage: '04',
-      title: 'Database Schema, Migrations & Tenant Context',
-      description: 'Implement relational schema, tenant isolation boundaries, and persistence store.',
-      assigned_agent: 'senior_builder',
-      dependencies: ['TASK-001'],
-      target_files: isNode
-        ? [
-            'src/db/store.js',
-            'src/db/schema.sql',
-            ...(profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration ? ['src/queue.js'] : []),
-            ...(profile.aiIntegration ? ['src/inference.js'] : [])
-          ]
-        : [
-            'app/core/database.py',
-            'app/models/entities.py',
-            ...(profile.aiIntegration ? ['app/core/inference.py'] : [])
-          ],
-      required_inputs: ['02_tech_decision_record.md'],
-      expected_artifacts: isNode ? ['src/db/store.js'] : ['app/core/database.py'],
-      skills: ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering']
-    });
+    let lastBackendDep = 'TASK-001';
+    if (needsDatabase || profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration) {
+      const dbFiles = isGo
+        ? ['internal/db/store.go', 'migrations/001_init.sql']
+        : (isJava
+          ? ['src/main/java/com/app/db/Store.java', 'src/main/resources/schema.sql']
+          : (isNode
+            ? [
+                'src/db/store.js',
+                'src/db/schema.sql',
+                ...(profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration ? ['src/queue.js'] : []),
+                ...(profile.aiIntegration ? ['src/inference.js'] : [])
+              ]
+            : [
+                'app/core/database.py',
+                'app/models/entities.py',
+                ...(profile.aiIntegration ? ['app/core/inference.py'] : [])
+              ]));
+      tasks.push({
+        task_id: 'TASK-002',
+        stage: '04',
+        title: 'Database Schema, Migrations & Tenant Context',
+        description: 'Implement relational schema, tenant isolation boundaries, and persistence store.',
+        assigned_agent: 'senior_builder',
+        dependencies: ['TASK-001'],
+        target_files: dbFiles,
+        required_inputs: ['02_tech_decision_record.md'],
+        expected_artifacts: [dbFiles[0]],
+        skills: ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering']
+      });
+      lastBackendDep = 'TASK-002';
+    }
 
+    const coreTaskId = needsDatabase || profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration ? 'TASK-003' : 'TASK-002';
+    const coreFiles = isGo
+      ? ['internal/auth/auth.go', 'cmd/server/main.go']
+      : (isJava
+        ? ['src/main/java/com/app/security/SecurityConfig.java', 'src/main/java/com/app/Application.java']
+        : (isNode ? ['src/auth.js', 'server.js'] : ['app/core/security.py', 'app/main.py']));
     tasks.push({
-      task_id: 'TASK-003',
+      task_id: coreTaskId,
       stage: '04',
       title: 'Domain Logic, Auth Security & API Routes',
       description: 'Implement authenticated domain endpoints, health/readiness probes (/healthz, /readyz), and security guards.',
       assigned_agent: 'senior_builder',
-      dependencies: ['TASK-002'],
-      target_files: isNode ? ['src/auth.js', 'server.js'] : ['app/core/security.py', 'app/main.py'],
+      dependencies: [lastBackendDep],
+      target_files: coreFiles,
       required_inputs: ['01_requirements_spec.md', '02_tech_decision_record.md'],
-      expected_artifacts: isNode ? ['src/auth.js', 'server.js'] : ['app/core/security.py', 'app/main.py'],
+      expected_artifacts: coreFiles,
       skills: ['backend-security', 'api-design-principles', 'surgical-implementation-tdd']
     });
 
-    const integrationDeps = ['TASK-003'];
+    const integrationDeps = [coreTaskId];
 
     // Only activate Frontend / UI task if requirements actually call for a UI/dashboard!
     if (profile.needsFrontend || profile.needsDashboard || profile.needsSeo) {
+      const uiTaskId = `TASK-00${tasks.length + 1}`;
       tasks.push({
-        task_id: 'TASK-004',
+        task_id: uiTaskId,
         stage: '04',
         title: 'User Interface & Analytics Dashboard',
         description: 'Build responsive web dashboard interacting with the authenticated backend APIs.',
         assigned_agent: 'design_critic',
-        dependencies: ['TASK-003'],
+        dependencies: [coreTaskId],
         target_files: ['public/index.html'],
-        required_inputs: ['01_requirements_spec.md', 'server.js'],
+        required_inputs: ['01_requirements_spec.md', coreFiles[coreFiles.length - 1]],
         expected_artifacts: ['public/index.html'],
         skills: ['frontend-design', 'web-design-guidelines', 'minimalist-ui']
       });
-      integrationDeps.push('TASK-004');
+      integrationDeps.push(uiTaskId);
     }
 
     const testTaskId = `TASK-00${tasks.length + 1}`;
@@ -187,7 +220,7 @@ class TaskDagPlanner {
       description: 'Implement comprehensive automated tests verifying business logic, tenant isolation, security, and error paths.',
       assigned_agent: 'senior_builder',
       dependencies: integrationDeps,
-      target_files: isNode ? ['tests/app.test.js'] : ['tests/test_api.py'],
+      target_files: isGo ? ['internal/app/app_test.go'] : (isJava ? ['src/test/java/com/app/ApplicationTest.java'] : (isNode ? ['tests/app.test.js'] : ['tests/test_api.py'])),
       required_inputs: ['01_requirements_spec.md'],
       expected_artifacts: isNode ? ['tests/app.test.js'] : ['tests/test_api.py'],
       skills: ['backend-testing', 'surgical-implementation-tdd']

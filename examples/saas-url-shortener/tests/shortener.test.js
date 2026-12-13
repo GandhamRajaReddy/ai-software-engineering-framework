@@ -310,3 +310,36 @@ test('E2E HTTP Server: Endpoints, Public 302 Redirect, and Health Check', async 
   const analyticsData = await analyticsRes.json();
   assert.strictEqual(analyticsData.totalClicks, 1);
 });
+
+test('Link Store Hardening: Bounded Cache Eviction and Cross-Replica PostgreSQL Tenant Attribution', async () => {
+  const bounded = new LinkStore({ maxCacheSize: 2 });
+  await bounded.init();
+  await bounded.createLink({ url: 'https://a.example.com', customSlug: 'slug-one', tenantId: 'tenant-1' });
+  await bounded.createLink({ url: 'https://b.example.com', customSlug: 'slug-two', tenantId: 'tenant-2' });
+  await bounded.createLink({ url: 'https://c.example.com', customSlug: 'slug-three', tenantId: 'tenant-3' });
+  assert.strictEqual(bounded.cache.size, 2);
+  assert.strictEqual(bounded.links.size, 2);
+  assert.strictEqual(bounded.cache.has('slug-one'), false);
+
+  // Replica B simulation with empty in-memory cache must resolve tenantId from PostgreSQL UPDATE ... RETURNING tenant_id
+  const executedSql = [];
+  const replicaB = new LinkStore();
+  replicaB.pgPool = {
+    async connect() {
+      return {
+        async query(sql, params) {
+          executedSql.push({ sql, params });
+          if (/UPDATE links SET clicks_count/i.test(sql)) {
+            return { rows: [{ tenant_id: 'tenant-remote' }] };
+          }
+          return { rows: [] };
+        },
+        release() {}
+      };
+    }
+  };
+  await replicaB.recordClick('remote-slug', { ip: '198.51.100.77', userAgent: 'UA', referer: 'https://ref.test' });
+  const insertCall = executedSql.find(q => /INSERT INTO clicks/i.test(q.sql));
+  assert.ok(insertCall, 'Expected PostgreSQL INSERT INTO clicks');
+  assert.strictEqual(insertCall.params[1], 'tenant-remote');
+});

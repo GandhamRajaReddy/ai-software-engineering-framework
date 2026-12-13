@@ -41,10 +41,13 @@ function evaluateReleasePolicy(projectDir = process.cwd()) {
   let reqPassed = false;
   let reqEvidence = 'Missing formal requirements document (01_requirements_spec.md).';
   let foundReqFile = reqFiles.find(f => fs.existsSync(path.join(resolvedDir, f)));
+  let declaredReqIds = [];
 
   if (foundReqFile) {
     const reqContent = fs.readFileSync(path.join(resolvedDir, foundReqFile), 'utf8');
-    const hasReqId = /\[?REQ-[0-9]{3}\]?/i.test(reqContent);
+    const matches = reqContent.match(/REQ-[0-9]{3}/gi) || [];
+    declaredReqIds = Array.from(new Set(matches.map(m => m.toUpperCase())));
+    const hasReqId = declaredReqIds.length > 0;
     const hasAcceptanceCriteria = /(acceptance criteria|given.*when.*then|AC-[0-9]{3})/i.test(reqContent);
 
     if (hasReqId && hasAcceptanceCriteria) {
@@ -72,9 +75,12 @@ function evaluateReleasePolicy(projectDir = process.cwd()) {
   let testEvidenceMsg = '';
 
   const counts = testEvidence.record?.details?.testSummary;
-  if (testEvidence.valid && Number.isSafeInteger(counts?.total) && counts.total > 0 && counts.passed === counts.total) {
+  const runnerId = testEvidence.record?.details?.runnerIdentity;
+  if (testEvidence.valid && runnerId && Number.isSafeInteger(counts?.total) && counts.total > 0 && counts.passed === counts.total) {
     testPassed = true;
-    testEvidenceMsg = `Fresh test evidence verified (Command: "${testEvidence.record.command}", Exit Code 0, Commit: ${testEvidence.record.sourceCommit || 'uncommitted'}, Hash: ${testEvidence.record.sourceHash.slice(0, 8)}).`;
+    testEvidenceMsg = `Authenticated test evidence verified (Runner: "${runnerId}", Command: "${testEvidence.record.command}", Exit Code 0, Hash: ${testEvidence.record.sourceHash.slice(0, 8)}).`;
+  } else if (testEvidence.tampered) {
+    testEvidenceMsg = `BLOCKED: ${testEvidence.reason}`;
   } else if (testEvidence.stale) {
     testEvidenceMsg = `BLOCKED: Test evidence is stale. Source files were modified after tests were executed. Run tests again.`;
   } else if (testEvidence.isMock) {
@@ -150,12 +156,54 @@ function evaluateReleasePolicy(projectDir = process.cwd()) {
   });
 
   // -------------------------------------------------------------
-  // GATE 5: Independent Review & Surgical Scope (10%)
+  // GATE 5: Independent Acceptance & Authenticated Review Authority (10%)
   // -------------------------------------------------------------
+  const NON_VERIFIER_AUTHOR_ROLES = new Set(['senior_builder', 'design_critic', 'devops_engineer', 'requirements_analyst', 'system_architect', 'task_planner']);
+  const reviewEvidence = getValidEvidence(resolvedDir, 'INDEPENDENT_REVIEW');
+  let gate5Passed = false;
+  let gate5Evidence = 'An authenticated, digest-bound independent review covering all mandatory requirements is required.';
+
+  if (!testPassed) {
+    gate5Evidence = 'BLOCKED: Gate 5 requires valid authenticated TEST_EXECUTION evidence (Gate 2) first.';
+  } else if (!reviewEvidence.valid) {
+    gate5Evidence = `BLOCKED: ${reviewEvidence.reason}`;
+  } else {
+    const rev = reviewEvidence.record;
+    const revDetails = rev.details || {};
+    const testRec = testEvidence.record;
+    const revAuthors = Array.isArray(revDetails.authorAgents) ? revDetails.authorAgents.map(a => String(a).toLowerCase()) : [];
+    const reviewerNorm = String(rev.reviewer || '').trim().toLowerCase();
+
+    const reviewerAuthorized = Boolean(reviewerNorm) &&
+      !NON_VERIFIER_AUTHOR_ROLES.has(reviewerNorm) &&
+      !revAuthors.includes(reviewerNorm);
+    const linkedToTest = revDetails.testEvidenceId === testRec.id &&
+      revDetails.rawReportDigest === testRec.details?.rawReportDigest &&
+      rev.sourceHash === testRec.sourceHash &&
+      rev.artifactDigest === testRec.artifactDigest;
+
+    const covList = Array.isArray(testRec.details?.requirementCoverage) ? testRec.details.requirementCoverage : [];
+    const coveredPassedSet = new Set(covList.filter(c => c && c.passed).map(c => String(c.reqId).toUpperCase()));
+    const uncoveredReqs = declaredReqIds.filter(r => !coveredPassedSet.has(r));
+
+    if (!reviewerAuthorized) {
+      gate5Evidence = `BLOCKED: Separation-of-duties violation for independent reviewer "${rev.reviewer || 'unknown'}".`;
+    } else if (!linkedToTest) {
+      gate5Evidence = 'BLOCKED: Independent review evidence does not match active TEST_EXECUTION digest/report/artifact.';
+    } else if (declaredReqIds.length === 0) {
+      gate5Evidence = 'BLOCKED: No structured REQ-XXX identifiers declared for requirement coverage.';
+    } else if (uncoveredReqs.length > 0) {
+      gate5Evidence = `BLOCKED: Missing executed passing acceptance coverage for requirements: ${uncoveredReqs.join(', ')}.`;
+    } else {
+      gate5Passed = true;
+      gate5Evidence = `Independent review verified by "${rev.reviewer}" over ${declaredReqIds.length}/${declaredReqIds.length} requirements and ${counts.total}/${counts.total} tests (Digest: ${rev.artifactDigest.slice(0, 8)}).`;
+    }
+  }
+
   gateResults.push({
     ...GATES[4],
-    passed: false,
-    evidence: 'An authenticated, digest-bound independent review is required.'
+    passed: gate5Passed,
+    evidence: gate5Evidence
   });
 
   // -------------------------------------------------------------

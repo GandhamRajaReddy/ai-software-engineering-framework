@@ -12,6 +12,7 @@ const { validatePathContainment } = require('../../cli/artifact-integrity-manage
 
 const fs = require('fs');
 const path = require('path');
+const { RequirementsPlanner } = require('./requirements-planner');
 
 class ContextBuilder {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -145,6 +146,19 @@ class ContextBuilder {
     }
 
     if (problemStatement) {
+      const hc = RequirementsPlanner.extractHardConstraints(problemStatement);
+      const mandatoryItems = [];
+      if (hc.languageConstraint) mandatoryItems.push(`- Language/Stack Constraint: ${hc.languageConstraint}`);
+      if (hc.explicitNoDatabase) mandatoryItems.push('- Persistence Constraint: NO DATABASE / static or memory-only');
+      if (hc.dataRegion.length > 0) mandatoryItems.push(`- Data Region/Residency: ${hc.dataRegion.join(', ')}`);
+      for (const line of hc.mandatoryLines) {
+        if (!mandatoryItems.some(m => m.includes(line))) {
+          mandatoryItems.push(`- ${line}`);
+        }
+      }
+      if (mandatoryItems.length > 0) {
+        sections.push(`\n## 0. Mandatory Constraints (Protected Non-Truncatable)\n${mandatoryItems.join('\n')}`);
+      }
       sections.push(`\n## 1. Problem Statement & Business Constraints\n${problemStatement.slice(0, 1500)}`);
     }
 

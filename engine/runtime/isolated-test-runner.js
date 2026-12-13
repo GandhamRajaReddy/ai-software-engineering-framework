@@ -7,7 +7,7 @@ const { promisify } = require('node:util');
 const { getBuildInputManifest } = require('../../cli/evidence-registry');
 const { parseCommandString } = require('../../cli/execution-sandbox');
 
-const exec = promisify(execFile);
+const execFileAsync = promisify(execFile);
 const IMAGE_DIGEST = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const PRIVATE_FILE = /^(?:\.env(?:$|\.(?!example$))|\.npmrc$|.*\.(?:key|pem|pfx)$)/i;
 
@@ -62,7 +62,7 @@ function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
       fs.chmodSync(snapshot, 0o755);
       const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
       started = true;
-      const result = await exec('docker', [
+      const result = await execFileAsync('docker', [
         'run', '--rm', '--pull=never', '--name', name, '--init',
         '--network=none', '--read-only', '--cap-drop=ALL',
         '--security-opt=no-new-privileges', '--user=65534:65534',
@@ -87,7 +87,7 @@ function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
       };
     } finally {
       if (started) {
-        await exec('docker', ['rm', '-f', name], { timeout: 5000, maxBuffer: 65536 }).catch(() => {});
+        await execFileAsync('docker', ['rm', '-f', name], { timeout: 5000, maxBuffer: 65536 }).catch(() => {});
       }
       if (snapshot) fs.rmSync(snapshot, { recursive: true, force: true });
     }

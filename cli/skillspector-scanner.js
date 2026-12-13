@@ -66,14 +66,32 @@ const SECURITY_RULES = [
   }
 ];
 
+function _extractExecFileAliases(content) {
+  const aliases = new Set();
+  const aliasRegex = /\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:util\.)?promisify\s*\(\s*(?:child_process\.)?execFile\s*\)/g;
+  let m;
+  while ((m = aliasRegex.exec(content)) !== null) {
+    aliases.add(m[1]);
+  }
+  return aliases;
+}
+
 function scanContent(content, filename = 'inline') {
   const findings = [];
   const lines = content.split('\n');
+  const execFileAliases = _extractExecFileAliases(content);
 
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     for (const rule of SECURITY_RULES) {
       if (rule.pattern.test(line)) {
+        if (rule.id === 'SEC-003') {
+          const callMatch = line.match(/(?<!\.)\b([a-zA-Z_$][\w$]*)\s*\(/);
+          const fnName = callMatch ? callMatch[1] : null;
+          if (fnName && execFileAliases.has(fnName) && !/shell\s*:\s*true/i.test(line) && !/child_process\.exec\s*\(/i.test(line)) {
+            continue;
+          }
+        }
         findings.push({
           ruleId: rule.id,
           category: rule.category,

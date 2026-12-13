@@ -355,10 +355,11 @@ test('Autonomous Software Factory: Clean-Room Webhook Dispatch Benchmark with Re
             actualBackend: 'direct-llm',
             content: [
               '```filepath:tests/app.test.js',
+              `// @covers REQ-001 REQ-002 REQ-003 REQ-004`,
               `const test = require('node:test');`,
               `const assert = require('node:assert/strict');`,
               `const { signPayload, nextBackoffMs } = require('../src/queue');`,
-              `test('Webhook HMAC signing and backoff', () => {`,
+              `test('REQ-001 REQ-002 REQ-003 REQ-004 Webhook HMAC signing and backoff', () => {`,
               `  const sig = signPayload('secret-key', { event: 'invoice.paid' });`,
               `  assert.ok(sig.startsWith('sha256=') && sig.length > 20, 'Invalid signature format: ' + sig);`,
               `  assert.equal(nextBackoffMs(2), 400);`,

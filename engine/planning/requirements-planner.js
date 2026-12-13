@@ -6,15 +6,53 @@
 
 class RequirementsPlanner {
   /**
+   * Extracts non-negotiable hard constraints across the entire problem statement (even late lines)
+   */
+  static extractHardConstraints(problemStatement = '', proposedStack = null) {
+    const raw = String(problemStatement || '');
+    const text = raw.toLowerCase();
+    const explicitNoDatabase = /\b(no database|without (?:a |any )?database|static site|static website|static html|no persistence|in-memory only)\b/i.test(text);
+
+    let languageConstraint = null;
+    if (/\b(?:must use|built in|written in|using|in)\s+(?:golang|\bgo\b)\b|\bgolang\b/i.test(text) || (proposedStack && /go/i.test(proposedStack))) {
+      languageConstraint = 'go';
+    } else if (/\b(?:must use|built in|written in|using)\s+(?:java|spring|springboot)\b/i.test(text) || (proposedStack && /spring|java/i.test(proposedStack))) {
+      languageConstraint = 'java';
+    } else if (/\b(?:must use|built in|written in|using)\s+(?:rust|actix|axum)\b/i.test(text) || (proposedStack && /rust/i.test(proposedStack))) {
+      languageConstraint = 'rust';
+    } else if (/\b(?:must use|built in|written in|using)\s+(?:python|fastapi|django)\b/i.test(text) || (proposedStack && /fastapi|django|python/i.test(proposedStack))) {
+      languageConstraint = 'python';
+    } else if (/\b(?:must use|built in|written in|using)\s+(?:node\.js|nodejs|typescript|express|next\.js)\b/i.test(text) || (proposedStack && /mern|modern-ts|node/i.test(proposedStack))) {
+      languageConstraint = 'node';
+    }
+
+    const regionMatches = raw.match(/\b(?:data[\s_-]?region|region|residency|eu-central-1|eu-west-1|us-east-1|us-west-2|ap-south-1)\s*[:=]?\s*[A-Za-z0-9_-]+/gi) || [];
+    const dataRegion = regionMatches.length > 0 ? regionMatches.map(s => s.trim()) : [];
+
+    const mandatoryLines = raw
+      .split(/[\r\n]+|(?<=[.!?])\s+/)
+      .map(l => l.trim())
+      .filter(l => l && /\b(must|required|mandatory|strict|prohibit|never|forbid|avoid|disallow|no database|without database|no redis|data region|residency|compliance|gdpr|hipaa|pci)\b/i.test(l));
+
+    return {
+      languageConstraint,
+      explicitNoDatabase,
+      dataRegion,
+      mandatoryLines
+    };
+  }
+
+  /**
    * Analyzes a natural-language problem statement into architectural constraints
    */
-  static analyzeProblemProfile(problemStatement = '') {
+  static analyzeProblemProfile(problemStatement = '', proposedStack = null) {
     const text = (problemStatement || '').toLowerCase();
+    const hardConstraints = RequirementsPlanner.extractHardConstraints(problemStatement, proposedStack);
 
-    const needsAcid = /\b(postgres|postgresql|sql|acid|transaction|payment|billing|ledger|multi-tenant|tenant|webhook|delivery|shortener|saas|rbac|audit|inventory|order|user)\b/i.test(text) || text.length > 0;
-    const needsFrontend = /\b(ui|frontend|dashboard|portal|web app|landing|admin|react|next\.js|nextjs|spa|ssr|console|analytics ui|page)\b/i.test(text);
+    const needsAcid = !hardConstraints.explicitNoDatabase && /\b(postgres|postgresql|sql|acid|transaction|payment|billing|ledger|multi-tenant|tenant|webhook|delivery|shortener|saas|rbac|audit|inventory|order|user|database|db|persist)\b/i.test(text);
+    const needsFrontend = /\b(ui|frontend|dashboard|portal|web app|landing|admin|react|next\.js|nextjs|spa|ssr|console|analytics ui|page|static site|html)\b/i.test(text);
     const needsDashboard = /\b(dashboard|analytics|admin|ui|console|portal)\b/i.test(text);
-    const needsSeo = /\b(seo|ssr|marketing|landing|blog|ecommerce|e-commerce|public website|storefront)\b/i.test(text);
+    const needsSeo = /\b(seo|ssr|marketing|landing|blog|ecommerce|e-commerce|public website|storefront|static site|static website)\b/i.test(text);
     const needsAsyncQueue = /\b(queue|async|asynchronous|webhook|worker|celery|bull|redis|retry|backoff|job|background|dispatch|stream)\b/i.test(text);
     const needsWebhookSignatures = /\b(webhook|hmac|signature|signed delivery)\b/i.test(text);
     const needsMultiTenant = /\b(multi-tenant|multitenant|tenant|saas|organization|workspace)\b/i.test(text);
@@ -24,6 +62,8 @@ class RequirementsPlanner {
 
     return {
       needsAcid,
+      explicitNoDatabase: hardConstraints.explicitNoDatabase,
+      hardConstraints,
       needsFrontend,
       needsDashboard,
       needsSeo,

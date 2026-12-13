@@ -41,3 +41,34 @@ test('SkillSpector scans skills directory with clean verdict', () => {
   assert.equal(dirResult.summary.critical, 0);
   assert.equal(dirResult.summary.high, 0);
 });
+
+test('SkillSpector SEC-003 distinguishes safe promisify(execFile) alias from unsafe shell exec', () => {
+  const safeExecFile = `
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const exec = promisify(execFile);
+async function run() {
+  return exec('docker', ['run', '--rm', 'node:22']);
+}
+`;
+  const safeRes = scanContent(safeExecFile, 'safe-runner.js');
+  assert.equal(safeRes.passed, true, `Expected promisify(execFile) alias to pass, got: ${JSON.stringify(safeRes.findings)}`);
+
+  const unsafeShellExec = `
+const { exec } = require('node:child_process');
+exec('docker run ' + userInput);
+`;
+  const unsafeRes = scanContent(unsafeShellExec, 'unsafe-runner.js');
+  assert.equal(unsafeRes.passed, false);
+  assert.equal(unsafeRes.findings[0].ruleId, 'SEC-003');
+
+  const unsafeAliasWithShell = `
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const exec = promisify(execFile);
+exec('docker', ['info'], { shell: true });
+`;
+  const shellRes = scanContent(unsafeAliasWithShell, 'unsafe-alias.js');
+  assert.equal(shellRes.passed, false);
+  assert.equal(shellRes.findings[0].ruleId, 'SEC-003');
+});

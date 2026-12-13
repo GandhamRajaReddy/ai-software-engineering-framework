@@ -12,6 +12,15 @@ def validate_production_secret(env: str, secret: str) -> None:
                 "Application refuses to start with insecure cryptographic credentials."
             )
 
+def validate_production_config(env: str, secret: str, database_url: str) -> None:
+    """Fails closed in production/staging when secrets or database configuration are insecure/ephemeral."""
+    validate_production_secret(env, secret)
+    if env.lower() in ["production", "staging"]:
+        if not database_url or database_url.lower().startswith("sqlite"):
+            raise ValueError(
+                f"FATAL CONFIGURATION VIOLATION: Environment is '{env}', but DATABASE_URL is missing or uses ephemeral SQLite."
+            )
+
 try:
     from pydantic_settings import BaseSettings, SettingsConfigDict
     class Settings(BaseSettings):
@@ -47,4 +56,4 @@ except ImportError:
         ]
 
 settings = Settings()
-validate_production_secret(settings.ENVIRONMENT, settings.JWT_SECRET)
+validate_production_config(settings.ENVIRONMENT, settings.JWT_SECRET, settings.DATABASE_URL)

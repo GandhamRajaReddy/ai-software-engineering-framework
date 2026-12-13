@@ -51,7 +51,7 @@ const envSchema = z.object({
   RATE_LIMIT_MAX: z.coerce.number().default(100)
 });
 
-export const env = envSchema.parse(process.argv);
+export const env = envSchema.parse(process.env);
 ```
 
 - If any required variable is missing or malformed, the process **fails fast** with an explicit error message before accepting traffic.

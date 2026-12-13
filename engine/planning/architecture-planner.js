@@ -14,25 +14,35 @@ class ArchitecturePlanner {
   }
 
   planArchitecture({ problemStatement = '', proposedStack = null, deploymentTarget = 'staging' } = {}) {
-    const profile = RequirementsPlanner.analyzeProblemProfile(problemStatement);
+    const profile = RequirementsPlanner.analyzeProblemProfile(problemStatement, proposedStack);
     const text = (problemStatement || '').toLowerCase();
+    const langConstraint = profile.hardConstraints && profile.hardConstraints.languageConstraint;
 
-    const explicitlyJava = /\b(java|spring|springboot|jvm)\b/.test(text) || (proposedStack && proposedStack.includes('spring'));
-    const explicitlyGo = /\b(golang|\bgo\b|gin|fiber)\b/.test(text) || (proposedStack && proposedStack.includes('go'));
-    const explicitlyPython = /\b(python|fastapi|django)\b/.test(text) || profile.aiIntegration || (proposedStack && (proposedStack.includes('fastapi') || proposedStack.includes('django')));
+    const explicitlyJava = langConstraint === 'java' || /\b(java|spring|springboot|jvm)\b/.test(text) || (proposedStack && proposedStack.includes('spring'));
+    const explicitlyGo = langConstraint === 'go' || /\b(golang|\bgo\b|gin|fiber)\b/.test(text) || (proposedStack && proposedStack.includes('go'));
+    const explicitlyRust = langConstraint === 'rust' || /\b(rust|actix|axum)\b/.test(text) || (proposedStack && proposedStack.includes('rust'));
+    const explicitlyPython = langConstraint === 'python' || /\b(python|fastapi|django)\b/.test(text) || profile.aiIntegration || (proposedStack && (proposedStack.includes('fastapi') || proposedStack.includes('django')));
 
-    const defaultProposal = proposedStack || (explicitlyPython ? 'fastapi-postgres' : (explicitlyGo ? 'go-microservice' : (explicitlyJava ? 'springboot-enterprise' : 'modern-ts-fullstack')));
+    const defaultProposal = proposedStack || (explicitlyRust ? 'rust-service' : (explicitlyGo ? 'go-microservice' : (explicitlyJava ? 'springboot-enterprise' : (explicitlyPython ? 'fastapi-postgres' : 'modern-ts-fullstack'))));
     const evaluation = evaluateStack(profile, defaultProposal);
 
-    // Filter ranked stacks to validated primary profiles unless Java/Go was explicitly requested
-    const primaryProfiles = new Set(['modern-ts-fullstack', 'fastapi-postgres', 'django-drf', 'mern']);
-    if (explicitlyJava) primaryProfiles.add('springboot-enterprise');
-    if (explicitlyGo) primaryProfiles.add('go-microservice');
-
-    const bestEligible = (evaluation.rankedStacks || []).find(([k]) => primaryProfiles.has(k));
-    const selectedStack = bestEligible
-      ? bestEligible[0]
-      : ((evaluation.rankedStacks && evaluation.rankedStacks[0] && typeof evaluation.rankedStacks[0][0] === 'string') ? evaluation.rankedStacks[0][0] : defaultProposal);
+    // Preserve explicit hard language constraints cleanly; never silently replace Go/Java/Python with Node!
+    let selectedStack;
+    if (explicitlyRust) {
+      selectedStack = 'rust-service';
+    } else if (explicitlyGo) {
+      selectedStack = 'go-microservice';
+    } else if (explicitlyJava) {
+      selectedStack = 'springboot-enterprise';
+    } else if (explicitlyPython) {
+      selectedStack = (proposedStack && proposedStack.includes('django')) || /\bdjango\b/.test(text) ? 'django-drf' : 'fastapi-postgres';
+    } else {
+      const primaryProfiles = new Set(['modern-ts-fullstack', 'mern']);
+      const bestEligible = (evaluation.rankedStacks || []).find(([k]) => primaryProfiles.has(k));
+      selectedStack = bestEligible
+        ? bestEligible[0]
+        : ((evaluation.rankedStacks && evaluation.rankedStacks[0] && typeof evaluation.rankedStacks[0][0] === 'string') ? evaluation.rankedStacks[0][0] : defaultProposal);
+    }
     const stackMeta = PRESET_STACKS[selectedStack] || (evaluation.recommendedStack && evaluation.recommendedStack.stack) || PRESET_STACKS['modern-ts-fullstack'];
 
     const blueprint = this.templateRegistry
@@ -43,10 +53,14 @@ class ArchitecturePlanner {
       ? this.agentRegistry.selectSpecialistsForProject({ ...profile, deploymentTarget })
       : [];
 
+    const supportedByIsolatedProfile = ['mern', 'modern-ts-fullstack'].includes(selectedStack);
+
     return {
       profile,
+      hardConstraints: profile.hardConstraints,
       proposedStack: defaultProposal,
       selectedStack,
+      supportedByIsolatedProfile,
       evaluation,
       blueprint,
       recommendedSkills: stackMeta.recommendedSkills || [],

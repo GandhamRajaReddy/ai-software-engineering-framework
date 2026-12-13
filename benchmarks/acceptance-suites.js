@@ -120,29 +120,27 @@ async function runWebhookDispatchAcceptance(projectDir) {
   const storeFile = findCodeFile(projectDir, ['src/db/store.js', 'src/store.js', 'src/db/index.js']);
   const authFile = findCodeFile(projectDir, ['src/auth.js', 'src/security/auth.js', 'src/middleware/auth.js']);
   let tenantIsoOk = false;
-  let tenantDetail = 'Missing runnable tenant store module';
-  if (storeFile) {
+  let tenantDetail = 'Missing runnable tenant store or auth module';
+  if (storeFile && authFile) {
     try {
       const store = requireFresh(storeFile);
-      if (typeof store.saveEndpoint === 'function' && typeof store.getTenantEndpoints === 'function') {
+      const auth = requireFresh(authFile);
+      if (typeof store.saveEndpoint === 'function' && typeof store.getTenantEndpoints === 'function' && typeof auth.verifyBearer === 'function') {
         store.saveEndpoint('tenant-alpha-iso', 'https://alpha.example.com/hook', 'sec-alpha');
         store.saveEndpoint('tenant-beta-iso', 'https://beta.example.com/hook', 'sec-beta');
-        const alphaList = store.getTenantEndpoints('tenant-alpha-iso') || [];
-        const betaList = store.getTenantEndpoints('tenant-beta-iso') || [];
+        const reloadedStore = requireFresh(storeFile);
+        const alphaList = reloadedStore.getTenantEndpoints('tenant-alpha-iso') || [];
+        const betaList = reloadedStore.getTenantEndpoints('tenant-beta-iso') || [];
         const crossLeaked = alphaList.some(e => e.tenantId === 'tenant-beta-iso') || betaList.some(e => e.tenantId === 'tenant-alpha-iso');
-        let authOk = true;
-        if (authFile) {
-          const auth = requireFresh(authFile);
-          if (typeof auth.verifyBearer === 'function') {
-            authOk = auth.verifyBearer('Bearer valid-token-123') === true &&
-                     auth.verifyBearer('Basic invalid') === false &&
-                     auth.verifyBearer('') === false;
-          }
-        }
+        const authOk = auth.verifyBearer('Bearer valid-token-123') === true &&
+                       auth.verifyBearer('Bearer ') === false &&
+                       auth.verifyBearer('Basic invalid') === false &&
+                       auth.verifyBearer('') === false &&
+                       auth.verifyBearer(null) === false;
         tenantIsoOk = !crossLeaked && alphaList.length >= 1 && betaList.length >= 1 && authOk;
-        tenantDetail = tenantIsoOk ? 'Tenant A/B strictly isolated and bearer check enforced' : 'Cross-tenant leak or auth check failed';
+        tenantDetail = tenantIsoOk ? 'Tenant A/B persisted & strictly isolated and bearer auth negative checks enforced' : 'Cross-tenant leak, persistence loss, or auth negative check failed';
       } else {
-        tenantDetail = 'Store module lacks executable saveEndpoint/getTenantEndpoints behavior';
+        tenantDetail = 'Store or auth module lacks required saveEndpoint/getTenantEndpoints/verifyBearer exports';
       }
     } catch (e) {
       tenantDetail = e.message;
@@ -158,23 +156,22 @@ async function runWebhookDispatchAcceptance(projectDir) {
   if (queueFile) {
     try {
       const q = requireFresh(queueFile);
-      if (typeof q.signPayload === 'function') {
+      if (typeof q.signPayload === 'function' && typeof q.verifySignature === 'function') {
         const secret = 'whsec_test_acceptance_secret';
         const payload = { event: 'invoice.paid', amount: 4200 };
         const sig = q.signPayload(secret, payload);
         const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(JSON.stringify(payload)).digest('hex');
         const matchesExact = sig === expected;
         const tamperedDiffers = q.signPayload(secret, { event: 'invoice.paid', amount: 9999 }) !== expected;
-        let verifyRejectsBad = true;
-        if (typeof q.verifySignature === 'function') {
-          verifyRejectsBad = q.verifySignature(secret, payload, sig) === true &&
-                             q.verifySignature(secret, { event: 'invoice.paid', amount: 9999 }, sig) === false &&
-                             q.verifySignature('wrong-secret', payload, sig) === false;
-        }
+        const verifyRejectsBad = q.verifySignature(secret, payload, sig) === true &&
+                                 q.verifySignature(secret, { event: 'invoice.paid', amount: 9999 }, sig) === false &&
+                                 q.verifySignature('wrong-secret', payload, sig) === false &&
+                                 q.verifySignature(secret, payload, 'invalid-short-sig') === false &&
+                                 q.verifySignature(secret, payload, '') === false;
         hmacOk = matchesExact && tamperedDiffers && verifyRejectsBad;
-        hmacDetail = hmacOk ? 'HMAC-SHA256 digest matches raw JSON bytes and rejects tampering' : 'HMAC signature check or tamper rejection failed';
+        hmacDetail = hmacOk ? 'HMAC-SHA256 digest matches raw JSON bytes and rejects tampering, wrong secret, and malformed signatures' : 'HMAC signature check or negative rejection failed';
       } else {
-        hmacDetail = 'Queue module missing executable signPayload()';
+        hmacDetail = 'Queue module missing required signPayload() or verifySignature() exports';
       }
     } catch (e) {
       hmacDetail = e.message;
@@ -183,30 +180,28 @@ async function runWebhookDispatchAcceptance(projectDir) {
   if (hmacOk) score += 6;
   checks.push({ name: 'hmac_signing_and_tamper_rejection', passed: hmacOk, points: hmacOk ? 6 : 0, detail: hmacDetail });
 
-  // 4. Retry Backoff & Reload Durability Probe (6 pts)
+  // 4. Exponential Backoff Convexity & Reload Durability Probe (6 pts)
   let retryOk = false;
-  let retryDetail = 'Missing executable retry/backoff logic';
+  let retryDetail = 'Missing executable exponential retry/durability logic';
   if (queueFile) {
     try {
       const q = requireFresh(queueFile);
-      if (typeof q.nextBackoffMs === 'function') {
+      if (typeof q.nextBackoffMs === 'function' && typeof q.recordDeliveryAttempt === 'function' && typeof q.getDeliveries === 'function') {
         const b1 = q.nextBackoffMs(1);
         const b2 = q.nextBackoffMs(2);
         const b3 = q.nextBackoffMs(3);
-        let durabilityOk = true;
-        if (typeof q.recordDeliveryAttempt === 'function' && typeof q.getDeliveries === 'function') {
-          const deliveryId = `dlv-${Date.now()}`;
-          q.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'FAILED', 1);
-          const qReloaded = requireFresh(queueFile);
-          const recsAfterFail = qReloaded.getDeliveries('tenant-alpha-iso') || [];
-          const hasFailed = recsAfterFail.some(r => r.deliveryId === deliveryId && r.status === 'FAILED');
-          qReloaded.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'DELIVERED', 2);
-          const recsAfterSuccess = requireFresh(queueFile).getDeliveries('tenant-alpha-iso') || [];
-          const hasDelivered = recsAfterSuccess.some(r => r.deliveryId === deliveryId && r.status === 'DELIVERED');
-          durabilityOk = hasFailed && hasDelivered;
-        }
-        retryOk = b1 > 0 && b2 > b1 && b3 > b2 && durabilityOk;
-        retryDetail = retryOk ? 'Exponential backoff monotonic and persisted state survives module reload' : 'Backoff curve or reload durability check failed';
+        const exponentialGrowth = b1 > 0 && b2 > b1 && b3 > b2 && ((b3 - b2) > (b2 - b1));
+        const deliveryId = `dlv-${Date.now()}`;
+        q.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'FAILED', 1);
+        const qReloaded = requireFresh(queueFile);
+        const recsAfterFail = qReloaded.getDeliveries('tenant-alpha-iso') || [];
+        const hasFailed = recsAfterFail.some(r => r.deliveryId === deliveryId && r.status === 'FAILED');
+        qReloaded.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'DELIVERED', 2);
+        const recsAfterSuccess = requireFresh(queueFile).getDeliveries('tenant-alpha-iso') || [];
+        const hasDelivered = recsAfterSuccess.some(r => r.deliveryId === deliveryId && r.status === 'DELIVERED');
+        const durabilityOk = hasFailed && hasDelivered;
+        retryOk = exponentialGrowth && durabilityOk;
+        retryDetail = retryOk ? 'Exponential backoff strictly convex and persisted state survives module reload' : 'Non-exponential backoff curve or reload durability check failed';
       }
     } catch (e) {
       retryDetail = e.message;

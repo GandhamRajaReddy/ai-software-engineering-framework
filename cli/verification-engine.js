@@ -10,6 +10,70 @@ const fs = require('fs');
 const path = require('path');
 const { parseCommandString, validateExecutable, sanitizeEnvironment, resolveExecutableForSpawn } = require('./execution-sandbox');
 const { recordEvidence } = require('./evidence-registry');
+const { createIsolatedTestRunner } = require('../engine/runtime/isolated-test-runner');
+
+/**
+ * Unified isolated verification runner used by public CLI `asef verify`
+ */
+async function runVerificationCommandIsolated(command, cwd = process.cwd(), options = {}) {
+  const startTime = Date.now();
+  const resolvedCwd = path.resolve(cwd);
+  const runnerImage = options.runnerImage || process.env.ASEF_RUNNER_IMAGE || null;
+  const allowHostFallback = Boolean(options.allowHost && (process.env.NODE_ENV === 'test' || process.env.ASEF_ALLOW_HOST_VERIFIER === 'true'));
+
+  let execRes;
+  let runnerIdentity = null;
+  if (runnerImage) {
+    const runner = createIsolatedTestRunner(runnerImage);
+    runnerIdentity = `isolated-docker-runner@${runnerImage}`;
+    execRes = await runner(command, {
+      projectDir: resolvedCwd,
+      timeoutMs: options.timeoutMs || 120000,
+      abortSignal: options.abortSignal || null
+    });
+  } else if (allowHostFallback) {
+    runnerIdentity = 'trusted-host-fixture';
+    return runVerificationCommand(command, resolvedCwd, { ...options, runnerIdentity });
+  } else {
+    throw new Error(
+      'Isolated verification requires ASEF_RUNNER_IMAGE set to a digest-pinned Node runner image. ' +
+      'Refusing unisolated host execution for public `asef verify`.'
+    );
+  }
+
+  const durationMs = execRes.durationMs || (Date.now() - startTime);
+  const exitCode = execRes.exitCode !== null && execRes.exitCode !== undefined ? execRes.exitCode : (execRes.passed ? 0 : 1);
+  const evidenceResult = {
+    command,
+    cwd: resolvedCwd,
+    exitCode,
+    passed: Boolean(execRes.passed),
+    durationMs,
+    runnerIdentity,
+    timestamp: new Date().toISOString(),
+    stdout: String(execRes.stdout || '').trim(),
+    stderr: String(execRes.stderr || execRes.error || '').trim()
+  };
+
+  try {
+    recordEvidence(resolvedCwd, {
+      type: 'TEST_EXECUTION',
+      command,
+      exitCode,
+      passed: evidenceResult.passed,
+      durationMs,
+      isMock: Boolean(options.isMock),
+      summary: evidenceResult.passed ? 'Isolated test verification passed' : `Isolated test execution failed with exit code ${exitCode}`,
+      details: {
+        runnerIdentity,
+        stdoutSnippet: evidenceResult.stdout.slice(0, 1000),
+        stderrSnippet: evidenceResult.stderr.slice(0, 1000)
+      }
+    });
+  } catch (e) { /* best-effort if uninitialized */ }
+
+  return evidenceResult;
+}
 
 /**
  * Runs an executable verification command shell-free and captures structured evidence
@@ -194,6 +258,7 @@ function formatVerificationReport(evidence, grounding = null) {
 
 module.exports = {
   runVerificationCommand,
+  runVerificationCommandIsolated,
   verifyFilesystemGrounding,
   auditContractVerification,
   formatVerificationReport

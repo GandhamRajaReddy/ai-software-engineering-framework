@@ -8,7 +8,7 @@ const { spawnSync } = require('node:child_process');
 const { createIsolatedTestRunner } = require('../engine/runtime/isolated-test-runner');
 const { evaluateStack } = require('./stack-evaluator');
 const { scanDirectory, scanFile, formatReportMarkdown } = require('./skillspector-scanner');
-const { runVerificationCommand, verifyFilesystemGrounding, formatVerificationReport } = require('./verification-engine');
+const { runVerificationCommandIsolated, verifyFilesystemGrounding, formatVerificationReport } = require('./verification-engine');
 const { detectDrift, formatDriftReportMarkdown } = require('./drift-detector');
 const { checkReleaseGate, formatReleaseGateMarkdown } = require('./release-gate-checker');
 const { OrchestrationEngine, STAGES } = require('./orchestration-engine');
@@ -17,6 +17,7 @@ const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 const { validatePathContainment } = require('./artifact-integrity-manager');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
+const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
 function printHelp() {
@@ -33,8 +34,12 @@ Core Autonomous Factory Command:
     [--mode autonomous|supervised|assisted]
     [--target staging|production|local|none]
     [--backend direct-llm|mock]
-    [--stack <name>] [--dir <targetDir>] [--dry-run] [--ephemeral-key]
+    [--stack <name>] [--dir <targetDir>] [--persistent] [--dry-run] [--ephemeral-key]
   benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
+
+Deployment Operations:
+  deploy status [--dir <path>]      Inspect active persistent single-host deployments
+  deploy stop [--dir <path>]        Gracefully terminate persistent deployed process/container
 
 Core Workflow Commands (Orchestration Engine):
   pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
@@ -154,9 +159,12 @@ function handleEvaluateStack(args) {
   return result;
 }
 
-function handleVerify(testCommand = 'npm test') {
-  console.log(`🔍 Executing verification command: "${testCommand}"...`);
-  const evidence = runVerificationCommand(testCommand);
+async function handleVerify(argOrArgs = 'npm test') {
+  const args = Array.isArray(argOrArgs) ? argOrArgs : [argOrArgs];
+  const allowHost = args.includes('--host-fixture');
+  const testCommand = args.find(a => a && !a.startsWith('--')) || 'npm test';
+  console.log(`🔍 Executing isolated verification command: "${testCommand}"...`);
+  const evidence = await runVerificationCommandIsolated(testCommand, process.cwd(), { allowHost });
   const report = formatVerificationReport(evidence);
   console.log(report);
   return evidence;
@@ -299,6 +307,7 @@ function handlePipeline(args = []) {
         deploymentTarget: target,
         allowMockFallback: allowMock,
         allowMockVerification: allowMock,
+        persistentDeployment: args.includes('--persistent') ? true : undefined,
         dryRunDeployment: args.includes('--dry-run'),
         ephemeralSigningKey: args.includes('--ephemeral-key')
       }).then(res => {
@@ -493,6 +502,7 @@ async function handleCreate(args = []) {
     backend,
     allowMockFallback: allowMock,
     allowMockVerification: allowMock,
+    persistentDeployment: args.includes('--persistent') ? true : undefined,
     dryRunDeployment: args.includes('--dry-run'),
     ephemeralSigningKey: args.includes('--ephemeral-key')
   });
@@ -591,6 +601,40 @@ async function handleBenchmark(args = []) {
   return report;
 }
 
+async function handleDeploy(args = []) {
+  const sub = (args[0] || 'status').toLowerCase();
+  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
+  const target = _getFlag(args, '--target', null);
+  const dm = new DeploymentManager(targetDir);
+
+  if (sub === 'stop') {
+    const res = await dm.stopPersistentDeployment(target);
+    if (res.stopped.length === 0) {
+      console.log('No active persistent deployment found to stop.');
+    } else {
+      for (const s of res.stopped) {
+        console.log(`🛑 Stopped ${s.target} deployment ${s.deploymentId} (${s.url || 'local'})`);
+      }
+    }
+    return res;
+  }
+
+  const targets = target ? [target] : ['staging', 'production', 'local', 'docker'];
+  const active = [];
+  for (const t of targets) {
+    const entry = await dm.inspectActiveDeployment(t);
+    if (entry) active.push(entry);
+  }
+  if (active.length === 0) {
+    console.log('ACTIVE DEPLOYMENTS: NONE');
+  } else {
+    for (const entry of active) {
+      console.log(`ACTIVE [${entry.target}] ${entry.deploymentId} -> ${entry.url} (mode=${entry.mode}, pid=${entry.pid || 'docker'})`);
+    }
+  }
+  return { active };
+}
+
 module.exports = {
   printHelp,
   handleInit,
@@ -603,5 +647,6 @@ module.exports = {
   handlePipeline,
   handleSignManifest,
   handleCreate,
+  handleDeploy,
   handleBenchmark
 };

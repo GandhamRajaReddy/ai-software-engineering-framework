@@ -15,11 +15,106 @@ const { computeSourceTreeHash } = require('../../cli/evidence-registry');
 const { HealthChecker } = require('./health-checker');
 const { RollbackManager } = require('./rollback-manager');
 
+const SUPPORTED_DEPLOYMENT_TARGETS = new Set(['none', 'local', 'docker', 'staging', 'production']);
+
 class DeploymentManager {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.localOnly = Boolean(options.localOnly);
     this.rollbackManager = options.rollbackManager || new RollbackManager(this.projectDir, options);
+  }
+
+  static validateTargetCapability(target = 'staging') {
+    const normalized = String(target || 'staging').toLowerCase();
+    if (!SUPPORTED_DEPLOYMENT_TARGETS.has(normalized)) {
+      return {
+        valid: false,
+        target: normalized,
+        reason: `Unsupported deployment target "${target}". Supported targets: ${Array.from(SUPPORTED_DEPLOYMENT_TARGETS).join(', ')}.`
+      };
+    }
+    return { valid: true, target: normalized };
+  }
+
+  static isPidAlive(pid) {
+    const num = Number(pid);
+    if (!Number.isInteger(num) || num <= 0) return false;
+    try {
+      process.kill(num, 0);
+      return true;
+    } catch (err) {
+      return err && err.code === 'EPERM';
+    }
+  }
+
+  _activeStatePath() {
+    return path.join(this.projectDir, '.asef', 'active-deployment.json');
+  }
+
+  _readActiveState() {
+    const statePath = this._activeStatePath();
+    if (!fs.existsSync(statePath)) return {};
+    try {
+      return JSON.parse(fs.readFileSync(statePath, 'utf8')) || {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  _writeActiveState(state) {
+    this.rollbackManager.adapter.writeJsonAtomic(this._activeStatePath(), state);
+  }
+
+  _setActiveDeployment(target, entry) {
+    this.rollbackManager.adapter.withLock(() => {
+      const state = this._readActiveState();
+      if (entry) {
+        state[target] = entry;
+      } else {
+        delete state[target];
+      }
+      this._writeActiveState(state);
+    });
+  }
+
+  async inspectActiveDeployment(target = 'staging') {
+    const state = this._readActiveState();
+    const entry = state[target];
+    if (!entry) return null;
+
+    let alive = false;
+    if (entry.containerName && !this.localOnly) {
+      alive = await this._isContainerRunning(entry.containerName);
+    } else if (entry.pid) {
+      alive = DeploymentManager.isPidAlive(entry.pid);
+    }
+
+    if (!alive) {
+      this._setActiveDeployment(target, null);
+      return null;
+    }
+    return { ...entry, active: true };
+  }
+
+  async stopPersistentDeployment(target = null) {
+    const state = this._readActiveState();
+    const targetsToStop = target ? (state[target] ? [target] : []) : Object.keys(state);
+    const stopped = [];
+
+    for (const t of targetsToStop) {
+      const entry = state[t];
+      if (!entry) continue;
+      if (entry.containerName) {
+        await this.rollbackManager.teardownContainer(entry.containerName);
+      }
+      if (entry.pid && DeploymentManager.isPidAlive(entry.pid)) {
+        killProcessTree({ pid: entry.pid, kill: () => {} });
+        await new Promise(r => setTimeout(r, 200));
+      }
+      this._setActiveDeployment(t, null);
+      stopped.push({ target: t, deploymentId: entry.deploymentId, url: entry.url });
+    }
+    return { stopped };
   }
 
   /**
@@ -110,14 +205,26 @@ class DeploymentManager {
     port = 0,
     healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
     keepRunning = false,
+    persistent = false,
     dryRun = false,
     autoRollback = true,
     allowSchemaIncompatibleRollback = false,
-    schemaDowngradeVerified = false
+    schemaDowngradeVerified = false,
+    expectedService = null,
+    releaseVersion = null,
+    businessProbe = null,
+    requireReady = true,
+    artifactDigest = null
   } = {}) {
+    const targetCheck = DeploymentManager.validateTargetCapability(target);
+    if (!targetCheck.valid) {
+      return { success: false, stage: 'PACKAGING', reason: targetCheck.reason };
+    }
+
     const sourceTreeHash = computeSourceTreeHash(this.projectDir);
     const previousHealthy = this.rollbackManager.getLastHealthyDeployment();
     const deploymentId = `DEP-${Date.now()}`;
+    const shouldKeepRunning = Boolean(keepRunning || persistent);
 
     // 1. Validate packaging manifests
     const dockerValidation = this.validateDockerfile();
@@ -135,6 +242,7 @@ class DeploymentManager {
         target,
         mode: 'dry-run',
         status: 'DEPLOYED',
+        persistent: false,
         source_tree_hash: sourceTreeHash,
         image_digest: null,
         container_id: null,
@@ -145,6 +253,13 @@ class DeploymentManager {
       };
       this.rollbackManager.recordDeployment(record);
       return { success: true, record };
+    }
+
+    // Reserve stable endpoint port per target when promoting persistently
+    const priorActive = persistent ? await this.inspectActiveDeployment(target) : null;
+    const allocatedPort = port || (priorActive && priorActive.port ? priorActive.port : await DeploymentManager.findFreePort());
+    if (priorActive) {
+      await this.stopPersistentDeployment(target);
     }
 
     // 2. Try Docker build + run if Docker daemon is reachable
@@ -167,6 +282,7 @@ class DeploymentManager {
           target,
           mode: 'docker-container',
           status: 'FAILED',
+          persistent: Boolean(persistent),
           source_tree_hash: sourceTreeHash,
           image_digest: null,
           container_id: null,
@@ -180,7 +296,7 @@ class DeploymentManager {
         return { success: false, stage: 'PACKAGING', reason: failedRecord.error, record: failedRecord };
       }
 
-      const hostPort = port || await DeploymentManager.findFreePort();
+      const hostPort = allocatedPort;
       const containerPort = this.parseDockerfilePort();
       const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${immutableTag}`;
       const runRes = await executeInSandbox(runCmd, {
@@ -197,11 +313,11 @@ class DeploymentManager {
         };
       }
 
-      const { passed: allProbesPassed, endpoints, exitedEarly } = await this._probeContainerHealth(
+      const { passed: allProbesPassed, endpoints, exitedEarly, reason: probeReason } = await this._probeContainerHealth(
         containerName,
         hostPort,
         healthPaths,
-        { timeoutMs: 6000 }
+        { timeoutMs: 6000, requireReady, expectedService, expectedVersion: releaseVersion, businessProbe }
       );
 
       let imageDigest = immutableTag;
@@ -212,7 +328,7 @@ class DeploymentManager {
         }
       } catch (e) { /* keep tag */ }
 
-      if (!keepRunning) {
+      if (!shouldKeepRunning || !allProbesPassed) {
         await this.rollbackManager.teardownContainer(containerName);
       }
 
@@ -223,15 +339,36 @@ class DeploymentManager {
           imageTag: cleanTag,
           immutableTag
         });
+        if (persistent) {
+          this._setActiveDeployment(target, {
+            deploymentId,
+            target,
+            mode: 'docker-container',
+            url: `http://127.0.0.1:${hostPort}`,
+            port: hostPort,
+            pid: null,
+            containerName,
+            sourceTreeHash,
+            artifactDigest: artifactDigest || sourceTreeHash,
+            version: releaseVersion || null,
+            startedAt: new Date().toISOString()
+          });
+        }
       }
 
       let rollbackVerification = null;
       if (!allProbesPassed && previousHealthy && autoRollback !== false) {
         rollbackVerification = await this.rollbackToPreviousHealthy({
           target,
+          port: hostPort,
           healthPaths,
+          keepRunning: shouldKeepRunning,
+          persistent,
           allowSchemaIncompatibleRollback,
-          schemaDowngradeVerified
+          schemaDowngradeVerified,
+          expectedService,
+          businessProbe,
+          requireReady
         });
       }
 
@@ -246,6 +383,7 @@ class DeploymentManager {
         target,
         mode: 'docker-container',
         status: depStatus,
+        persistent: Boolean(persistent && (allProbesPassed || rollbackVerification?.restored)),
         source_tree_hash: sourceTreeHash,
         image_digest: imageDigest,
         image_tag: cleanTag,
@@ -262,25 +400,30 @@ class DeploymentManager {
       return {
         success: allProbesPassed,
         stage: 'SMOKE_TESTING',
-        reason: allProbesPassed ? null : 'Staging container failed HTTP health probe.',
+        reason: allProbesPassed ? null : (probeReason || 'Staging container failed mandatory HTTP health probes.'),
         rollbackVerification,
         record
       };
     }
 
     // 3. Fallback when Docker daemon isn't running: Local Process Sandbox Verification
-    const freePort = port || await DeploymentManager.findFreePort();
     return this._smokeTestLocalProcess({
       deploymentId,
       target,
-      port: freePort,
+      port: allocatedPort,
       healthPaths,
       sourceTreeHash,
+      artifactDigest,
       previousHealthy,
-      keepRunning,
+      keepRunning: shouldKeepRunning,
+      persistent: Boolean(persistent),
       autoRollback,
       allowSchemaIncompatibleRollback,
-      schemaDowngradeVerified
+      schemaDowngradeVerified,
+      expectedService,
+      releaseVersion,
+      businessProbe,
+      requireReady
     });
   }
 
@@ -292,29 +435,29 @@ class DeploymentManager {
     return res.passed && String(res.stdout).trim() === 'true';
   }
 
-  async _probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs = 6000 } = {}) {
+  async _probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs = 6000, requireReady = true, expectedService = null, expectedVersion = null, businessProbe = null } = {}) {
     await new Promise(r => setTimeout(r, 350));
-    const endpoints = [];
-    let passed = false;
-    let exitedEarly = false;
-
-    for (const hp of healthPaths) {
-      if (!(await this._isContainerRunning(containerName))) {
-        exitedEarly = true;
-        break;
-      }
-      const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${hostPort}${hp}`, {
-        timeoutMs: Math.min(timeoutMs, 2500),
-        intervalMs: 200
-      });
-      endpoints.push(probe);
-      if (probe.passed) {
-        passed = true;
-        break;
-      }
+    if (!(await this._isContainerRunning(containerName))) {
+      return { passed: false, endpoints: [], exitedEarly: true, reason: 'Container exited prior to health probes.' };
     }
-
-    return { passed, endpoints, exitedEarly };
+    const livenessPaths = (healthPaths || []).filter(p => !/ready/i.test(p));
+    const readinessPaths = (healthPaths || []).filter(p => /ready/i.test(p));
+    const mandatory = await HealthChecker.verifyMandatoryProbes(`http://127.0.0.1:${hostPort}`, {
+      livenessPaths: livenessPaths.length > 0 ? livenessPaths : ['/healthz', '/api/healthz'],
+      readinessPaths: readinessPaths.length > 0 ? readinessPaths : ['/readyz', '/api/readyz'],
+      requireReady,
+      expectedService,
+      expectedVersion,
+      businessProbe,
+      timeoutMs
+    });
+    const exitedEarly = !(await this._isContainerRunning(containerName));
+    return {
+      passed: mandatory.passed && !exitedEarly,
+      endpoints: mandatory.endpoints,
+      exitedEarly,
+      reason: exitedEarly ? 'Container exited during health verification.' : mandatory.reason
+    };
   }
 
   /**
@@ -325,8 +468,12 @@ class DeploymentManager {
     port = 0,
     healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
     keepRunning = false,
+    persistent = false,
     allowSchemaIncompatibleRollback = false,
-    schemaDowngradeVerified = false
+    schemaDowngradeVerified = false,
+    expectedService = null,
+    businessProbe = null,
+    requireReady = true
   } = {}) {
     const prev = this.rollbackManager.getLastHealthyDeployment();
     if (!prev) {
@@ -338,6 +485,7 @@ class DeploymentManager {
       };
     }
 
+    const shouldKeepRunning = Boolean(keepRunning || persistent);
     const compatibilityReport = this.rollbackManager.checkRollbackCompatibility(prev.deployment_id);
     if (compatibilityReport.checked && compatibilityReport.schemaCompatible === false && !allowSchemaIncompatibleRollback && !schemaDowngradeVerified) {
       return {
@@ -360,6 +508,7 @@ class DeploymentManager {
     const dockerReady = await this.isDockerDaemonAvailable();
     if (dockerReady && prev.mode === 'docker-container' && (prev.immutable_tag || prev.image_digest)) {
       const hostPort = port || await DeploymentManager.findFreePort();
+      const restoredUrl = `http://127.0.0.1:${hostPort}`;
       const containerName = `asef-rollback-${Date.now()}`;
       const containerPort = this.parseDockerfilePort();
       const imageRef = prev.immutable_tag || prev.image_digest;
@@ -368,10 +517,15 @@ class DeploymentManager {
       let healthPassed = false;
       let endpoints = [];
       if (runRes.passed) {
-        const probeRes = await this._probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs: 4000 });
+        const probeRes = await this._probeContainerHealth(containerName, hostPort, healthPaths, {
+          timeoutMs: 4000,
+          requireReady,
+          expectedService,
+          businessProbe
+        });
         healthPassed = probeRes.passed;
         endpoints = probeRes.endpoints;
-        if (!keepRunning) {
+        if (!shouldKeepRunning || !healthPassed) {
           await this.rollbackManager.teardownContainer(containerName);
         }
       }
@@ -381,11 +535,25 @@ class DeploymentManager {
         if (prev.image_tag) {
           await executeInSandbox(`docker tag ${imageRef} ${prev.image_tag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
         }
+        if (persistent) {
+          this._setActiveDeployment(target, {
+            deploymentId: prev.deployment_id,
+            target,
+            mode: 'docker-container',
+            url: restoredUrl,
+            port: hostPort,
+            pid: null,
+            containerName,
+            sourceTreeHash: prev.source_tree_hash,
+            startedAt: new Date().toISOString()
+          });
+        }
       }
       return {
         attempted: true,
         restored: runRes.passed && healthPassed,
         restoredDeploymentId: prev.deployment_id,
+        restoredUrl: (runRes.passed && healthPassed) ? restoredUrl : null,
         workspaceRestored,
         rollbackScope: resolvedRollbackScope,
         compatibilityReport,
@@ -408,16 +576,37 @@ class DeploymentManager {
     }
 
     const freePort = port || await DeploymentManager.findFreePort();
-    const smoke = await this._runLocalSmokeInDir(snapshotDir, {
+    const restoredUrl = `http://127.0.0.1:${freePort}`;
+    const workspaceRestored = this.rollbackManager.restoreHealthySnapshot(prev.deployment_id);
+    const smokeDir = workspaceRestored && persistent ? this.projectDir : snapshotDir;
+    const smoke = await this._runLocalSmokeInDir(smokeDir, {
+      target,
       port: freePort,
       healthPaths,
-      keepRunning
+      keepRunning: shouldKeepRunning,
+      persistent: Boolean(persistent),
+      expectedService,
+      businessProbe,
+      requireReady
     });
-    const workspaceRestored = smoke.anyPassed ? this.rollbackManager.restoreHealthySnapshot(prev.deployment_id) : false;
+    if (smoke.anyPassed && persistent) {
+      this._setActiveDeployment(target, {
+        deploymentId: prev.deployment_id,
+        target,
+        mode: 'local-process-sandbox',
+        url: restoredUrl,
+        port: freePort,
+        pid: smoke.pid,
+        containerName: null,
+        sourceTreeHash: prev.source_tree_hash,
+        startedAt: new Date().toISOString()
+      });
+    }
     return {
       attempted: true,
       restored: smoke.anyPassed,
       restoredDeploymentId: prev.deployment_id,
+      restoredUrl: smoke.anyPassed ? restoredUrl : null,
       workspaceRestored,
       rollbackScope: resolvedRollbackScope,
       compatibilityReport,
@@ -429,7 +618,17 @@ class DeploymentManager {
     };
   }
 
-  async _runLocalSmokeInDir(workDir, { port, healthPaths, keepRunning }) {
+  async _runLocalSmokeInDir(workDir, {
+    target = 'staging',
+    port,
+    healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
+    keepRunning = false,
+    persistent = false,
+    expectedService = null,
+    releaseVersion = null,
+    businessProbe = null,
+    requireReady = true
+  }) {
     const pkgPath = path.join(workDir, 'package.json');
     const reqTxtPath = path.join(workDir, 'requirements.txt');
     let entryFile = null;
@@ -480,39 +679,70 @@ class DeploymentManager {
       }
     }
 
-    const child = spawn(spawnCmd, spawnArgs, {
-      cwd: workDir,
-      env: cleanEnv,
-      detached: process.platform !== 'win32',
-      shell: false,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
-    });
+    let logFd = null;
+    let logPath = null;
+    let child;
+    let stderrOutput = '';
+    if (persistent) {
+      const logDir = path.join(this.projectDir, '.asef', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      logPath = path.join(logDir, `deploy-${target}-${port}.log`);
+      logFd = fs.openSync(logPath, 'a');
+      child = spawn(spawnCmd, spawnArgs, {
+        cwd: workDir,
+        env: cleanEnv,
+        detached: true,
+        shell: false,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true
+      });
+    } else {
+      child = spawn(spawnCmd, spawnArgs, {
+        cwd: workDir,
+        env: cleanEnv,
+        detached: process.platform !== 'win32',
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+      child.stderr.on('data', d => { stderrOutput += d.toString(); });
+    }
 
-    const endpoints = [];
     let anyPassed = false;
     let processExitedEarly = false;
-    let stderrOutput = '';
-    child.stderr.on('data', d => { stderrOutput += d.toString(); });
+    let endpoints = [];
+    let probeReason = null;
     child.on('exit', () => { processExitedEarly = true; });
 
     try {
       await new Promise(r => setTimeout(r, 250));
-      for (const hp of healthPaths) {
-        if (processExitedEarly) break;
-        const probe = await HealthChecker.probeEndpoint(`http://127.0.0.1:${port}${hp}`, {
-          timeoutMs: 2500,
-          intervalMs: 200
+      if (!processExitedEarly) {
+        const livenessPaths = (healthPaths || []).filter(p => !/ready/i.test(p));
+        const readinessPaths = (healthPaths || []).filter(p => /ready/i.test(p));
+        const mandatory = await HealthChecker.verifyMandatoryProbes(`http://127.0.0.1:${port}`, {
+          livenessPaths: livenessPaths.length > 0 ? livenessPaths : ['/healthz', '/api/healthz'],
+          readinessPaths: readinessPaths.length > 0 ? readinessPaths : ['/readyz', '/api/readyz'],
+          requireReady,
+          expectedService,
+          expectedVersion: releaseVersion,
+          businessProbe,
+          timeoutMs: 4000
         });
-        endpoints.push(probe);
-        if (probe.passed) {
-          anyPassed = true;
-          break;
-        }
+        endpoints = mandatory.endpoints;
+        anyPassed = mandatory.passed && !processExitedEarly;
+        probeReason = mandatory.reason;
       }
     } finally {
-      if (!keepRunning) {
+      if (!anyPassed || (!keepRunning && !persistent)) {
         killProcessTree(child);
+      } else if (persistent) {
+        child.unref();
+      }
+      if (logFd !== null) {
+        try { fs.closeSync(logFd); } catch (e) { /* ignore */ }
+      }
+      if (!anyPassed && logPath && fs.existsSync(logPath)) {
+        stderrOutput = fs.readFileSync(logPath, 'utf8').slice(-400);
       }
     }
 
@@ -522,12 +752,39 @@ class DeploymentManager {
       endpoints,
       pid: child.pid,
       processExitedEarly,
-      errorReason: anyPassed ? null : `Local process sandbox failed HTTP health probes on port ${port}${stderrOutput ? `: ${stderrOutput.slice(0, 300)}` : ''}`
+      errorReason: anyPassed ? null : `Local process sandbox failed mandatory HTTP health probes on port ${port}: ${probeReason || (stderrOutput ? stderrOutput.slice(0, 300) : 'process exited early')}`
     };
   }
 
-  async _smokeTestLocalProcess({ deploymentId, target, port, healthPaths, sourceTreeHash, previousHealthy, keepRunning, autoRollback = true, allowSchemaIncompatibleRollback = false, schemaDowngradeVerified = false }) {
-    const runRes = await this._runLocalSmokeInDir(this.projectDir, { port, healthPaths, keepRunning });
+  async _smokeTestLocalProcess({
+    deploymentId,
+    target,
+    port,
+    healthPaths,
+    sourceTreeHash,
+    artifactDigest = null,
+    previousHealthy,
+    keepRunning,
+    persistent = false,
+    autoRollback = true,
+    allowSchemaIncompatibleRollback = false,
+    schemaDowngradeVerified = false,
+    expectedService = null,
+    releaseVersion = null,
+    businessProbe = null,
+    requireReady = true
+  }) {
+    const runRes = await this._runLocalSmokeInDir(this.projectDir, {
+      target,
+      port,
+      healthPaths,
+      keepRunning,
+      persistent,
+      expectedService,
+      releaseVersion,
+      businessProbe,
+      requireReady
+    });
 
     if (runRes.staticOnly) {
       const record = {
@@ -535,6 +792,7 @@ class DeploymentManager {
         target,
         mode: 'local-process-sandbox',
         status: 'DEPLOYED',
+        persistent: false,
         source_tree_hash: sourceTreeHash,
         image_digest: null,
         container_id: null,
@@ -547,17 +805,39 @@ class DeploymentManager {
       return { success: true, record };
     }
 
+    const endpointUrl = `http://127.0.0.1:${port}`;
     if (runRes.anyPassed) {
       this.rollbackManager.saveHealthySnapshot(deploymentId, { sourceTreeHash });
+      if (persistent) {
+        this._setActiveDeployment(target, {
+          deploymentId,
+          target,
+          mode: 'local-process-sandbox',
+          url: endpointUrl,
+          port,
+          pid: runRes.pid,
+          containerName: null,
+          sourceTreeHash,
+          artifactDigest: artifactDigest || sourceTreeHash,
+          version: releaseVersion || null,
+          startedAt: new Date().toISOString()
+        });
+      }
     }
 
     let rollbackVerification = null;
     if (!runRes.anyPassed && previousHealthy && autoRollback) {
       rollbackVerification = await this.rollbackToPreviousHealthy({
         target,
+        port,
         healthPaths,
+        keepRunning,
+        persistent,
         allowSchemaIncompatibleRollback,
-        schemaDowngradeVerified
+        schemaDowngradeVerified,
+        expectedService,
+        businessProbe,
+        requireReady
       });
     }
 
@@ -572,10 +852,11 @@ class DeploymentManager {
       target,
       mode: 'local-process-sandbox',
       status: depStatus,
+      persistent: Boolean(persistent && (runRes.anyPassed || rollbackVerification?.restored)),
       source_tree_hash: sourceTreeHash,
       image_digest: null,
       container_id: runRes.pid ? `pid-${runRes.pid}` : null,
-      url: runRes.pid ? `http://127.0.0.1:${port}` : null,
+      url: runRes.pid ? endpointUrl : (rollbackVerification?.restoredUrl || null),
       health_check: { passed: runRes.anyPassed, endpoints: runRes.endpoints, earlyExit: runRes.processExitedEarly },
       rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
       rollback_verification: rollbackVerification,
@@ -595,5 +876,6 @@ class DeploymentManager {
 }
 
 module.exports = {
-  DeploymentManager
+  DeploymentManager,
+  SUPPORTED_DEPLOYMENT_TARGETS
 };

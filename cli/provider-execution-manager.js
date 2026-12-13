@@ -11,6 +11,8 @@ const fs = require('fs');
 const { ProviderManager } = require('../resources/provider_management');
 const { sanitizeEnvironment, killProcessTree } = require('./execution-sandbox');
 
+const SUPPORTED_BACKENDS = new Set(['direct-llm', 'claude-code', 'codex', 'mock']);
+
 class ProviderExecutionManager {
   constructor(options = {}) {
     this.requestedBackend = options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
@@ -27,6 +29,9 @@ class ProviderExecutionManager {
   async execute(prompt, stage, options = {}) {
     const fallbackChain = [];
     const targetBackend = options.backend || this.requestedBackend;
+    if (!SUPPORTED_BACKENDS.has(targetBackend)) {
+      throw new Error(`Unsupported agent backend "${targetBackend}". Supported backends: ${Array.from(SUPPORTED_BACKENDS).join(', ')}.`);
+    }
     const requiredCapabilities = options.requiredCapabilities || [];
 
     // 1. Primary Attempt
@@ -158,8 +163,12 @@ class ProviderExecutionManager {
       case 'direct-llm':
         return this.invokeDirectLLM(prompt, stage, options);
       case 'mock':
+        if (!this.allowMockFallback && this.requestedBackend !== 'mock') {
+          throw new Error('Mock backend execution blocked when allowMockFallback is false.');
+        }
+        return { success: true, isMock: true, content: this.generateMockContent(stage) };
       default:
-        return { success: true, content: this.generateMockContent(stage) };
+        throw new Error(`Unsupported backend "${backend}" in tryBackend.`);
     }
   }
 

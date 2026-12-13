@@ -32,7 +32,7 @@ uv pip install -e .
 ```
 
 ### Option B: Built-in ASEF Scanner (Zero-Install Equivalent)
-The framework repository already includes the native SkillSpector static analysis rules in `cli/skillspector-scanner.js`:
+The framework repository already includes the native local static security rules in `cli/skillspector-scanner.js`:
 ```bash
 node bin/asef.js scan-skill <path/to/target>
 ```
@@ -44,4 +44,4 @@ Run a self-test scan:
 ```bash
 node bin/asef.js scan-skill skills/
 ```
-Expected output: `0 Critical, 0 High vulnerabilities. All scanned skills comply with NVIDIA SkillSpector safety guidelines.`
+Expected result: `0 Critical, 0 High vulnerabilities` (gate passed across scanned files).

@@ -63,18 +63,21 @@ class TaskRunner {
     };
 
     const expectedFiles = task.expected_artifacts || task.targetFiles || [];
-    const inputs = options.inputFiles || task.required_inputs || [];
+    const inputs = [...(options.inputFiles || task.required_inputs || [])].sort();
     const canReuse = this.taskRepository && this.independentVerifier && !task.verify && expectedFiles.length > 0;
     const definitionHash = canReuse ? crypto.createHash('sha256').update(JSON.stringify({
-      version: 1,
+      version: 2,
       id: task.id,
       stageIndex,
       title: task.name || task.title,
       description: task.description,
       agent: task.assignedAgent,
-      skills: task.skills,
-      dependencies: task.dependsOn,
-      expectedFiles,
+      skills: [...(task.skills || [])].sort(),
+      skillBundleDigest: task.skillBundleDigest || options.skillBundleDigest || null,
+      dependencies: [...(task.dependsOn || [])].sort(),
+      requiredInputs: inputs,
+      acceptanceIds: [...(task.acceptance_ids || [])].sort(),
+      expectedFiles: [...expectedFiles].sort(),
       verificationCommand: task.verification_command,
       policy: options.verificationPolicy
     })).digest('hex') : null;
@@ -82,8 +85,10 @@ class TaskRunner {
     if (canReuse && !options.forceRecompute && !options.abortSignal?.aborted) {
       assertActiveLease();
       const saved = this.taskRepository.getTask(task.id);
+      const savedInputKeys = saved?.inputHashes ? Object.keys(saved.inputHashes).sort() : [];
+      const inputsKeyMatch = savedInputKeys.length === inputs.length && savedInputKeys.every((k, i) => k === inputs[i]);
       if (saved?.status === TASK_STATES.COMPLETED && saved.definitionHash === definitionHash &&
-          saved.idempotencyKey === idempotencyKey && saved.inputHashes && saved.outputHashes &&
+          saved.idempotencyKey === idempotencyKey && inputsKeyMatch && saved.inputHashes && saved.outputHashes &&
           Object.values(saved.outputHashes).every(Boolean) &&
           Object.keys(saved.outputHashes).length > 0 &&
           this.taskRepository.detectFileConflicts(saved.inputHashes).length === 0 &&
