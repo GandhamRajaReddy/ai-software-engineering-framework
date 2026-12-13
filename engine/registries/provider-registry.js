@@ -34,6 +34,16 @@ const DEFAULT_PROVIDERS = {
     costPer1kOutputUsd: 0.010,
     priority: 3
   },
+  'ide-host': {
+    id: 'ide-host',
+    name: 'Authenticated IDE model session (provider billing not exposed)',
+    capabilities: ['code_generation', 'reasoning', 'long_context', 'tool_use', 'file_editing'],
+    contextWindow: 128000,
+    costPer1kInputUsd: 0,
+    costPer1kOutputUsd: 0,
+    accounting: 'host-managed-unreported',
+    priority: 4
+  },
   mock: {
     id: 'mock',
     name: 'Deterministic Offline Simulator (Non-Production)',
