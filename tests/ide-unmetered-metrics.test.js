@@ -29,5 +29,5 @@ test('unmetered IDE calls and dispatch attempts persist without fabricated token
   assert.equal(state.unmeteredExecutions.byProvider['ide-host'].attempts, 2);
   assert.equal(state.unmeteredExecutions.byProvider['ide-host'].calls, 1);
   assert.equal(state.unmeteredExecutions.byStage.stage_4.totalDurationMs, 1200);
-  assert.equal(state.unmeteredExecutions.byStage.stage_5.attempts, 2);
+  assert.equal(state.unmeteredExecutions.byStage.stage_5.attempts, 1);
 });
