@@ -6,6 +6,8 @@
 
 const {
   printHelp,
+  handleConnect,
+  handleMcpServer,
   handleInit,
   handleDoctor,
   handleEvaluateStack,
@@ -25,6 +27,14 @@ const args = process.argv.slice(2);
 const command = args[0] ? args[0].toLowerCase() : 'help';
 
 switch (command) {
+  case 'connect':
+    handleConnect(args.slice(1));
+    break;
+
+  case 'mcp':
+    handleMcpServer(args.slice(1));
+    break;
+
   case 'supervise':
     require('../engine/operations/release-supervisor').handleSupervise(args.slice(1)).catch(err => {
       console.error(err.message || err);
