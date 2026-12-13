@@ -582,8 +582,12 @@ class ProductionRelease {
       }), { mode: 0o644, flush: true });
       fs.chmodSync(temporary, 0o644);
       fs.renameSync(temporary, route);
-      const directory = fs.openSync(this.router, 'r');
-      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      // Linux production also flushes the renamed directory entry. Windows
+      // fixtures require a writable file handle for FlushFileBuffers; this
+      // portability path does not enable Windows production qualification.
+      const durabilityFd = process.platform === 'win32'
+        ? fs.openSync(route, 'r+') : fs.openSync(this.router, 'r');
+      try { fs.fsyncSync(durabilityFd); } finally { fs.closeSync(durabilityFd); }
     } finally {
       fs.rmSync(temporary, { force: true });
     }

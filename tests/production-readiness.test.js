@@ -338,17 +338,26 @@ test('process identity queries retry cold Windows startup and reject unverifiabl
   assert.equal(calls.length, 2);
   assert.equal(calls[0].command, 'powershell.exe');
   assert.equal(calls[0].options.shell, false);
-  assert.ok(calls[0].options.timeout >= 12000);
+  assert.equal(calls[0].options.timeout, 30000);
 
   for (const response of [
     { status: null, stdout: '', error: { code: 'ETIMEDOUT' } },
     { status: 0, stdout: 'unrelated output\n' + identity },
     { status: 1, stdout: identity }
   ]) {
-    assert.throws(() => DeploymentManager.queryProcessIdentity(process.pid, 'win32', () => response), {
+    let attempts = 0;
+    assert.throws(() => DeploymentManager.queryProcessIdentity(process.pid, 'win32', () => {
+      attempts++;
+      return response;
+    }), {
       code: 'ASEF_PROCESS_IDENTITY_UNAVAILABLE'
     });
+    assert.equal(attempts, response.error?.code === 'ETIMEDOUT' ? 2 : 1);
   }
+  DeploymentManager.queryProcessIdentity(process.pid, 'darwin', (_command, _args, options) => {
+    assert.equal(options.timeout, 12000, 'Other platforms retain their observation timeout');
+    return { status: 0, stdout: 'Sun Dec 13 11:00:00 2026' };
+  });
   let invoked = false;
   assert.equal(DeploymentManager.queryProcessIdentity(-1, 'win32', () => { invoked = true; }), null);
   assert.equal(invoked, false);

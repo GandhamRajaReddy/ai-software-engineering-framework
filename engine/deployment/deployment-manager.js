@@ -62,15 +62,17 @@ class DeploymentManager {
 
   static queryProcessIdentity(pid, platform = process.platform, invoke = spawnSync) {
     if (!Number.isSafeInteger(Number(pid)) || Number(pid) <= 0) return null;
-    // PowerShell cold startup can exceed four seconds on a busy Windows runner.
-    // Write one invariant value directly, avoiding formatter/profile output.
+    // Observed PowerShell cold starts can exceed twelve seconds on Windows.
+    // Keep two bounded identity observations; an unreadable identity still fails
+    // closed. Other platforms retain their existing observation deadline.
     const command = platform === 'win32'
       ? ['powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
         `$ErrorActionPreference = 'Stop'; $p = [System.Diagnostics.Process]::GetProcessById(${Number(pid)}); [Console]::Out.Write($p.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))`]]
       : ['ps', ['-p', String(pid), '-o', 'lstart=']];
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = invoke(command[0], command[1], {
-        encoding: 'utf8', timeout: 12000, maxBuffer: 8192, windowsHide: true, shell: false
+        encoding: 'utf8', timeout: platform === 'win32' ? 30000 : 12000,
+        maxBuffer: 8192, windowsHide: true, shell: false
       });
       const identity = result.stdout?.trim();
       const valid = platform === 'win32' ? /^\d{15,20}$/.test(identity || '') : Boolean(identity);

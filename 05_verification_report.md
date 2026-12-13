@@ -8,15 +8,17 @@ Rollback verifies its requested retained destination before switching traffic, w
 
 | Check | Observed result |
 |---|---|
-| `npm test` | **230 passed**, 0 failed, 0 cancelled, 0 skipped; 57.2 seconds on Node v24.24.0. |
+| `npm test` | **231 passed**, 0 failed, 0 cancelled, 0 skipped; 43.9 seconds on Node v24.24.0. |
 | `npm run lint` | **92 JavaScript files, 13 JSON files**, zero configured critical/high findings. |
 | `npm run test:package` | Exit 0; clean pack/install, installed CLI help/version/doctor/qualification help and repeated initialization. |
-| Recovery, approval, operator identity and collector subset | **57/57 passed**. |
+| Earlier recovery, approval, operator identity and collector subset | **57/57 passed**; the later route-flush regression is included in the full suite above. |
 | Actual Linux `flock` ownership-loss test | **1/1 passed**, with no stale route/state/audit writes. |
 | Configured static scans | **57 skill files, 33 engine files, 4 benchmark files**; zero critical/high/medium matches. |
 | `git diff --check` | Exit 0. |
 
 The initial recovery regressions failed before the implementation (13 passed, 9 failed). Independent review added same-image/different-container and interrupted-container-recreation cases; the controller now resolves the exact requested runtime after reconciliation. The new collector regression first failed because pending recovery could qualify, then passed after all incomplete and unavailable release states became blocking evidence. Full framework verification above includes these controls and the synchronized Windows coordinator fixture described below.
+
+PR #5's first CI run passed all Linux/Docker/package jobs, including all three installed production integration cases, but Windows passed 228/230. The diagnostic assertion identified a genuine PowerShell identity-observation timeout. Windows now permits two bounded 30-second observations; other platforms retain 12 seconds, and identity exhaustion, mismatches and PID reuse still fail closed. A second failure came from a Windows fixture flushing a directory. Linux production retains its temporary-file flush, atomic rename and parent-directory sync; the Windows fixture path flushes the renamed file through a writable handle. The public production constructor still rejects Windows. Both corrections have regressions that failed before the fix; real flush errors still propagate and file handles close. These changes do not qualify Windows production or power-loss recovery.
 
 The installed Docker integration journey now includes unhealthy V2 to healthy V1 rollback, approved repair when both retained releases are unhealthy, and failed cutover with no healthy fallback. It also deletes the disposable metrics cache and collects directly from authenticated budget authority without recreating the cache. Those real Docker cases are required CI; Docker is unavailable in this local environment. The generated application still comes from an explicitly deterministic provider fixture.
 

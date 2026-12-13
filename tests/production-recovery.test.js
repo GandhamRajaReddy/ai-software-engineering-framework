@@ -647,6 +647,65 @@ test('a healthy fallback settles an interrupted outgoing-container recreation wi
   assert.equal((await f.controller.status()).container, first.container);
 });
 
+test('Windows route fixtures flush a writable renamed file and propagate flush failures', t => {
+  const f = fixture(t);
+  const route = path.join(f.controller.router, 'route.json');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const original = Object.fromEntries(['openSync', 'closeSync', 'fsyncSync', 'writeFileSync', 'renameSync']
+    .map(name => [name, fs[name]]));
+  const descriptors = new Map();
+  const events = [];
+  let failFinalFlush = false;
+  t.mock.method(fs, 'openSync', (filename, flags, ...args) => {
+    const fd = original.openSync(filename, flags, ...args);
+    descriptors.set(fd, { filename, flags });
+    return fd;
+  });
+  t.mock.method(fs, 'closeSync', fd => {
+    descriptors.delete(fd);
+    return original.closeSync(fd);
+  });
+  t.mock.method(fs, 'writeFileSync', (filename, data, options) => {
+    const result = original.writeFileSync(filename, data, options);
+    if (typeof filename === 'string' && filename.startsWith(route + '.')) {
+      assert.equal(options.flush, true, 'The temporary file must be flushed before publication');
+      events.push('temporary-flushed');
+    }
+    return result;
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    assert.equal(events.at(-1), 'temporary-flushed');
+    const result = original.renameSync(from, to);
+    events.push('renamed');
+    return result;
+  });
+  t.mock.method(fs, 'fsyncSync', fd => {
+    const descriptor = descriptors.get(fd);
+    if (fs.fstatSync(fd).isDirectory() || descriptor?.flags === 'r') {
+      throw Object.assign(new Error('Windows refuses directory/read-only handle flushing'), { code: 'EPERM' });
+    }
+    if (descriptor?.filename === route) {
+      assert.equal(descriptor.flags, 'r+');
+      if (failFinalFlush) throw Object.assign(new Error('Injected route flush failure'), { code: 'EIO' });
+      events.push('published-file-flushed');
+    }
+    return original.fsyncSync(fd);
+  });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    assert.throws(() => new ProductionRelease(f.controller.projectDir, f.controller.root), /Production requires Linux Docker/);
+    ProductionRelease.prototype.switchRoute.call(f.controller, null);
+    assert.deepEqual(events, ['temporary-flushed', 'renamed', 'published-file-flushed']);
+    events.length = 0;
+    failFinalFlush = true;
+    assert.throws(() => ProductionRelease.prototype.switchRoute.call(f.controller, null), { code: 'EIO' });
+    assert.equal(descriptors.size, 0, 'All handles close even when durability confirmation fails');
+    assert.deepEqual(fs.readdirSync(f.controller.router), ['route.json']);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
 test('release lock loss fences a suspended callback after a successor acquires ownership', async t => {
   const { EventEmitter } = require('node:events');
   const { PassThrough } = require('node:stream');

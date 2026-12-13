@@ -76,6 +76,15 @@ under the same controller contract, inspect `asef deploy status`, and preserve
 failed evidence. A recovery failure remains a failure; do not edit authenticated
 state to force a success. Supervisor installation remains an operator concern.
 
+Linux route publication flushes the temporary file, atomically renames it and
+syncs the parent directory. Windows unit fixtures use a writable renamed-file
+handle because directory flushing is not supported there. Actual flush errors
+remain fatal. This fixture portability path does not enable the public production
+constructor on Windows or establish Windows power-loss durability. The separate
+local-process staging adapter allows up to two 30-second Windows identity
+observations after CI exposed slow PowerShell startup; exact process identity,
+readiness and fail-closed shutdown remain required.
+
 ## Qualification evidence
 
 The live qualification collector rejects pending promotion, rollback, stop,
@@ -112,8 +121,8 @@ Local result: **1 passed, zero failed/cancelled/skipped**. This uses actual Linu
 proceed while the stale callback cannot mutate route, state or audit history.
 
 The integrated local suite, including durable budgets and renewable worker
-ownership, passed **230/230** on Node v24.24.0 with zero failures, cancellations or
-skips (57.2 seconds). `npm run lint` exited zero: **92 JavaScript files, 13 JSON
+ownership, passed **231/231** on Node v24.24.0 with zero failures, cancellations or
+skips (43.9 seconds). `npm run lint` exited zero: **92 JavaScript files, 13 JSON
 files**, zero configured critical/high findings. Clean package installation and
 public CLI smoke passed. The configured static scans reported zero critical,
 high or medium matches across **57 skill files, 33 engine files and 4 benchmark
