@@ -120,15 +120,20 @@ class ToolRegistry {
   }
 
   writeArtifact(agentId, relPath, content, meta = {}) {
-    this.authorize(agentId, 'write_artifact', { relPath, ...meta });
-    const record = writeArtifactSafely(relPath, content, this.projectDir, {
-      stageIndex: meta.stageIndex,
-      author: agentId,
-      expectedBaseHashes: meta.expectedBaseHashes,
-      leaseGuard: meta.leaseGuard
-    });
-    this._recordToolEvent(agentId, 'write_artifact', { relativePath: record.relativePath, sha256: record.sha256, bytes: record.bytes }, meta.pipelineState, meta.stageIndex);
-    return record;
+    const commit = assertOwnership => {
+      this.authorize(agentId, 'write_artifact', { relPath, ...meta });
+      const record = writeArtifactSafely(relPath, content, this.projectDir, {
+        stageIndex: meta.stageIndex,
+        author: agentId,
+        expectedBaseHashes: meta.expectedBaseHashes,
+        allowedPaths: meta.allowedPaths,
+        forbiddenPaths: meta.forbiddenPaths,
+        leaseGuard: () => { assertOwnership?.(); meta.leaseGuard?.(); }
+      });
+      this._recordToolEvent(agentId, 'write_artifact', { relativePath: record.relativePath, sha256: record.sha256, bytes: record.bytes }, meta.pipelineState, meta.stageIndex);
+      return record;
+    };
+    return typeof meta.commitWithLease === 'function' ? meta.commitWithLease(commit) : commit();
   }
 
   async runTests(agentId, command, options = {}) {

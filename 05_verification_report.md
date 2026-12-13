@@ -1,4 +1,32 @@
-# Durable execution and provider dispatch qualification
+# Renewable worker ownership qualification
+
+Date: 13 December 2026. Reliability PR B builds on PR #3, merged as `796019d0684a52e306e005e96528dc6d7398215e` after all 13 pull-request checks passed (200 tests on Linux/Windows and both Node versions).
+
+Worker heartbeats renew only the current unexpired fence. The normal coordinator carries cancellation and ownership through provider queues/transport, verification and artifact publication. Bounded synchronous commits hold the task ownership lock across final file publication and completed-task authority, so another process cannot acquire the task midway through a stale commit.
+
+## Fresh local verification
+
+| Check | Observed result |
+|---|---|
+| `npm test` | **211 passed**, 0 failed, 0 cancelled, 0 skipped; 80.4 seconds on Node v24.24.0. |
+| `npm run lint` | **92 JavaScript files, 13 JSON files**, zero configured critical/high findings. |
+| Lease suite | **11/11 passed**, including the normal coordinator cancellation-to-artifact path. |
+| Combined lease/budget/dispatch/hardening subset | **45/45 passed** before the additional coordinator integration case. |
+| `git diff --check` | Exit 0. |
+
+The first full run passed 209/211. Two existing HTTP fixtures failed their short startup probes under parallel load (one health endpoint was unavailable before readiness subsequently responded). The package test command now explicitly caps test-file concurrency at four. Every test and health/acceptance assertion remains enabled. The fresh complete run above passed with this bounded scheduling policy; no failure expectation was relaxed.
+
+The first PR #4 CI run passed Linux, both Node package jobs, Docker and dependency review, but Windows passed 210/211. The new coordinator integration fixture used a 120 ms lease that expired during synchronous setup before its executor ran. It now allows five seconds for that setup and waits for the actual ownership-loss abort after explicitly replacing the worker. All cancellation, replacement-owner and absent-artifact assertions remain; the separate short-TTL expiry/renewal cases are unchanged. The corrected lease suite passed 11/11 locally. Fresh exact-head full CI is required for this correction.
+
+On the next Windows run the corrected lease test passed. Two other tests failed: the real offline npm-install happy path exhausted its 60-second fixture allowance, and a persistent local-service startup returned failure without a diagnostic assertion message. The Windows workflow now runs test files sequentially while retaining real multi-process contention inside the tests. Only the npm-install happy-path fixture receives a 120-second total allowance (180-second outer test limit); dedicated short-deadline and cancellation regressions and all runtime production limits are unchanged. The startup assertion now includes the controller's failure reason. No runtime behavior was weakened or inferred from timing alone. The affected qualification/readiness subset passed 31/31 locally after these fixture corrections; fresh full CI remains required.
+
+The lease cases cover real child-process contention, multiple TTL renewals, stale renew/completion rejection, cancellation while waiting for a provider slot, protected atomic artifact replacement, publication failure, cancellation/expiry during temporary-file I/O, and heartbeat cleanup. The coordinator integration displaces the real task owner while its executor is waiting and checks that the combined signal aborts, the replacement owner remains intact and no stale artifact appears.
+
+See `contracts/renewable_worker_leases.md`. This remains local filesystem coordination; distributed SQL scheduling is not qualified. Full Windows/Node/Docker checks on the resulting PR must pass before merge. No live model or external production host was used.
+
+---
+
+## Prior durable execution and provider dispatch qualification
 
 Date: 13 December 2026. Based on merged PR #2 (`d52b8eed12720d67764a22b746d94333bb956af1`, tree equal to `e90c628`).
 

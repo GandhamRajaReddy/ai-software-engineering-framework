@@ -226,8 +226,11 @@ test('candidate qualification refuses unauthenticated acceptance and wrong isola
   assert.equal((await captureEvidence(config, runtime)).valid, false);
 });
 
-test('offline package trial preserves identity, stops at approval, and cannot label fixture generation live', { timeout: 120000 }, async t => {
+test('offline package trial preserves identity, stops at approval, and cannot label fixture generation live', { timeout: 180000 }, async t => {
   const { config, contract } = setup(t);
+  // This happy path performs a real npm install. Deadline and cancellation
+  // enforcement have dedicated short-budget regressions below.
+  config.budgets.wallClockMs = 120000;
   const state = {};
   const runtime = fixtureRuntime(config, contract, state);
   const options = { platform: 'linux', environment: { PATH: process.env.PATH, OPENAI_API_KEY: 'fixture-credential-value' },

@@ -427,7 +427,7 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   const v1 = await dm1.deployAndVerify({ projectId: 'persist-svc', target: 'staging', persistent: true });
   const initialProcess = dm1._readActiveState().staging;
   if (initialProcess) ownedProcesses.push(initialProcess);
-  assert.equal(v1.success, true);
+  assert.equal(v1.success, true, v1.reason || JSON.stringify(v1.record));
   assert.equal(v1.record.persistent, true);
   assert.ok(v1.record.url);
 
