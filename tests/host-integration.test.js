@@ -48,3 +48,13 @@ test('connectProject is idempotent and updates only its managed instructions', t
   assert.equal((ignore.match(/ASEF machine-local IDE bridge configuration/g) || []).length, 1);
   assert.equal((codex.match(/\[mcp_servers\.asef\]/g) || []).length, 1);
 });
+
+test('connectProject refuses to follow a symlink parent outside the project', t => {
+  const root = tempProject(t);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-host-outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  fs.symlinkSync(outside, path.join(root, '.agents'), 'dir');
+
+  assert.throws(() => connectProject(root), /symlink|non-directory parent/i);
+  assert.equal(fs.existsSync(path.join(outside, 'mcp_config.json')), false);
+});
