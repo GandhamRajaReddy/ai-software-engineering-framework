@@ -151,9 +151,11 @@ function connectProject(projectDir = process.cwd(), options = {}) {
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Refusing to modify non-regular .gitignore.');
       current = fs.readFileSync(gitignore, 'utf8');
     }
-    const patterns = ['# ASEF machine-local IDE bridge configuration', '.mcp.json', '.agents/mcp_config.json', '.codex/config.toml'];
-    const additions = patterns.filter(p => p.startsWith('#') || !current.split(/\r?\n/).includes(p));
-    if (additions.length) {
+    const patterns = ['.mcp.json', '.agents/mcp_config.json', '.codex/config.toml'];
+    const existingLines = new Set(current.split(/\r?\n/));
+    const missing = patterns.filter(pattern => !existingLines.has(pattern));
+    if (missing.length) {
+      const additions = ['# ASEF machine-local IDE bridge configuration', ...missing];
       atomicWrite(gitignore, current.trimEnd() + (current.trim() ? '\n\n' : '') + additions.join('\n') + '\n');
       add('.gitignore', current ? 'updated' : 'created');
     }
