@@ -38,6 +38,7 @@ class ProviderExecutionManager {
       : (process.env.NODE_ENV === 'test' || options.isTest || process.env.ASEF_ALLOW_MOCK === 'true');
     this.projectDir = path.resolve(options.projectDir || process.cwd());
     this.providerManager = options.providerManager || new ProviderManager();
+    this.hostAgentBridge = options.hostAgentBridge || null;
   }
 
   /**
@@ -56,8 +57,38 @@ class ProviderExecutionManager {
     assertActive();
     const fallbackChain = [];
     const targetBackend = options.backend || this.requestedBackend;
-    if (!SUPPORTED_BACKENDS.has(targetBackend)) {
-      throw new Error(`Unsupported agent backend "${targetBackend}". Supported backends: ${Array.from(SUPPORTED_BACKENDS).join(', ')}.`);
+    if (!SUPPORTED_BACKENDS.has(targetBackend) && targetBackend !== 'ide-host') {
+      throw new Error(`Unsupported agent backend "${targetBackend}". Supported backends: ${Array.from(SUPPORTED_BACKENDS).join(', ')}, ide-host.`);
+    }
+    if (targetBackend === 'ide-host') {
+      if (!this.hostAgentBridge) throw new Error('The ide-host backend requires an active ASEF IDE work bridge.');
+      if (typeof options.onDispatch === 'function') options.onDispatch();
+      const result = await this.hostAgentBridge.request({
+        prompt,
+        stage,
+        task: options.task || null,
+        agentId: stage.agent || null,
+        signal: options.abortSignal || options.signal || null,
+        timeoutMs: options.timeoutMs
+      });
+      assertActive(result);
+      return {
+        content: result.content,
+        requestedBackend: 'ide-host',
+        actualBackend: 'ide-host',
+        provider: 'ide-host',
+        model: null,
+        usage: null,
+        usageSource: 'host-session-unavailable',
+        accountingSupported: false,
+        executionProvider: result.executionProvider || this.hostAgentBridge.host || 'ide-host',
+        requestId: result.requestId || null,
+        completionId: result.completionId || null,
+        finishReason: result.finishReason || 'end_turn',
+        refused: false,
+        isMock: false,
+        fallbackChain: [{ backend: 'ide-host', success: true, error: null, evidence: null, timestamp: new Date().toISOString() }]
+      };
     }
     const requiredCapabilities = options.requiredCapabilities || [];
 
