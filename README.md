@@ -95,7 +95,7 @@ Available MCP operations are asef_start_project, asef_next_assignment, asef_subm
 - The IDE-hosted adapter uses the existing IDE account/session; it does not spawn claude -p, codex exec, or call a direct provider API.
 - Provider billing and exact token counts are not exposed through this adapter. ASEF records character-based token estimates and enforces the estimated token, retry, rework, and wall-clock limits; it cannot enforce an exact provider USD cap in this mode.
 - The independent runner supports pinned Node.js images and offline node --test / node --check execution. Its npm test input is only a bounded alias for Node's built-in test runner; ASEF does not execute arbitrary npm scripts, install packages, or resolve frontend/database dependencies.
-- The qualified production release profile remains node-http-single-host-v1. This MCP workflow allows local/none or staging targets; production still requires a structured capability contract, independent budget witness, actual staging host, and separate operator approval. A successful IDE model response is never a production verification result.
+- The qualified production release profile remains node-http-single-host-v1. This MCP workflow verifies the workspace and creates deployment artifacts only; it does not perform live staging or production promotion. Live production still requires a structured capability contract, independent budget witness, actual staging host, and separate operator approval. A successful IDE model response is never a production verification result.
 
 See the IDE-hosted execution runbook at lifecycle/IDE_HOSTED_EXECUTION.md for the protocol, recovery, and troubleshooting details.
 
