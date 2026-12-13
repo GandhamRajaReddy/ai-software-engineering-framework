@@ -118,10 +118,10 @@ function connectProject(projectDir = process.cwd(), options = {}) {
 
   const node = process.execPath;
   const asefBin = path.join(frameworkRoot, 'bin', 'asef.js');
-  const baseServer = { command: node, args: [asefBin, 'mcp', '--dir', root], cwd: root };
+  const baseServer = { command: node, args: [asefBin, 'mcp', '--dir', root] };
   const antigravityServer = { ...baseServer, env: { ASEF_AGENT_HOST: 'antigravity' } };
   const claudeServer = { type: 'stdio', ...baseServer, env: { ASEF_AGENT_HOST: 'claude-code' } };
-  const codexServer = { ...baseServer, env: { ASEF_AGENT_HOST: 'codex' } };
+  const codexServer = { ...baseServer, cwd: root, env: { ASEF_AGENT_HOST: 'codex' } };
 
   const add = (relative, status) => changes.push({ path: relative, status });
   add('.agents/mcp_config.json', mergeJsonServer(path.join(root, '.agents', 'mcp_config.json'), antigravityServer));
