@@ -108,8 +108,13 @@ test('normal coordinator forwards lease cancellation and rejects stale generated
       assert.ok(abortSignal, 'Task cancellation must reach the provider execution boundary');
       const current = coordinator.taskRepo.getTask(task.id);
       assert.equal(coordinator.taskRepo.releaseLease(task.id, current.lease.owner, current.lease.fenceToken), true);
-      assert.equal(coordinator.taskRepo.claimLease(task.id, 'replacement-worker', 5000).acquired, true);
-      await delay(150);
+      assert.equal(coordinator.taskRepo.claimLease(task.id, 'replacement-worker', 10000).acquired, true);
+      // Allow normal coordinator setup on slower filesystems, then synchronize
+      // with ownership-loss cancellation rather than a guessed timer delay.
+      await new Promise(resolve => {
+        if (abortSignal.aborted) resolve();
+        else abortSignal.addEventListener('abort', resolve, { once: true });
+      });
       signalWasAborted = abortSignal.aborted;
       return { content: '```filepath:server.js\nmodule.exports = "stale";\n```', actualBackend: 'mock', isMock: false };
     }
@@ -119,7 +124,7 @@ test('normal coordinator forwards lease cancellation and rejects stale generated
   await assert.rejects(coordinator.runImplementationAndVerification('Return a greeting.', {
     selectedStack: 'nodejs', recommendedSkills: []
   }, [{ id: 'COORDINATED', name: 'Greeting', assignedAgent: 'senior_builder', targetFiles: ['server.js'],
-    dependsOn: [], lease_ttl_ms: 120 }], { taskRetries: 0, maxReworkCycles: 0 }, outer), /Stale Worker Rejected|cancelled/);
+    dependsOn: [], lease_ttl_ms: 5000 }], { taskRetries: 0, maxReworkCycles: 0 }, outer), /Stale Worker Rejected|cancelled/);
   assert.equal(calls, 1);
   assert.equal(signalWasAborted, true);
   assert.equal(outer.signal.aborted, false);
