@@ -8,6 +8,16 @@ const fs = require('fs');
 const path = require('path');
 
 const PROJECT_BLUEPRINTS = {
+  'node-http-single-host-v1': {
+    id: 'node-http-single-host-v1',
+    name: 'Stateless Node HTTP Service on a Single Docker Host',
+    stack: 'nodejs-builtins',
+    directories: ['src', 'public', 'tests'],
+    requiredFiles: ['server.js', 'package.json', 'README.md', 'tests'],
+    healthEndpoints: ['/healthz', '/readyz'],
+    suitableFor: ['stateless', 'http', 'single-host'],
+    runtimePolicy: 'Built-in Node modules, operator-approved runtime files, no durable application state or runtime secrets.'
+  },
   'rest-api-postgres': {
     id: 'rest-api-postgres',
     name: 'Production REST API + PostgreSQL Blueprint',
@@ -87,7 +97,10 @@ class TemplateRegistry {
     return PROJECT_BLUEPRINTS[id] || null;
   }
 
-  selectBlueprintForProfile(profile = {}) {
+  selectBlueprintForProfile(profile = {}, options = {}) {
+    if (options.productionProfile === 'node-http-single-host-v1') {
+      return PROJECT_BLUEPRINTS['node-http-single-host-v1'];
+    }
     if (profile.needsAsyncQueue || profile.needsWebhookSignatures) {
       return PROJECT_BLUEPRINTS['distributed-webhook-service'];
     }

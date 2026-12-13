@@ -12,7 +12,30 @@
 
 The `node-http-single-host-v1` profile runs stateless applications that use Node built-in modules. It requires Linux, a local Docker daemon, `flock`, and a trusted Node image installed by digest. The product listens on port 3000 with `NODE_ENV=production` and serves `/healthz` and `/readyz`. Docker runs the product without outbound network access, with a non-root identity and a read-only filesystem. Put any external ingress and TLS in front of the loopback gateway. Database-backed products and runtime secret injection require a separate release profile.
 
-Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product workspace with permissions `0700`. Create distinct `approval.key` and `evidence.key` files containing at least 32 random bytes encoded as hex, and set both files to `0600`. Use a distinct directory for each project and production environment. The operator owns this directory and approves the requirement meanings, cases, source-file allowlist, and approver identities in `contract.json`.
+Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product workspace with permissions `0700`. Create distinct `approval.key` and `evidence.key` files containing at least 32 random bytes encoded as hex, and set both files to `0600`. These keys authenticate internal controller records; they do not establish an operator's identity. Use a distinct directory for each project and production environment. The operator owns this directory and approves the requirement meanings, cases, source-file allowlist, and operator public keys in `contract.json`.
+
+Each approver needs a distinct Ed25519 key pair. Keep the private key on the operator's signing machine or under an operating-system identity that the controller and generated product cannot access. Pin only the public key and the permitted role in the contract. Claiming Alice's identity while signing with Bob's key is rejected. Access to the controller's `approval.key` cannot create an operator signature. Protect each operator's private key as their approval credential.
+
+For example, generate a key pair on the operator's machine (the exclusive writes refuse to overwrite existing credentials):
+
+```bash
+node <<'NODE'
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const directory = path.join(os.homedir(), '.asef-operator-keys');
+fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+const pair = crypto.generateKeyPairSync('ed25519', {
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+});
+fs.writeFileSync(path.join(directory, 'release-operator-private.pem'), pair.privateKey, { mode: 0o600, flag: 'wx' });
+fs.writeFileSync(path.join(directory, 'release-operator-public.pem'), pair.publicKey, { mode: 0o644, flag: 'wx' });
+NODE
+```
+
+Replace the public-key placeholder below with that operator's complete SPKI public PEM, using escaped newlines in JSON. A legacy string-only operator mapping is rejected. Private keys inside the product workspace or controller directory are rejected by the signing command. On POSIX, private keys must be owner-controlled regular files with no group/other permissions; on Windows, configure the corresponding private file ACL before offline signing.
 
 ```json
 {
@@ -23,7 +46,12 @@ Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product works
   "port": 3100,
   "baseImage": "node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
   "files": ["server.js"],
-  "operators": { "release-operator": "release-director" },
+  "operators": {
+    "release-operator": {
+      "role": "release-director",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\n<operator-public-key>\n-----END PUBLIC KEY-----\n"
+    }
+  },
   "requirements": [
     { "id": "REQ-001", "description": "Report liveness and readiness." },
     { "id": "REQ-002", "description": "Return a greeting at the API root." }
@@ -36,9 +64,48 @@ Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product works
 }
 ```
 
-With a configured model provider and `ASEF_RUNNER_IMAGE`, run `asef create --dir /srv/products/hello-api --target production --problem "Build a Node HTTP greeting API"`. For an existing source workspace with the same requirement IDs, run `asef deploy promote --dir /srv/products/hello-api`. Qualification packages only the declared files and runs every mandatory case against the image on a private Docker network. The returned approval request includes the candidate's image ID. Authorized local operators can issue a scoped token with `asef deploy sign-approval --dir … --approval-id … --approver …` and submit it with `ASEF_APPROVAL_TOKEN` and `asef deploy approve`.
+With a configured model provider and `ASEF_RUNNER_IMAGE`, run `asef create --dir /srv/products/hello-api --target production --problem "Build a Node HTTP greeting API"`. For an existing source workspace with the same requirement IDs, run `asef deploy promote --dir /srv/products/hello-api`. Qualification packages only the declared files and runs every mandatory case against the image on a private Docker network. The result includes the candidate's image ID and an approval ID.
 
-Resume the pipeline or run `asef deploy promote` again after approval. ASEF starts and checks the same image before switching the loopback gateway, checks each acceptance case again through that gateway, and restores the previous approved route if those checks fail. Use `deploy status`, `deploy rollback`, or `deploy stop` with the same release directory and workspace. Keep `releases.json`, the authenticated release event journal, and its evidence key together for audit.
+Export the public request on the controller, setting `APPROVAL_ID` to the returned ID:
+
+```bash
+export ASEF_APPROVAL_TRANSFER_DIR=/secure/approval-transfer
+mkdir -p -m 700 "$ASEF_APPROVAL_TRANSFER_DIR"
+asef deploy approval-request --dir /srv/products/hello-api --approval-id "$APPROVAL_ID" \
+  > "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json"
+```
+
+Transfer that request to the operator. Review its image digest, environment, requirement/acceptance-contract digest, public-key fingerprint, and expiry before signing. The signing command works without `ASEF_RELEASE_DIR`, controller keys, a product checkout, or Docker:
+
+```bash
+umask 077
+asef deploy sign-approval --request "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json" \
+  --private-key "$HOME/.asef-operator-keys/release-operator-private.pem" \
+  --approver release-operator > "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
+```
+
+Return the token to the controller and submit it before expiry (at most five minutes, shortened when the request expires sooner):
+
+```bash
+asef deploy approve --dir /srv/products/hello-api --approval-id "$APPROVAL_ID" \
+  --approver release-operator --token-file "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
+```
+
+Keep the private transfer directory outside both the product workspace and controller directory, and use explicit paths on each machine. A new request/token file inside the product changes its qualified source hash and requires fresh qualification. Transfer only public requests and signed tokens; the operator private key remains on the signing machine.
+
+The controller verifies the operator's Ed25519 signature against its pinned public key, exact request, image, environment and acceptance contract. Resolution consumes the token ID under the approval-store lock. Approval for another request, a modified contract, an expired signature or a reused token is rejected. `ASEF_APPROVAL_TOKEN` is also supported for secure CI secret injection; it must contain the operator-signed token, not a controller-generated HMAC token. Changing the operator map, including adding an operator or rotating/revoking a key, requires the migration sequence below and fresh qualification and approval.
+
+Resume the pipeline or run `asef deploy promote` again after approval. ASEF starts and checks the same image before switching the loopback gateway, checks each acceptance case again through that gateway, and restores the previous approved route if those checks fail. Use `deploy recover` after an interrupted controller operation, then `deploy status` to inspect the result. `deploy rollback` restores the prior approved release and `deploy stop` confirms shutdown. Use the same release directory and workspace for these operations. Retain the operator-signed approval requests and tokens with the release state, authenticated event journal, public-key trust configuration, and evidence key for audit; the operator's private key stays separate.
+
+### Controller migration and recovery operations
+
+This version requires authenticated release state with `stateVersion: 1` and object-form operator entries containing pinned public keys. Legacy unsigned state and string-only operator mappings are deliberately rejected. They are not silently upgraded or reauthenticated.
+
+Before upgrading an active legacy controller, use its **original installed ASEF version and unchanged original contract** to stop and decommission the release. Preserve the original controller directory, evidence, public trust configuration and qualified artifacts as a restricted backup. Configure a fresh controller directory using the new public-key contract, qualify the product again, and obtain a fresh independent operator approval. Do not manually edit, copy-convert, or re-HMAC legacy release state to bypass migration.
+
+The same decommission/requalification boundary applies when changing the operator map after this upgrade. Stop the active profile using the currently installed version and unchanged current contract before editing trust. Saved approval requests bind the full operator map, so even adding an operator invalidates those requests. This avoids treating a revoked key as trusted merely because it once approved a release. Preserve the old records for audit and plan any service interruption before changing trust.
+
+`asef deploy recover` is an explicit reconciliation command. It restores the last approved route after an interrupted transition and reconciles retained runtime state; inspect its result with `deploy status`. Docker restart policies help retain service processes, but ASEF does not install an automatic controller recovery daemon or distributed worker scheduler. An operator or separately configured supervisor must invoke recovery after a controller/host interruption. A recovery failure remains a failure requiring investigation; do not change authenticated state by hand to force an active status.
 
 ## 1. Production Deployment Philosophy
 

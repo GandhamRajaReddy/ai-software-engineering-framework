@@ -168,7 +168,38 @@ jobs:
         run: |
           docker pull "$ASEF_RUNNER_IMAGE"
           npm run test:isolation
-          npm run test:production
+
+  production-release-verification:
+    name: Production Release Trust & Recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+      - name: Install and qualify the distributable production controller
+        env:
+          ASEF_RUNNER_IMAGE: node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+          # This job has its own disposable Docker host; never enable this on a shared deployment host.
+          ASEF_TEST_DOCKER_RESTART: '1'
+        run: |
+          set -o pipefail
+          npm ci
+          docker pull "$ASEF_RUNNER_IMAGE"
+          npm run test:production 2>&1 | tee production-qualification.log
+      - name: Retain production qualification output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: production-qualification-${{ github.sha }}
+          path: production-qualification.log
+          if-no-files-found: error
+          retention-days: 30
 
   swiftlink-verification:
     name: SwiftLink SaaS Application Verification & Container Smoke
@@ -270,3 +301,36 @@ jobs:
 
       - name: Run Node Test Suite on Windows
         run: npm test -- --test-concurrency=2
+
+  required-qualification:
+    name: Required Production Qualification
+    if: always()
+    runs-on: ubuntu-latest
+    needs:
+      - dependency-review
+      - node-test
+      - backend-verification
+      - docker-build-smoke
+      - security-audit
+      - isolated-runner-verification
+      - production-release-verification
+      - swiftlink-verification
+      - live-postgres-integration
+      - windows-cancellation-test
+    steps:
+      - name: Require every applicable qualification job
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+        run: |
+          node <<'NODE'
+          const jobs = JSON.parse(process.env.JOB_RESULTS);
+          const failed = Object.entries(jobs).filter(([name, job]) =>
+            job.result !== 'success' && !(name === 'dependency-review' &&
+              process.env.TRIGGER_EVENT !== 'pull_request' && job.result === 'skipped'));
+          if (failed.length) {
+            console.error('Required qualification failed:', failed.map(([name, job]) => `${name}=${job.result}`).join(', '));
+            process.exit(1);
+          }
+          console.log('All applicable production qualification jobs passed.');
+          NODE

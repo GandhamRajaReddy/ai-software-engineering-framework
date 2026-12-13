@@ -325,6 +325,55 @@ test('authenticated project-local evidence cannot authorize production, and tamp
   assert.equal(evaluateReleasePolicy(dir).isProductionReady, false);
 });
 
+test('process identity queries retry cold Windows startup and reject unverifiable live processes', t => {
+  const identity = '639011234567890123';
+  const calls = [];
+  const result = DeploymentManager.queryProcessIdentity(process.pid, 'win32', (command, args, options) => {
+    calls.push({ command, args, options });
+    if (calls.length === 1) return { status: null, stdout: '', error: { code: 'ETIMEDOUT' } };
+    return { status: 0, stdout: identity + '\r\n' };
+  });
+  assert.equal(result, identity);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].command, 'powershell.exe');
+  assert.equal(calls[0].options.shell, false);
+  assert.ok(calls[0].options.timeout >= 12000);
+
+  for (const response of [
+    { status: null, stdout: '', error: { code: 'ETIMEDOUT' } },
+    { status: 0, stdout: 'unrelated output\n' + identity },
+    { status: 1, stdout: identity }
+  ]) {
+    assert.throws(() => DeploymentManager.queryProcessIdentity(process.pid, 'win32', () => response), {
+      code: 'ASEF_PROCESS_IDENTITY_UNAVAILABLE'
+    });
+  }
+  let invoked = false;
+  assert.equal(DeploymentManager.queryProcessIdentity(-1, 'win32', () => { invoked = true; }), null);
+  assert.equal(invoked, false);
+});
+
+test('identity observation errors retain deployment tracking and reused PIDs are never stopped', async t => {
+  const dir = workspace(t);
+  const manager = new DeploymentManager(dir, { localOnly: true });
+  const entry = { pid: 2147483647, processIdentity: 'original-start', deploymentId: 'DEP-owned', target: 'staging' };
+  manager._setActiveDeployment('staging', entry);
+  const lookup = t.mock.method(DeploymentManager, 'processIdentity', () => {
+    throw new Error('Cannot read the live process identity. Tracking was retained.');
+  });
+  await assert.rejects(manager.inspectActiveDeployment('staging'), /Cannot read.*identity/);
+  assert.deepEqual(manager._readActiveState().staging, entry);
+  await assert.rejects(manager.stopPersistentDeployment('staging'), /Cannot read.*identity/);
+  assert.deepEqual(manager._readActiveState().staging, entry);
+
+  lookup.mock.mockImplementation(() => 'different-start');
+  await assert.rejects(manager.stopPersistentDeployment('staging'), /Cannot verify.*identity/);
+  assert.deepEqual(manager._readActiveState().staging, entry);
+  lookup.mock.mockImplementation(() => null);
+  assert.equal(await manager.inspectActiveDeployment('staging'), null);
+  assert.deepEqual(manager._readActiveState(), {});
+});
+
 test('webhook acceptance rejects linear backoff and bad auth; readiness 503 blocks; persistent deploy & same-endpoint rollback survive controller', async t => {
   const linearDir = workspace(t);
   fs.writeFileSync(path.join(linearDir, 'server.js'), 'require("http").createServer((_,r)=>r.end("{}")).listen(0);');
@@ -351,13 +400,19 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   // Persistent single-host deployment -> persists across controller recreation -> V2 crash rolls back V1 on SAME URL -> stop
   const depDir = workspace(t);
   const dm1 = new DeploymentManager(depDir, { localOnly: true });
-  t.after(async () => { await dm1.stopPersistentDeployment(); });
+  const ownedProcesses = [];
+  t.after(async () => {
+    // Retain ownership independently of the workspace cleanup hook and of the
+    // tracking behavior under test, so a failed assertion cannot orphan a child.
+    for (const entry of ownedProcesses) await DeploymentManager.stopOwnedProcess(entry);
+  });
 
   const writeV1 = () => {
     fs.writeFileSync(path.join(depDir, 'package.json'), JSON.stringify({ name: 'persist-svc', version: '1.0.0' }));
     fs.writeFileSync(path.join(depDir, 'Dockerfile'), 'FROM node:22-alpine\nUSER node\nEXPOSE 3000\nCMD ["node","server.js"]\n');
     fs.writeFileSync(path.join(depDir, 'server.js'), [
       "const http = require('http');",
+      "process.on('SIGTERM', () => {});",
       "const srv = http.createServer((req, res) => {",
       "  res.writeHead(200, { 'content-type': 'application/json' });",
       "  if (req.url === '/readyz') return res.end(JSON.stringify({ ready: true, version: '1.0.0' }));",
@@ -369,6 +424,8 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
 
   writeV1();
   const v1 = await dm1.deployAndVerify({ projectId: 'persist-svc', target: 'staging', persistent: true });
+  const initialProcess = dm1._readActiveState().staging;
+  if (initialProcess) ownedProcesses.push(initialProcess);
   assert.equal(v1.success, true);
   assert.equal(v1.record.persistent, true);
   assert.ok(v1.record.url);
@@ -377,6 +434,8 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   const dm2 = new DeploymentManager(depDir, { localOnly: true });
   const active = await dm2.inspectActiveDeployment('staging');
   assert.ok(active && active.active, 'Expected persistent process visible to fresh DeploymentManager instance');
+  assert.ok(active.processIdentity, 'Persistent success must retain a verified process identity');
+  assert.equal(DeploymentManager.processIdentity(active.pid), active.processIdentity);
   assert.equal(active.url, v1.record.url);
   const liveV1 = await HealthChecker.requestOnce(`${v1.record.url}/healthz`);
   assert.equal(liveV1.statusCode, 200);
@@ -385,6 +444,8 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   // Broken V2 fails and restores V1 onto the EXACT SAME endpoint URL
   fs.writeFileSync(path.join(depDir, 'server.js'), "throw new Error('Intentional V2 crash');\n");
   const v2 = await dm2.deployAndVerify({ projectId: 'persist-svc', target: 'staging', persistent: true });
+  const restoredProcess = dm2._readActiveState().staging;
+  if (restoredProcess) ownedProcesses.push(restoredProcess);
   assert.equal(v2.success, false);
   assert.equal(v2.record.status, 'ROLLED_BACK');
   assert.equal(v2.rollbackVerification.restored, true);
@@ -397,6 +458,7 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   const stopped = await dm2.stopPersistentDeployment('staging');
   assert.equal(stopped.stopped.length, 1);
   assert.equal(await dm2.inspectActiveDeployment('staging'), null);
+  await assert.rejects(HealthChecker.requestOnce(`${v1.record.url}/healthz`, { timeoutMs: 300 }));
 
   // Budget reservation atomicity check
   const metrics = new MetricsCollector(depDir, { tokenBudget: 100, costBudgetUsd: 1.0 });

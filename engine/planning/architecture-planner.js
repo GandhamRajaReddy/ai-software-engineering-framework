@@ -45,8 +45,10 @@ class ArchitecturePlanner {
     }
     const stackMeta = PRESET_STACKS[selectedStack] || (evaluation.recommendedStack && evaluation.recommendedStack.stack) || PRESET_STACKS['modern-ts-fullstack'];
 
+    const productionProfile = deploymentTarget === 'production' && ['mern', 'modern-ts-fullstack'].includes(selectedStack)
+      ? 'node-http-single-host-v1' : null;
     const blueprint = this.templateRegistry
-      ? this.templateRegistry.selectBlueprintForProfile(profile)
+      ? this.templateRegistry.selectBlueprintForProfile(profile, { productionProfile })
       : null;
 
     const specialists = this.agentRegistry
@@ -54,16 +56,27 @@ class ArchitecturePlanner {
       : [];
 
     const supportedByIsolatedProfile = ['mern', 'modern-ts-fullstack'].includes(selectedStack);
+    const recommendedSkills = productionProfile
+      ? ['nodejs-backend-engineering', 'api-design-principles', 'backend-testing', 'verification-before-completion']
+      : stackMeta.recommendedSkills || [];
+    const executionEvaluation = productionProfile ? {
+      ...evaluation,
+      decisionSummary: `# Qualified Execution Profile: ${productionProfile}\n\n` +
+        `Use a stateless Node.js HTTP service with built-in modules and the operator-approved runtime file allowlist. ` +
+        `The controller packages one immutable image and independently executes the declared HTTP acceptance cases. ` +
+        `Database storage, runtime secrets, outbound integrations, and distributed scheduling require another qualified profile.\n`
+    } : evaluation;
 
     return {
       profile,
       hardConstraints: profile.hardConstraints,
       proposedStack: defaultProposal,
       selectedStack,
+      productionProfile,
       supportedByIsolatedProfile,
-      evaluation,
+      evaluation: executionEvaluation,
       blueprint,
-      recommendedSkills: stackMeta.recommendedSkills || [],
+      recommendedSkills,
       specialists: specialists.map(s => s.agent_id)
     };
   }
