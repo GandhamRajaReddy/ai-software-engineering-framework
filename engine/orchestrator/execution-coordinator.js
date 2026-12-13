@@ -18,7 +18,7 @@ const { STAGES } = require('../../cli/stages-config');
 const { collectArtifactsSafely, validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { ProviderExecutionManager } = require('../../cli/provider-execution-manager');
 const { evaluateReleasePolicy } = require('../../cli/release-policy-engine');
-const { computeSourceTreeHash, recordEvidence, loadRegistry } = require('../../cli/evidence-registry');
+const { computeSourceTreeHash, recordEvidence, loadRegistry, canonicalJson } = require('../../cli/evidence-registry');
 const { ManifestSigner } = require('../../cli/manifest-signer');
 const { AntiHallucinationEnforcer } = require('../../anti_hallucination/runtime_enforcement');
 
@@ -286,7 +286,9 @@ class ExecutionCoordinator {
         const budget = this.metrics.reserveBudget({
           estimatedTokens: estimatedUsage.totalTokens, estimatedCostUsd, taskId: task?.id || null,
           invocation: { provider: providerId, model: policy?.model || null, pricingVersion: policy?.pricing.version || null,
-            stageIndex: stage?.index ?? null, agentId, promptHash, context: provenance }
+            pricing: policy?.pricing || null,
+            providerPolicyDigest: policy ? crypto.createHash('sha256').update(canonicalJson(policy)).digest('hex') : null,
+            requestedMaxTokens: completionLimit, stageIndex: stage?.index ?? null, agentId, promptHash, context: provenance }
         });
         if (!budget.allowed) throw new Error(budget.reason);
         reservation = budget.reservationId;
@@ -324,7 +326,8 @@ class ExecutionCoordinator {
       const error = redactSensitive({ message: err.message }).message;
       const outcome = abortController?.signal.aborted ? 'CANCELLED' :
         /timeout|timed out/i.test(error) ? 'TIMED_OUT' : 'FAILED';
-      if (reservation) this.metrics.markUncertain(reservation, { status: outcome, error });
+      const providerEvidence = err.providerEvidence ? redactSensitive(err.providerEvidence) : null;
+      if (reservation) this.metrics.markUncertain(reservation, { status: outcome, error, providerEvidence });
       this.providerRegistry.recordProviderFailure(backend, /429|rate limit/i.test(err.message));
       this._recordLlmTrace({
         timestamp: new Date().toISOString(),
@@ -333,7 +336,7 @@ class ExecutionCoordinator {
         agentId,
         backend,
         success: false,
-        error, outcome, invocationId: reservation,
+        error, outcome, providerEvidence, invocationId: reservation,
         context: provenance,
         promptHash
       });
@@ -344,22 +347,31 @@ class ExecutionCoordinator {
     }
 
     const durationMs = Date.now() - startTime;
-    const reported = response.usage && Object.values(response.usage).every(n => Number.isSafeInteger(n) && n >= 0) && response.usage.totalTokens > 0;
+    const reported = Boolean(response.usage && ['promptTokens', 'completionTokens', 'totalTokens']
+      .every(key => Number.isSafeInteger(response.usage[key]) && response.usage[key] >= 0) &&
+      response.usage.totalTokens > 0 &&
+      response.usage.totalTokens === response.usage.promptTokens + response.usage.completionTokens &&
+      (!response.usageSource || response.usageSource === 'provider-reported'));
+    const accountingSupported = response.accountingSupported !== false;
     const usage = reported ? response.usage : estimatedUsage || {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
-      totalTokens: Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
+      totalTokens: Math.ceil((prompt || '').length / 4) + Math.ceil((response.content || '').length / 4)
     };
     const actualProvider = response.provider || response.actualBackend || backend;
     const costUsd = policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage);
     const finishOk = ['stop', 'STOP', 'end_turn', 'stop_sequence'].includes(response.finishReason);
     const qualified = !policy || (actualProvider === policy.provider && response.model === policy.model &&
-      finishOk && !response.refused && reported && Boolean(response.requestId || response.completionId));
+      typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock &&
+      finishOk && !response.refused && reported && accountingSupported && Boolean(response.requestId || response.completionId));
     const outcome = {
       status: qualified ? 'COMPLETED' : 'UNQUALIFIED_RESPONSE',
       requestId: response.requestId || null, completionId: response.completionId || null,
       finishReason: response.finishReason || null, refused: Boolean(response.refused),
-      usageSource: reported ? 'provider-reported' : 'estimated',
+      usageSource: reported ? 'provider-reported' : 'unavailable',
+      accountingSupported,
+      usageDetails: response.usageDetails || null,
+      executionProvider: response.executionProvider || null,
       model: response.model || null,
       responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex')
     };
@@ -367,7 +379,8 @@ class ExecutionCoordinator {
     const settled = {
       stageIndex: stage?.index ?? null, provider: actualProvider, usage, costUsd, durationMs
     };
-    if (reservation) this.metrics.releaseReservation(reservation, settled, outcome);
+    if (reservation && (!reported || !accountingSupported)) this.metrics.markUncertain(reservation, outcome);
+    else if (reservation) this.metrics.releaseReservation(reservation, settled, outcome);
     else this.metrics.recordUsage(settled);
 
     this._recordLlmTrace({
@@ -380,8 +393,10 @@ class ExecutionCoordinator {
       provider: actualProvider,
       model: response.model || null,
       isMock: Boolean(response.isMock),
-      usage,
-      costUsd,
+      usage: policy && !reported ? null : usage,
+      costUsd: policy && (!reported || !accountingSupported) ? null : costUsd,
+      usageSource: outcome.usageSource,
+      accountingSupported,
       durationMs,
       promptHash,
       invocationId: reservation,

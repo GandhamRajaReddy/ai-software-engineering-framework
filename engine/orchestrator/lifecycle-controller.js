@@ -74,7 +74,20 @@ class LifecycleController {
   }
 
   readControl() {
-    return this.adapter.readJsonSafe(this.controlFile, { owner: null, request: null });
+    let control;
+    try { control = JSON.parse(fs.readFileSync(this.controlFile, 'utf8')); }
+    catch (error) {
+      if (error.code === 'ENOENT') return { owner: null, request: null };
+      throw new Error('Pipeline execution control is unreadable or malformed.', { cause: error });
+    }
+    if (!control || typeof control !== 'object' || Array.isArray(control) ||
+        (control.owner != null && (typeof control.owner.id !== 'string' || !control.owner.id ||
+          !Number.isSafeInteger(control.owner.pid) || control.owner.pid <= 0)) ||
+        (control.request != null && (typeof control.request.id !== 'string' || !control.request.id ||
+          typeof control.request.reason !== 'string'))) {
+      throw new Error('Pipeline execution control contains invalid ownership or pause data.');
+    }
+    return control;
   }
 
   hasActiveExecution() {
@@ -179,6 +192,7 @@ class LifecycleController {
 
   recordCandidateRework(pending) {
     return this.adapter.withLock(() => {
+      this.executionGuard?.();
       const state = this.getState();
       this.eventStore.append({
         type: 'CANDIDATE_REWORK_PENDING', pipelineState: state.lifecycleState, stageIndex: 6,
@@ -191,6 +205,7 @@ class LifecycleController {
 
   completeCandidateRework(cycle) {
     return this.adapter.withLock(() => {
+      this.executionGuard?.();
       const state = this.getState();
       if (state.pendingCandidateRework?.cycle !== cycle) return false;
       this.eventStore.append({
@@ -205,6 +220,7 @@ class LifecycleController {
 
   recordReleaseReference(reference) {
     return this.adapter.withLock(() => {
+      this.executionGuard?.();
       const state = this.getState();
       this.eventStore.append({
         type: 'PRODUCTION_RELEASE_REFERENCE', pipelineState: state.lifecycleState, stageIndex: 6,

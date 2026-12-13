@@ -335,4 +335,22 @@ test('the installed CLI carries a problem contract through generation and promot
   const attempts = Object.values(metrics.invocations);
   assert.ok(attempts.length > 0);
   assert.ok(attempts.every(item => item.status === 'SETTLED' && item.outcome.requestId && item.invocation.context.templateDigest));
+
+  // Exercise the live qualifier's evidence checks on the installed journey while
+  // keeping this transport-fixture test explicitly separate from live API proof.
+  const { captureEvidence } = require('../engine/qualification/live-qualification');
+  const { EventStore } = require('../engine/persistence/event-store');
+  const registry = require('../cli/evidence-registry');
+  const { requestOnce } = require('../engine/deployment/health-checker');
+  const observed = await captureEvidence({
+    workspace: work, controllerDir: root, runnerImage: process.env.ASEF_RUNNER_IMAGE,
+    provider: { provider: 'openai', model: 'fixture-model', pricing: {
+      version: 'fixture-v1', provider: 'openai', model: 'fixture-model', inputUsdPerMillion: 1, outputUsdPerMillion: 2
+    } },
+    budgets: { tokenBudget: 500000, costBudgetUsd: 10 }
+  }, { controller, registry, events: new EventStore(work), requestOnce }, { collect: true });
+  assert.equal(observed.valid, true, JSON.stringify(observed.issues));
+  assert.equal(observed.acceptance.artifactDigest, active.artifactDigest);
+  assert.equal(observed.active.artifactDigest, active.artifactDigest);
+  assert.ok(observed.verification.securityEvidenceId);
 });

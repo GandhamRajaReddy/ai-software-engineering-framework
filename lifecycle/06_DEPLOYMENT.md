@@ -76,7 +76,7 @@ For model-backed generation, set `ASEF_LLM_PROVIDER` to `openai`, `anthropic`, `
 }
 ```
 
-Replace the example rates with your verified rates and use the same model ID in both settings. ASEF records reported token usage and estimated USD cost. Use provider records for confirmed billing. `asef create` accepts `--token-budget` and `--cost-budget-usd`, which default to 500,000 tokens and USD 10 in estimated cost. Admission checks the pinned runner and runtime images, Docker and `flock` access, contract identity, provider credentials, and budget settings before dispatch.
+Replace the example rates with your verified rates and use the same model ID in both settings. ASEF records reported token usage and estimated USD cost. Use provider records for confirmed billing. `asef create` accepts `--token-budget` and `--cost-budget-usd`, which default to 500,000 tokens and USD 10 in estimated cost. `--max-rework-cycles` and `--timeout-ms` bound corrective cycles and each provider request. Admission checks the pinned runner and runtime images, Docker and `flock` access, contract identity, provider credentials, and budget settings before dispatch. For a retained, exact-package live trial and a later approved-release observation, use [the live qualification runbook](LIVE_MODEL_QUALIFICATION.md).
 
 ```bash
 asef create --dir /srv/products/hello-api --backend direct-llm --target production \

@@ -36,7 +36,11 @@ Core Autonomous Factory Command:
     [--mode autonomous|supervised|assisted]
     [--target production|none]
     [--backend direct-llm|mock]
+    [--token-budget <tokens>] [--cost-budget-usd <usd>]
+    [--max-rework-cycles <count>] [--timeout-ms <milliseconds>]
     [--stack <name>] [--dir <targetDir>] [--persistent] [--dry-run] [--ephemeral-key]
+  qualify --config <json>           Run one budgeted installed-package live-model trial
+    [--preflight | --collect]        Check prerequisites or collect a later approved release
   benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
 
 Deployment Operations:
@@ -546,7 +550,9 @@ async function handleCreate(args = []) {
     dryRunDeployment: args.includes('--dry-run'),
     ephemeralSigningKey: args.includes('--ephemeral-key'),
     tokenBudget: args.includes('--token-budget') ? Number(_getFlag(args, '--token-budget', NaN)) : undefined,
-    costBudgetUsd: args.includes('--cost-budget-usd') ? Number(_getFlag(args, '--cost-budget-usd', NaN)) : undefined
+    costBudgetUsd: args.includes('--cost-budget-usd') ? Number(_getFlag(args, '--cost-budget-usd', NaN)) : undefined,
+    maxReworkCycles: args.includes('--max-rework-cycles') ? Number(_getFlag(args, '--max-rework-cycles', NaN)) : undefined,
+    timeoutMs: args.includes('--timeout-ms') ? Number(_getFlag(args, '--timeout-ms', NaN)) : undefined
   });
 
   _printFactorySummary(res, { isSimulation: backend === 'mock' });
@@ -554,6 +560,11 @@ async function handleCreate(args = []) {
     process.exit(1);
   }
   return res;
+}
+
+async function handleQualify(args = []) {
+  const { handleLiveQualification } = require('../engine/qualification/live-qualification');
+  return handleLiveQualification(args);
 }
 
 async function handleBenchmark(args = []) {
@@ -756,6 +767,7 @@ module.exports = {
   handlePipeline,
   handleSignManifest,
   handleCreate,
+  handleQualify,
   handleDeploy,
   handleBenchmark
 };

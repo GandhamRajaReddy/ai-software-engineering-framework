@@ -146,11 +146,16 @@ async function recoveryFixture(t, failureCode) {
   const dir = workspace(t);
   const orchestrator = new AutonomousOrchestrator(dir, { backend: 'direct-llm', trustedFixture: false });
   orchestrator.lifecycle.initializePipeline({ projectId: 'workflow-test', problemStatement: 'Build a Node.js greeting service without a database.', deploymentTarget: 'production' });
-  const state = orchestrator.lifecycle.getState();
-  state.lifecycleState = PIPELINE_STATES.VERIFIED;
-  state.currentStageIndex = 6;
-  state.selectedStack = 'modern-ts-fullstack';
-  orchestrator.lifecycle.saveState(state);
+  // A resumable fixture needs authoritative handoffs, not an ahead snapshot.
+  for (const [stage, state] of [PIPELINE_STATES.ANALYZING, PIPELINE_STATES.REQUIREMENTS_READY,
+    PIPELINE_STATES.ARCHITECTURE_READY, PIPELINE_STATES.PLANNED, PIPELINE_STATES.EXECUTING].entries()) {
+    orchestrator.lifecycle.transition(state, stage === 2 ? 'Selected stack: modern-ts-fullstack' : 'Fixture stage', stage);
+    orchestrator.lifecycle.markStageCompleted(stage, ['fixture-stage-' + stage]);
+  }
+  orchestrator.lifecycle.transition(PIPELINE_STATES.OUTPUT_GENERATED);
+  orchestrator.lifecycle.transition(PIPELINE_STATES.VERIFYING);
+  orchestrator.lifecycle.markStageCompleted(5, ['05_verification_report.md']);
+  orchestrator.lifecycle.transition(PIPELINE_STATES.VERIFIED);
   let releaseCalls = 0;
   const diagnostics = [];
   // This is a control-flow fault fixture. Docker and acceptance behavior are

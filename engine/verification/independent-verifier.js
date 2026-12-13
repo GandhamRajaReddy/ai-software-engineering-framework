@@ -11,9 +11,9 @@ const { spawnSync } = require('child_process');
 const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { createIsolatedTestRunner } = require('../runtime/isolated-test-runner');
-const { scanDirectory } = require('../../cli/skillspector-scanner');
+const { scanFile } = require('../../cli/skillspector-scanner');
 const { detectDrift } = require('../../cli/drift-detector');
-const { recordEvidence, computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-registry');
+const { recordEvidence, computeSourceTreeHash, getBuildInputManifest, getValidEvidence } = require('../../cli/evidence-registry');
 const { AntiHallucinationEnforcer } = require('../../anti_hallucination/runtime_enforcement');
 
 function getTestSummary(stdout, stderr) {
@@ -186,35 +186,57 @@ class IndependentVerifier {
     }
 
     // 4. SkillSpector Security Scan
-    const scanDirs = ['src', 'app', 'lib', 'public', 'cli', 'tests'].filter(d => fs.existsSync(path.join(this.projectDir, d)));
+    const scanStarted = Date.now();
+    const sourceExtensions = new Set(['.js', '.cjs', '.mjs', '.ts', '.jsx', '.tsx', '.py', '.go', '.java', '.html', '.sh']);
+    const scanInputs = getBuildInputManifest(this.projectDir)
+      .filter(([file]) => sourceExtensions.has(path.extname(file).toLowerCase()));
     let critical = 0;
     let high = 0;
     let scannedFiles = 0;
     const securityFindings = [];
+    const fileReports = [];
 
-    for (const dir of scanDirs.length > 0 ? scanDirs : ['.']) {
-      const res = scanDirectory(path.join(this.projectDir, dir), ['.js', '.ts', '.jsx', '.tsx', '.py', '.go', '.html']);
+    for (const [file, kind] of scanInputs) {
+      if (kind !== 'file') {
+        high++;
+        securityFindings.push({ file, severity: 'HIGH', description: 'Source scan refuses symbolic links.' });
+        continue;
+      }
+      const res = scanFile(validatePathContainment(file, this.projectDir).absolutePath);
       critical += res.summary.critical;
       high += res.summary.high;
-      scannedFiles += res.scannedFiles;
-      for (const fr of (res.fileReports || [])) {
-        if (Array.isArray(fr.findings)) {
-          securityFindings.push(...fr.findings);
-        }
-      }
+      scannedFiles++;
+      fileReports.push({ ...res, filePath: file });
+      securityFindings.push(...res.findings.map(finding => ({ ...finding, file })));
     }
 
+    const scanSourceUnchanged = diagnostics.sourceTreeHash === computeSourceTreeHash(this.projectDir);
     diagnostics.checks.security = {
-      passed: critical === 0 && high === 0,
+      passed: critical === 0 && high === 0 && scanSourceUnchanged && scannedFiles > 0,
       critical,
       high,
       scannedFiles,
-      findings: securityFindings.filter(f => f.severity === 'CRITICAL' || f.severity === 'HIGH')
+      findings: securityFindings.filter(f => f.severity === 'CRITICAL' || f.severity === 'HIGH'),
+      scope: { sourceTreeHash: diagnostics.sourceTreeHash, files: scanInputs.map(([file]) => file) }
     };
+
+    diagnostics.securityEvidenceRecord = recordEvidence(this.projectDir, {
+      type: 'SECURITY_SCAN', command: 'asef independent source scan',
+      exitCode: diagnostics.checks.security.passed ? 0 : 1,
+      passed: diagnostics.checks.security.passed, isMock: Boolean(isMock),
+      durationMs: Date.now() - scanStarted, reviewer: this.verifierAgentId,
+      runnerIdentity: 'asef-controller-static-scan', artifactDigest: diagnostics.sourceTreeHash,
+      rawReport: JSON.stringify({ ...diagnostics.checks.security, fileReports }),
+      summary: `Static source scan: ${scannedFiles} files, ${critical} Critical, ${high} High findings.`,
+      details: diagnostics.checks.security,
+      provenance: { agent: this.verifierAgentId, backend: 'native-static-scan', loadedSkills }
+    });
 
     if (critical > 0 || high > 0) {
       diagnostics.reworkReasons.push(`SkillSpector security scan failed (${critical} Critical, ${high} High findings).`);
     }
+    if (!scanSourceUnchanged) diagnostics.reworkReasons.push('Project inputs changed during the security scan.');
+    if (scannedFiles === 0) diagnostics.reworkReasons.push('Security verification requires at least one source file to scan.');
 
     // 5. Architectural Drift Check & Structured Requirement Inventory
     const reqFile = ['01_requirements_spec.md', '01_requirements.md'].find(f => fs.existsSync(path.join(this.projectDir, f)));

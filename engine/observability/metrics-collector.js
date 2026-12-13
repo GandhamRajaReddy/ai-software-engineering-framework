@@ -15,6 +15,8 @@ class MetricsCollector {
     this.metricsFile = path.join(this.projectDir, '.asef', 'metrics.json');
     this.tokenBudget = options.tokenBudget ?? 500000;
     this.costBudgetUsd = options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0;
+    if (!Number.isSafeInteger(this.tokenBudget) || this.tokenBudget < 0 ||
+        !Number.isFinite(this.costBudgetUsd) || this.costBudgetUsd < 0) throw new Error('Invalid token or cost budget.');
     this.lock = new FileLock(this.metricsFile + '.lock');
     this.data = this._loadOrInit();
   }
@@ -22,8 +24,24 @@ class MetricsCollector {
   _loadOrInit() {
     if (fs.existsSync(this.metricsFile)) {
       const data = JSON.parse(fs.readFileSync(this.metricsFile, 'utf8'));
-      if (!Number.isFinite(data?.tokens?.totalTokens) || !Number.isFinite(data.estimatedCostUsd)) {
+      if (!Number.isSafeInteger(data?.tokens?.totalTokens) || data.tokens.totalTokens < 0 ||
+          !Number.isFinite(data.estimatedCostUsd) || data.estimatedCostUsd < 0) {
         throw new Error('Persisted budget counters are invalid.');
+      }
+      let tokens = 0;
+      let cost = 0;
+      for (const entry of Object.values(data.reservations || {})) {
+        if (!Number.isSafeInteger(entry?.estimatedTokens) || entry.estimatedTokens < 0 ||
+            !Number.isFinite(entry.estimatedCostUsd) || entry.estimatedCostUsd < 0) {
+          throw new Error('Persisted budget reservation is invalid.');
+        }
+        tokens += entry.estimatedTokens;
+        cost += entry.estimatedCostUsd;
+      }
+      const costRoundingTolerance = Math.max(1, Object.keys(data.reservations || {}).length) * 0.000001;
+      if ((data.reservedTokens ?? 0) !== tokens || !Number.isFinite(data.reservedCostUsd ?? 0) ||
+          (data.reservedCostUsd ?? 0) < 0 || Math.abs((data.reservedCostUsd ?? 0) - cost) > costRoundingTolerance) {
+        throw new Error('Persisted budget reservation totals do not match their entries.');
       }
       return data;
     }
@@ -68,7 +86,7 @@ class MetricsCollector {
       const projectedTokens = this.data.tokens.totalTokens + curReservedTokens + estimatedTokens;
       const projectedCost = Number((this.data.estimatedCostUsd + curReservedCost + estimatedCostUsd).toFixed(6));
 
-      if (this.tokenBudget > 0 && projectedTokens > this.tokenBudget) {
+      if (projectedTokens > this.tokenBudget) {
         return {
           allowed: false,
           reason: `BUDGET_EXCEEDED: Projected tokens (${projectedTokens}) exceed tokenBudget (${this.tokenBudget}).`
@@ -106,6 +124,14 @@ class MetricsCollector {
   }
 
   _finishReservation(reservationId, entry, status, actual = null, outcome = {}) {
+    if (actual) this._validateUsage(actual);
+    if (entry.invocation && status === 'SETTLED') {
+      if (!['DISPATCHED', 'UNCERTAIN'].includes(entry.status)) throw new Error('An unsent invocation cannot be settled as dispatched.');
+      if (typeof actual?.costUsd !== 'number' || !['promptTokens', 'completionTokens', 'totalTokens']
+        .every(key => Number.isSafeInteger(actual?.usage?.[key]))) {
+        throw new Error('Dispatched invocation settlement requires complete usage and explicit cost.');
+      }
+    }
     this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - entry.estimatedTokens);
     this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - entry.estimatedCostUsd).toFixed(6)));
     delete this.data.reservations[reservationId];
@@ -124,6 +150,9 @@ class MetricsCollector {
     return this._update(() => {
       const entry = this.data.reservations?.[reservationId];
       if (!entry) return false;
+      if (!actual && ['DISPATCHED', 'UNCERTAIN'].includes(entry.status)) {
+        throw new Error('A dispatched or uncertain invocation requires usage reconciliation before release.');
+      }
       this._finishReservation(reservationId, entry, actual ? 'SETTLED' : 'NOT_DISPATCHED', actual, outcome);
       return true;
     });
@@ -176,6 +205,7 @@ class MetricsCollector {
   }
 
   _recordUsage({ stageIndex = null, provider = 'direct-llm', usage = {}, costUsd = 0, durationMs = 0 }) {
+    this._validateUsage({ usage, costUsd, durationMs });
     const prompt = usage.promptTokens || 0;
     const completion = usage.completionTokens || 0;
     const total = usage.totalTokens || (prompt + completion);
@@ -203,6 +233,20 @@ class MetricsCollector {
       this.data.byStage[k].durationMs += durationMs;
     }
 
+  }
+
+  _validateUsage({ usage = {}, costUsd = 0, durationMs = 0 }) {
+    for (const key of ['promptTokens', 'completionTokens', 'totalTokens']) {
+      if (usage[key] !== undefined && (!Number.isSafeInteger(usage[key]) || usage[key] < 0)) {
+        throw new Error('Provider usage must contain nonnegative integer token counts.');
+      }
+    }
+    if (usage.totalTokens !== undefined && usage.totalTokens < (usage.promptTokens || 0) + (usage.completionTokens || 0)) {
+      throw new Error('Provider usage total is smaller than its component token counts.');
+    }
+    if (!Number.isFinite(costUsd) || costUsd < 0 || !Number.isFinite(durationMs) || durationMs < 0) {
+      throw new Error('Provider cost and duration must be finite and nonnegative.');
+    }
   }
 
   recordTaskOutcome({ success, retries = 0 }) {

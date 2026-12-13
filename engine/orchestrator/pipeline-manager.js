@@ -46,7 +46,8 @@ class AutonomousOrchestrator {
     try {
       ownerId = this.lifecycle.claimExecution(resume);
       const observe = () => {
-        const request = this.lifecycle.readControl().request;
+        const { owner, request } = this.lifecycle.readControl();
+        if (owner?.id !== ownerId) throw new Error('Pipeline execution ownership changed; the stale operation is fenced.');
         if (request && !this.abortController.signal.aborted) {
           this.abortController.abort(new Error(`PIPELINE_ABORTED: ${request.reason}`));
         }
