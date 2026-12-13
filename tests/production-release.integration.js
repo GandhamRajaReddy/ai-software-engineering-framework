@@ -76,6 +76,10 @@ test('installed production CLI authenticates operators and recovers immutable re
       const fs = require('node:fs');
       if (process.env.NODE_ENV !== 'production' || fs.existsSync('/app/.asef')) process.exit(2);
       http.createServer((req, res) => {
+        if (fs.existsSync('/tmp/asef-test-unhealthy')) {
+          res.statusCode = 503;
+          return res.end('Injected runtime failure after successful promotion');
+        }
         if (req.url === '/healthz') return res.end('{"status":"ok"}');
         if (req.url === '/readyz') {
           if (${routeFailure} && req.headers.host.startsWith('127.0.0.1:')) res.statusCode = 503;
@@ -168,8 +172,16 @@ test('installed production CLI authenticates operators and recovers immutable re
     await command('recover');
     assert.equal((await fetch(url)).headers.get('x-asef-artifact'), secondArtifact);
   }
+  // Runtime health can degrade after a successful qualification. The outgoing
+  // release must not have to recover before the healthy previous image is used.
+  const secondActive = controller.readState().active;
+  const makeUnhealthy = release => controller.docker(['exec', release.container, 'node', '-e',
+    "require('node:fs').writeFileSync('/tmp/asef-test-unhealthy', 'failed')"]);
+  await makeUnhealthy(secondActive);
+  assert.equal((await fetch(url + '/readyz')).status, 503);
   await command('rollback');
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), artifact);
+  assert.equal((await fetch(url + '/readyz')).status, 200);
 
   // A third approved release retires only the no-longer-referenced image, keeping the rollback image.
   writeCandidate({ version: 'three' });
@@ -179,9 +191,75 @@ test('installed production CLI authenticates operators and recovers immutable re
   await assert.rejects(controller.docker(['image', 'inspect', secondArtifact]));
   assert.equal(await controller.docker(['image', 'inspect', '--format', '{{.Id}}', artifact]), artifact);
 
+  // A new authorized repair may replace an unavailable active release. An
+  // outage is not permission to waive image acceptance or independent signing.
+  const beforeRepair = controller.readState();
+  await makeUnhealthy(beforeRepair.active);
+  await makeUnhealthy(beforeRepair.previous);
+  writeCandidate({ version: 'repair' });
+  const repairArtifact = await qualifyAndApprove();
+  assert.equal((await fetch(url)).status, 503);
+  assert.ok(controller.readState().unavailable);
+  await command('promote');
+  assert.equal((await fetch(url)).headers.get('x-asef-artifact'), repairArtifact);
+  assert.equal(controller.readState().unavailable, null);
+
+  // If cutover fails and every retained approved release is now unhealthy,
+  // keep the public endpoint unavailable instead of claiming a successful rollback.
+  writeCandidate({ routeFailure: true, version: 'failed-repair-cutover' });
+  await qualifyAndApprove();
+  await makeUnhealthy(controller.readState().active);
+  await assert.rejects(command('promote'), /No healthy approved release/);
+  const failedResponse = await fetch(url);
+  assert.equal(failedResponse.status, 503);
+  assert.equal(failedResponse.headers.get('x-asef-artifact'), null);
+  assert.equal(controller.readState().promotion, null);
+  assert.ok(controller.readState().unavailable);
+  await assert.rejects(command('status'), /No healthy approved release/);
+
   await command('stop');
   await assert.rejects(fetch(url));
   assert.equal(controller.readState().active, null);
+});
+
+test('native release lock loss fences the old callback while a fresh controller proceeds', { timeout: 10000 }, async t => {
+  const { once } = require('node:events');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-release-lock-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fields = { root, stateFile: path.join(root, 'releases.json'), router: path.join(root, 'router'),
+    evidenceKey: crypto.randomBytes(32).toString('hex'), configDigest: 'lock-test-config',
+    contractDigest: 'lock-test-contract', contract: { projectId: 'lock-test', environment: 'isolated-test' } };
+  const owner = Object.assign(Object.create(ProductionRelease.prototype), fields);
+  const successor = Object.assign(Object.create(ProductionRelease.prototype), fields);
+  const spawnBroker = owner._spawnLockBroker.bind(owner);
+  let broker;
+  owner._spawnLockBroker = () => { broker = spawnBroker(); return broker; };
+  let entered, resume;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const suspended = new Promise(resolve => { resume = resolve; });
+  const first = owner.locked(async ({ signal }) => {
+    entered();
+    await suspended;
+    assert.equal(signal.aborted, true);
+    assert.throws(() => owner.switchRoute(null), /lock.*lost/i);
+    assert.throws(() => owner.saveState({ active: null, previous: null, pending: null, cleanup: [] }), /lock.*lost/i);
+    assert.throws(() => owner.audit('STALE_CALLBACK'), /lock.*lost/i);
+  });
+  const rejected = assert.rejects(first, /lock.*lost/i);
+  await ready;
+  const exited = once(broker, 'exit');
+  broker.stdin.destroy();
+  await exited;
+  await successor.locked(async () => {
+    successor.saveState({ active: null, previous: null, pending: null, cleanup: [], successor: true });
+    successor.switchRoute(null);
+    successor.audit('SUCCESSOR_OWNER');
+  });
+  resume();
+  await rejected;
+  assert.equal(successor.readState().successor, true);
+  const events = fs.readFileSync(path.join(root, 'release-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.map(event => event.type), ['SUCCESSOR_OWNER']);
 });
 
 test('the installed CLI carries a problem contract through generation and promotion with a provider fixture', { timeout: 120000 }, async t => {
@@ -340,17 +418,21 @@ test('the installed CLI carries a problem contract through generation and promot
   // keeping this transport-fixture test explicitly separate from live API proof.
   const { captureEvidence } = require('../engine/qualification/live-qualification');
   const { EventStore } = require('../engine/persistence/event-store');
+  const { MetricsCollector } = require('../engine/observability/metrics-collector');
   const registry = require('../cli/evidence-registry');
   const { requestOnce } = require('../engine/deployment/health-checker');
+  fs.unlinkSync(path.join(work, '.asef', 'metrics.json'));
   const observed = await captureEvidence({
     workspace: work, controllerDir: root, runnerImage: process.env.ASEF_RUNNER_IMAGE,
     provider: { provider: 'openai', model: 'fixture-model', pricing: {
       version: 'fixture-v1', provider: 'openai', model: 'fixture-model', inputUsdPerMillion: 1, outputUsdPerMillion: 2
     } },
     budgets: { tokenBudget: 500000, costBudgetUsd: 10 }
-  }, { controller, registry, events: new EventStore(work), requestOnce }, { collect: true });
+  }, { controller, registry, events: new EventStore(work), requestOnce,
+    readMetrics: () => MetricsCollector.readAuthority(work) }, { collect: true });
   assert.equal(observed.valid, true, JSON.stringify(observed.issues));
   assert.equal(observed.acceptance.artifactDigest, active.artifactDigest);
   assert.equal(observed.active.artifactDigest, active.artifactDigest);
   assert.ok(observed.verification.securityEvidenceId);
+  assert.equal(fs.existsSync(path.join(work, '.asef', 'metrics.json')), false, 'Collection reads authority without recreating a cache');
 });

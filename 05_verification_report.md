@@ -1,4 +1,30 @@
-# Renewable worker ownership qualification
+# Healthy release destination and recovery qualification
+
+Date: 13 December 2026. Reliability PR C follows the durable budget and renewable lease changes in PR #3 and PR #4. The supported deployment profile remains `node-http-single-host-v1` on one trusted Linux Docker host.
+
+Rollback verifies its requested retained destination before switching traffic, without requiring the outgoing release to be healthy. Recovery freshly tests approved retained runtimes; if none passes, it records unavailability and returns HTTP 503 instead of claiming a successful rollback. An independently qualified and approved repair can replace an unhealthy active release. Container recreation uses recorded intent and retained runtime identity. Loss of the release lock aborts work and fences subsequent state, route and audit changes.
+
+## Fresh local verification
+
+| Check | Observed result |
+|---|---|
+| `npm test` | **230 passed**, 0 failed, 0 cancelled, 0 skipped; 57.2 seconds on Node v24.24.0. |
+| `npm run lint` | **92 JavaScript files, 13 JSON files**, zero configured critical/high findings. |
+| `npm run test:package` | Exit 0; clean pack/install, installed CLI help/version/doctor/qualification help and repeated initialization. |
+| Recovery, approval, operator identity and collector subset | **57/57 passed**. |
+| Actual Linux `flock` ownership-loss test | **1/1 passed**, with no stale route/state/audit writes. |
+| Configured static scans | **57 skill files, 33 engine files, 4 benchmark files**; zero critical/high/medium matches. |
+| `git diff --check` | Exit 0. |
+
+The initial recovery regressions failed before the implementation (13 passed, 9 failed). Independent review added same-image/different-container and interrupted-container-recreation cases; the controller now resolves the exact requested runtime after reconciliation. The new collector regression first failed because pending recovery could qualify, then passed after all incomplete and unavailable release states became blocking evidence. Full framework verification above includes these controls and the synchronized Windows coordinator fixture described below.
+
+The installed Docker integration journey now includes unhealthy V2 to healthy V1 rollback, approved repair when both retained releases are unhealthy, and failed cutover with no healthy fallback. It also deletes the disposable metrics cache and collects directly from authenticated budget authority without recreating the cache. Those real Docker cases are required CI; Docker is unavailable in this local environment. The generated application still comes from an explicitly deterministic provider fixture.
+
+See `lifecycle/RELEASE_RECOVERY_QUALIFICATION.md` and the updated `lifecycle/06_DEPLOYMENT.md`. Fresh exact-head Windows, Node 22/24, Docker isolation and production recovery, reference applications and Dependency Security Review must pass before merge. No live model, external production host or distributed scheduler was qualified here. Recovery is an explicit command; Docker actions already accepted by its daemon can outlive a client and require the next authorized controller to reconcile recorded intent.
+
+---
+
+## Prior renewable worker ownership qualification
 
 Date: 13 December 2026. Reliability PR B builds on PR #3, merged as `796019d0684a52e306e005e96528dc6d7398215e` after all 13 pull-request checks passed (200 tests on Linux/Windows and both Node versions).
 
