@@ -110,7 +110,7 @@ function mergeTomlServer(filePath, serverConfig, root) {
   ].join('\n');
   let next;
   if (current.includes(marker)) {
-    next = current.replace(new RegExp(escapeRegExp(marker) + '[\\s\\S]*?(?=\\n\\[|$)'), block.trimEnd());
+    next = current.replace(new RegExp(escapeRegExp(marker) + '[\\s\\S]*?' + escapeRegExp(section) + '[\\s\\S]*?(?=\\n\\[|$)'), block.trimEnd());
   } else {
     next = current.trim() ? current.trimEnd() + '\n\n' + block : block;
   }
