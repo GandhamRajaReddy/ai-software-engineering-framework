@@ -10,8 +10,27 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-function atomicWrite(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+function assertSafeParent(root, filePath) {
+  const relative = path.relative(root, path.dirname(filePath));
+  if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+    throw new Error('ASEF integration path escapes the selected project directory.');
+  }
+  let current = root;
+  for (const component of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, component);
+    try {
+      const stat = fs.lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('ASEF integration refuses symlink or non-directory parent paths.');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      fs.mkdirSync(current, { mode: 0o700 });
+    }
+  }
+}
+
+function atomicWrite(filePath, content, root) {
+  if (root) assertSafeParent(root, filePath);
+  else fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temp = filePath + '.asef-tmp-' + process.pid + '-' + crypto.randomUUID();
   fs.writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   try {
@@ -22,7 +41,7 @@ function atomicWrite(filePath, content) {
   }
 }
 
-function mergeJsonServer(filePath, serverConfig) {
+function mergeJsonServer(filePath, serverConfig, root) {
   let config = { mcpServers: {} };
   if (fs.existsSync(filePath)) {
     const stat = fs.lstatSync(filePath);
@@ -38,11 +57,11 @@ function mergeJsonServer(filePath, serverConfig) {
     throw new Error(`An existing ASEF MCP server entry differs in ${filePath}; reconcile it manually instead of overwriting it.`);
   }
   config.mcpServers.asef = serverConfig;
-  atomicWrite(filePath, JSON.stringify(config, null, 2) + '\n');
+  atomicWrite(filePath, JSON.stringify(config, null, 2) + '\n', root);
   return existing ? 'updated' : 'created';
 }
 
-function mergeManagedMarkdown(filePath, marker, block) {
+function mergeManagedMarkdown(filePath, marker, block, root) {
   let current = '';
   if (fs.existsSync(filePath)) {
     const stat = fs.lstatSync(filePath);
@@ -60,7 +79,7 @@ function mergeManagedMarkdown(filePath, marker, block) {
   } else {
     next = current.trim() ? current.trimEnd() + '\n\n' + managed + '\n' : managed + '\n';
   }
-  atomicWrite(filePath, next);
+  atomicWrite(filePath, next, root);
   return current ? 'updated' : 'created';
 }
 
@@ -68,7 +87,7 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function mergeTomlServer(filePath, serverConfig) {
+function mergeTomlServer(filePath, serverConfig, root) {
   let current = '';
   if (fs.existsSync(filePath)) {
     const stat = fs.lstatSync(filePath);
@@ -95,7 +114,7 @@ function mergeTomlServer(filePath, serverConfig) {
   } else {
     next = current.trim() ? current.trimEnd() + '\n\n' + block : block;
   }
-  atomicWrite(filePath, next);
+  atomicWrite(filePath, next, root);
   return current ? 'updated' : 'created';
 }
 
@@ -111,7 +130,7 @@ function connectProject(projectDir = process.cwd(), options = {}) {
   const changes = [];
 
   if (!fs.existsSync(entryTarget)) {
-    atomicWrite(entryTarget, fs.readFileSync(entrySource, 'utf8'));
+    atomicWrite(entryTarget, fs.readFileSync(entrySource, 'utf8'), root);
     changes.push({ path: 'AI_ENTRYPOINT.md', status: 'created' });
   } else {
     changes.push({ path: 'AI_ENTRYPOINT.md', status: 'preserved-existing' });
@@ -125,9 +144,9 @@ function connectProject(projectDir = process.cwd(), options = {}) {
   const codexServer = { ...baseServer, cwd: root, env: { ASEF_AGENT_HOST: 'codex' } };
 
   const add = (relative, status) => changes.push({ path: relative, status });
-  add('.agents/mcp_config.json', mergeJsonServer(path.join(root, '.agents', 'mcp_config.json'), antigravityServer));
-  add('.mcp.json', mergeJsonServer(path.join(root, '.mcp.json'), claudeServer));
-  add('.codex/config.toml', mergeTomlServer(path.join(root, '.codex', 'config.toml'), codexServer));
+  add('.agents/mcp_config.json', mergeJsonServer(path.join(root, '.agents', 'mcp_config.json'), antigravityServer, root));
+  add('.mcp.json', mergeJsonServer(path.join(root, '.mcp.json'), claudeServer, root));
+  add('.codex/config.toml', mergeTomlServer(path.join(root, '.codex', 'config.toml'), codexServer, root));
 
   const instructions = [
     '### ASEF workflow',
@@ -141,7 +160,7 @@ function connectProject(projectDir = process.cwd(), options = {}) {
   ].join('\n');
 
   for (const file of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
-    add(file, mergeManagedMarkdown(path.join(root, file), 'ASEF_IDE_HOST', instructions));
+    add(file, mergeManagedMarkdown(path.join(root, file), 'ASEF_IDE_HOST', instructions, root));
   }
 
   if (options.ignoreLocalConfig !== false) {
@@ -157,7 +176,7 @@ function connectProject(projectDir = process.cwd(), options = {}) {
     const missing = patterns.filter(pattern => !existingLines.has(pattern));
     if (missing.length) {
       const additions = ['# ASEF machine-local IDE bridge configuration', ...missing];
-      atomicWrite(gitignore, current.trimEnd() + (current.trim() ? '\n\n' : '') + additions.join('\n') + '\n');
+      atomicWrite(gitignore, current.trimEnd() + (current.trim() ? '\n\n' : '') + additions.join('\n') + '\n', root);
       add('.gitignore', current ? 'updated' : 'created');
     }
   }
