@@ -234,6 +234,7 @@ class AutonomousOrchestrator {
   _executionKind(coordinator, options) {
     if (coordinator.isFixture) return 'fixture';
     if (typeof options.executorFn === 'function') return 'injected';
+    if (options.backend === 'ide-host') return 'ide-host';
     return options.backend === 'mock' ? 'mock' : 'provider';
   }
 
