@@ -82,7 +82,7 @@ switch (command) {
     const ideIndex = args.indexOf('--ide');
     const ide = ideIndex >= 0 ? args[ideIndex + 1] : 'all';
     if (ideIndex >= 0 && (!ide || ide.startsWith('--'))) {
-      throw new Error('--ide requires all, auto, antigravity, codex, or claude.');
+      throw new Error('--ide requires all, antigravity, codex, or claude.');
     }
     const target = args.slice(1).find((value, index) =>
       !value.startsWith('--') && index !== ideIndex);
