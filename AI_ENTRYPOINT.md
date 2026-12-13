@@ -1,38 +1,45 @@
-# AI_ENTRYPOINT.md — Universal Agent Entrypoint
+# AI_ENTRYPOINT.md — ASEF Control-Plane Entry
 
-> **Framework:** AI Software Engineering Framework (ASEF) v1.0.0  
-> **Repository:** [https://github.com/GandhamRajaReddy/ai-software-engineering-framework](https://github.com/GandhamRajaReddy/ai-software-engineering-framework)  
-> **Loading Rule:** Every agent turn in Claude Code, Cursor, Antigravity, Windsurf, or Codex begins here.
+> **Purpose:** Turn a product problem statement into a bounded, independently verified software-delivery workflow.
+> **Execution model:** ASEF owns orchestration. The current IDE agent session (Antigravity, Codex, or Claude Code) is the model worker.
 
----
+## First: detect the ASEF connection
 
-## ⚡ 10-Second Quick Start for AI Agents
-1. **Identify the Task Stage** using the Stage Routing Table below.
-2. **Selectively Load ONLY the files listed for that stage** (Do not load all files to conserve token budget).
-3. **Enforce the Anti-Hallucination Iron Laws** (`anti_hallucination/iron_laws.md`):
-   - Never assert a file exists without inspecting the filesystem.
-   - Never mark a feature/bug complete without executing the verification command in the current turn.
-4. **Produce the Required Contract** before moving to the next stage.
+When the IDE exposes the ASEF MCP tools, use them as the authoritative workflow interface. Do not manually recreate an ASEF stage machine in chat, and do not launch a separate direct-provider/API-key path.
 
----
+For a user request to build a new product or materially change the application:
 
-## 🎯 Stage Routing & Selective Context Loading Matrix
+1. Call `asef_start_project` with the user's problem statement. Preserve the requested outcomes and constraints; do not silently invent requirements. Use `deploymentTarget: "none"` unless the user explicitly requests production promotion and the workspace has an admitted release profile.
+2. Call `asef_next_work` to receive one specialist assignment. ASEF selects the role, task, skill bundle, template context, dependencies, allowed artifact paths, and verification requirements.
+3. Execute only the assigned work using this IDE session. Treat the returned prompt and its referenced context as the task contract. Return the complete changed files using the exact `filepath:` fenced artifact format requested by the prompt.
+4. Call `asef_submit_work` with the returned `workId`, `leaseToken`, and complete artifact content. When the task cannot be completed, call `asef_fail_work` with a truthful reason; never fabricate a successful result.
+5. Repeat steps 2–4 until the run reaches a terminal state. Use `asef_project_status` to inspect lifecycle state. Do not report completion merely because a task response was submitted.
+6. ASEF must run its independent verifier, security checks, packaging and applicable release gates. If verification rejects the result, follow the new ASEF rework assignment. Preserve bounded retry/rework limits.
 
-| User Request / Task Type | Lifecycle Stage | Active Persona | Files to Load into Context | Output Contract |
-|:-------------------------|:---------------:|:---------------|:---------------------------|:----------------|
-| *"Build X from scratch"*, *"I have an idea for Y"* | **Stage 00** | `Orchestrator` & `Requirements Analyst` | `lifecycle/00_PROBLEM_INGESTION.md`<br/>`contracts/problem_statement_template.md` | `00_problem_statement.md` |
-| *"Specify requirements"*, *"Define user stories"* | **Stage 01** | `Requirements Analyst` | `lifecycle/01_REQUIREMENTS.md`<br/>`00_problem_statement.md` | `01_requirements_spec.md` |
-| *"What stack should I use?"*, *"Can I use MERN?"* | **Stage 02** | `System Architect` | `lifecycle/02_ARCHITECTURE.md`<br/>`cli/stack-evaluator.js` | `02_tech_decision_record.md` |
-| *"Break down into tasks"*, *"Create implementation plan"* | **Stage 03** | `Task Planner` | `lifecycle/03_PLANNING.md`<br/>`02_architecture_spec.md` | `03_implementation_plan.md` |
-| *"Implement feature X"*, *"Fix bug Y"* | **Stage 04** | `Senior Builder` (Ponytail Ethos) | `lifecycle/04_IMPLEMENTATION.md`<br/>`anti_hallucination/iron_laws.md`<br/>Target task in plan | `patch_contract.md` + Code |
-| *"Test this"*, *"Verify implementation"*, *"Security scan"* | **Stage 05** | `Test Lead` & `Security Auditor` | `lifecycle/05_VERIFICATION.md`<br/>`cli/skillspector-scanner.js` | `05_verification_report.md` |
-| *"Containerize"*, *"Create Dockerfile"*, *"Setup CI/CD"* | **Stage 06** | `DevOps Engineer` | `lifecycle/06_DEPLOYMENT.md` | `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml` |
-| *"Is this production ready?"*, *"Ship to production"* | **Stage 07** | `Orchestrator` & `Release Manager` | `lifecycle/07_RELEASE_GATE.md`<br/>`cli/release-gate-checker.js` | `RELEASE_MANIFEST.md` |
+## Authority boundaries
 
----
+- **ASEF control plane:** lifecycle state, task DAG, specialist selection, skill/template resolution, task claims, lease fencing, retries, budget/deadline policy, approvals, verification, evidence, release decisions and status.
+- **IDE worker:** reason about its assigned task and return the implementation artifacts requested by ASEF. The IDE model is not the verifier and does not approve its own production release.
+- Never edit ASEF controller journals, execution-budget authority, signing keys, approval records, or evidence stores as part of an application task.
+- Never claim a test, security scan, build, deployment or rollback succeeded unless ASEF reports that result from an executed check.
+- Never claim a production deployment from a Dockerfile, local smoke test, generated manifest or an unapproved release candidate.
+- If the ASEF MCP tools are not available, stop before implementation and tell the user to connect the workspace using `asef connect <project-directory>`. Do not silently fall back to an unrelated agent workflow.
 
-## 🛡️ Anti-Hallucination Execution Guard
-If you are about to say:
-- *"This should work now"* → **STOP.** Run the test command instead.
-- *"File X is located at Y"* → **STOP.** Run `ls` or `dir` to verify.
-- *"I will import helper Z"* → **STOP.** Verify that helper Z is exported in the source file.
+## Lifecycle reference
+
+| Stage | ASEF responsibility | Typical evidence |
+|---|---|---|
+| 00 — Problem ingestion | Normalize intent, scope and constraints | Problem statement |
+| 01 — Requirements | Requirements, user flows and acceptance criteria | Requirements specification |
+| 02 — Architecture | Stack/profile admission and architecture decisions | Architecture decision record |
+| 03 — Planning | Dependency-aware implementation DAG and specialist assignment | Implementation plan |
+| 04 — Execution | Scoped implementation, task leases and bounded retries | Artifact and task records |
+| 05 — Verification | Independent build/test/security/traceability checks | Hash-bound verification evidence |
+| 06 — Packaging | Reproducible packaging and candidate acceptance | Build/package evidence |
+| 07 — Release | Approval policy, deployment and release evidence | Release manifest and deployment state |
+
+## Qualification limits
+
+The IDE-host connection removes the need for a separate model-provider API key, but does not make every framework profile production-qualified. ASEF currently has a deliberately bounded `node-http-single-host-v1` production profile. Other stacks and infrastructure capabilities must be admitted and qualified before they can be called deployable. The default target is `none`, which means verification and packaging without a live deployment.
+
+IDE hosts do not necessarily expose their account's token usage or billing. ASEF must report that data as unavailable when not supplied by the host; task-count, retry, response-size and wall-clock limits are not a guaranteed currency spend cap.
