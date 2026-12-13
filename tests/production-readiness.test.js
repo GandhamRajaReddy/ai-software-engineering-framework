@@ -491,10 +491,13 @@ test('direct provider dispatch reserves durable budget before sending and settle
   let dispatched = 0;
   let release;
   const hold = new Promise(resolve => { release = resolve; });
-  coordinator.providerManager.execute = async () => {
-    dispatched++;
+  coordinator.providerManager.execute = async (_prompt, _stage, options) => {
     const persisted = new MetricsCollector(dir);
     assert.equal(Object.keys(persisted.data.reservations).length, 1);
+    assert.equal(Object.values(persisted.data.reservations)[0].status, 'RESERVED');
+    options.onDispatch();
+    dispatched++;
+    assert.equal(Object.values(new MetricsCollector(dir).data.reservations)[0].status, 'DISPATCHED');
     await hold;
     return { content: 'completed', actualBackend: 'direct-llm', usageSource: 'provider-reported',
       usage: { promptTokens: 80, completionTokens: 20, totalTokens: 100 } };

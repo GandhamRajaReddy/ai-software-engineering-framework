@@ -8,6 +8,24 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
 const { FileLock, atomicWriteFileSync } = require('../persistence/persistence-adapter');
+const { ExecutionBudgetStore } = require('../persistence/execution-budget-store');
+
+// Integer picodollars: round charges/reservations upward and limits downward.
+// This avoids incrementally discarding sub-microdollar charges.
+function costUnits(value, roundUp = true) {
+  if (!Number.isFinite(value) || value < 0) throw new Error('Invalid cost amount.');
+  const [coefficient, exponent = '0'] = String(value).toLowerCase().split('e');
+  const [integer, fractional = ''] = coefficient.split('.');
+  const digits = BigInt(integer + fractional);
+  const shift = 12 + Number(exponent) - fractional.length;
+  if (shift >= 0) return digits * (10n ** BigInt(shift));
+  const divisor = 10n ** BigInt(-shift);
+  return digits / divisor + (roundUp && digits % divisor ? 1n : 0n);
+}
+function costDollars(units) {
+  const raw = String(units).padStart(13, '0');
+  return Number(`${raw.slice(0, -12)}.${raw.slice(-12)}`);
+}
 
 class MetricsCollector {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -18,18 +36,52 @@ class MetricsCollector {
     if (!Number.isSafeInteger(this.tokenBudget) || this.tokenBudget < 0 ||
         !Number.isFinite(this.costBudgetUsd) || this.costBudgetUsd < 0) throw new Error('Invalid token or cost budget.');
     this.lock = new FileLock(this.metricsFile + '.lock');
-    this.data = this._loadOrInit();
+    this.executionBudget = new ExecutionBudgetStore(this.projectDir);
+    this.data = this.lock.withLock(() => {
+      const data = this._loadOrInit();
+      this.executionBudget.transact(state => { state.metrics ||= data; });
+      atomicWriteFileSync(this.metricsFile, JSON.stringify(data, null, 2));
+      return data;
+    });
   }
 
   _loadOrInit() {
+    const authority = this.executionBudget.read();
+    if (authority.run) {
+      this.tokenBudget = authority.run.policy.tokenBudget;
+      this.costBudgetUsd = authority.run.policy.costBudgetUsd;
+    }
+    const data = authority.metrics;
+    // Missing/torn projections are recoverable. A complete but invalid projection
+    // signals corruption and is never accepted as a replacement authority.
     if (fs.existsSync(this.metricsFile)) {
-      const data = JSON.parse(fs.readFileSync(this.metricsFile, 'utf8'));
+      let projection;
+      try { projection = JSON.parse(fs.readFileSync(this.metricsFile, 'utf8')); }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      if (projection) this._validatePersisted(projection);
+    }
+    if (data) return this._validatePersisted(data);
+    return {
+      startedAt: new Date().toISOString(), completedAt: null, totalDurationMs: 0,
+      tasksSucceeded: 0, tasksFailed: 0, totalRetries: 0, reworkCycles: 0, humanInterventions: 0,
+      tokens: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      estimatedCostUsd: 0, costUnits: '0', reservedTokens: 0, reservedCostUsd: 0, reservedCostUnits: '0',
+      reservations: {}, byStage: {}, byProvider: {}
+    };
+  }
+
+  _validatePersisted(data) {
       if (!Number.isSafeInteger(data?.tokens?.totalTokens) || data.tokens.totalTokens < 0 ||
           !Number.isFinite(data.estimatedCostUsd) || data.estimatedCostUsd < 0) {
         throw new Error('Persisted budget counters are invalid.');
       }
       let tokens = 0;
       let cost = 0;
+      let reservedUnits = 0n;
+      if (!/^\d+$/.test(data.costUnits || '') || !/^\d+$/.test(data.reservedCostUnits || '') ||
+          data.estimatedCostUsd !== costDollars(BigInt(data.costUnits))) {
+        throw new Error('Persisted budget cost units are invalid.');
+      }
       for (const entry of Object.values(data.reservations || {})) {
         if (!Number.isSafeInteger(entry?.estimatedTokens) || entry.estimatedTokens < 0 ||
             !Number.isFinite(entry.estimatedCostUsd) || entry.estimatedCostUsd < 0) {
@@ -37,41 +89,25 @@ class MetricsCollector {
         }
         tokens += entry.estimatedTokens;
         cost += entry.estimatedCostUsd;
+        if (!/^\d+$/.test(entry.costUnits || '') || BigInt(entry.costUnits) !== costUnits(entry.estimatedCostUsd)) {
+          throw new Error('Persisted budget reservation cost units are invalid.');
+        }
+        reservedUnits += BigInt(entry.costUnits);
       }
       const costRoundingTolerance = Math.max(1, Object.keys(data.reservations || {}).length) * 0.000001;
-      if ((data.reservedTokens ?? 0) !== tokens || !Number.isFinite(data.reservedCostUsd ?? 0) ||
+      if (BigInt(data.reservedCostUnits) !== reservedUnits || data.reservedCostUsd !== costDollars(reservedUnits) ||
+          (data.reservedTokens ?? 0) !== tokens || !Number.isFinite(data.reservedCostUsd ?? 0) ||
           (data.reservedCostUsd ?? 0) < 0 || Math.abs((data.reservedCostUsd ?? 0) - cost) > costRoundingTolerance) {
         throw new Error('Persisted budget reservation totals do not match their entries.');
       }
       return data;
-    }
-    return {
-      startedAt: new Date().toISOString(),
-      completedAt: null,
-      totalDurationMs: 0,
-      tasksSucceeded: 0,
-      tasksFailed: 0,
-      totalRetries: 0,
-      reworkCycles: 0,
-      humanInterventions: 0,
-      tokens: {
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0
-      },
-      estimatedCostUsd: 0,
-      reservedTokens: 0,
-      reservedCostUsd: 0,
-      reservations: {},
-      byStage: {},
-      byProvider: {}
-    };
   }
 
   _update(change) {
     return this.lock.withLock(() => {
-      if (fs.existsSync(this.metricsFile)) this.data = this._loadOrInit();
+      this.data = this._loadOrInit();
       const result = change();
+      this.executionBudget.transact(state => { state.metrics = this.data; });
       atomicWriteFileSync(this.metricsFile, JSON.stringify(this.data, null, 2));
       return result;
     });
@@ -81,10 +117,12 @@ class MetricsCollector {
     if (!Number.isSafeInteger(estimatedTokens) || estimatedTokens < 0 ||
         !Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) throw new Error('Invalid budget reservation.');
     return this._update(() => {
+      this.assertRunActive();
       const curReservedTokens = this.data.reservedTokens || 0;
-      const curReservedCost = this.data.reservedCostUsd || 0;
+      const curReservedCost = BigInt(this.data.reservedCostUnits || '0');
       const projectedTokens = this.data.tokens.totalTokens + curReservedTokens + estimatedTokens;
-      const projectedCost = Number((this.data.estimatedCostUsd + curReservedCost + estimatedCostUsd).toFixed(6));
+      const projectedCostUnits = BigInt(this.data.costUnits || '0') + curReservedCost + costUnits(estimatedCostUsd);
+      const projectedCost = costDollars(projectedCostUnits);
 
       if (projectedTokens > this.tokenBudget) {
         return {
@@ -92,7 +130,7 @@ class MetricsCollector {
           reason: `BUDGET_EXCEEDED: Projected tokens (${projectedTokens}) exceed tokenBudget (${this.tokenBudget}).`
         };
       }
-      if (projectedCost > this.costBudgetUsd || (this.costBudgetUsd === 0 && estimatedCostUsd > 0)) {
+      if (projectedCostUnits > costUnits(this.costBudgetUsd, false)) {
         return {
           allowed: false,
           reason: `BUDGET_EXCEEDED: Projected cost ($${projectedCost}) exceeds costBudgetUsd ($${this.costBudgetUsd}).`
@@ -106,10 +144,12 @@ class MetricsCollector {
         ...(invocation ? { invocation, status: 'RESERVED' } : {}),
         estimatedTokens,
         estimatedCostUsd,
+        costUnits: String(costUnits(estimatedCostUsd)),
         createdAt: new Date().toISOString()
       };
       this.data.reservedTokens = curReservedTokens + estimatedTokens;
-      this.data.reservedCostUsd = Number((curReservedCost + estimatedCostUsd).toFixed(6));
+      this.data.reservedCostUnits = String(curReservedCost + costUnits(estimatedCostUsd));
+      this.data.reservedCostUsd = costDollars(BigInt(this.data.reservedCostUnits));
       return { allowed: true, reservationId };
     });
   }
@@ -133,7 +173,8 @@ class MetricsCollector {
       }
     }
     this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - entry.estimatedTokens);
-    this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - entry.estimatedCostUsd).toFixed(6)));
+    this.data.reservedCostUnits = String(BigInt(this.data.reservedCostUnits) - BigInt(entry.costUnits));
+    this.data.reservedCostUsd = costDollars(BigInt(this.data.reservedCostUnits));
     delete this.data.reservations[reservationId];
     if (entry.invocation || status === 'RECONCILED') {
       this.data.invocations ||= {};
@@ -173,7 +214,6 @@ class MetricsCollector {
   }
 
   recoverInvocations() {
-    if (!fs.existsSync(this.metricsFile)) return;
     this._update(() => {
       for (const [id, entry] of Object.entries(this.data.reservations || {})) {
         if (entry.status === 'RESERVED') {
@@ -213,7 +253,8 @@ class MetricsCollector {
     this.data.tokens.promptTokens += prompt;
     this.data.tokens.completionTokens += completion;
     this.data.tokens.totalTokens += total;
-    this.data.estimatedCostUsd = Number((this.data.estimatedCostUsd + costUsd).toFixed(6));
+    this.data.costUnits = String(BigInt(this.data.costUnits || '0') + costUnits(costUsd));
+    this.data.estimatedCostUsd = costDollars(BigInt(this.data.costUnits));
 
     if (!this.data.byProvider[provider]) {
       this.data.byProvider[provider] = { calls: 0, totalTokens: 0, costUsd: 0, totalDurationMs: 0 };
@@ -266,11 +307,12 @@ class MetricsCollector {
   }
 
   checkBudget() {
-    if (fs.existsSync(this.metricsFile)) this.data = this._loadOrInit();
+    this.data = this._loadOrInit();
+    this.assertRunActive();
     const effectiveTokens = this.data.tokens.totalTokens + (this.data.reservedTokens || 0);
-    const effectiveCost = Number((this.data.estimatedCostUsd + (this.data.reservedCostUsd || 0)).toFixed(6));
+    const effectiveCost = BigInt(this.data.costUnits || '0') + BigInt(this.data.reservedCostUnits || '0');
     const tokenExceeded = effectiveTokens > this.tokenBudget;
-    const costExceeded = effectiveCost > this.costBudgetUsd;
+    const costExceeded = effectiveCost > costUnits(this.costBudgetUsd, false);
     return {
       withinBudget: !tokenExceeded && !costExceeded,
       tokenExceeded,
@@ -290,6 +332,30 @@ class MetricsCollector {
       this.data.totalDurationMs = Math.max(0, Date.now() - Date.parse(this.data.startedAt));
       return this.data;
     });
+  }
+
+  admitRun(policy) { return this.executionBudget.admitRun(policy); }
+  assertRunActive() { return this.executionBudget.assertRunActive(); }
+  claimRework(kind, cycle) {
+    return this.lock.withLock(() => {
+      const result = this.executionBudget.claimRework(kind, cycle);
+      this.data = this._loadOrInit();
+      atomicWriteFileSync(this.metricsFile, JSON.stringify(this.data, null, 2));
+      return result;
+    });
+  }
+  reworkCount(kind) { return this.executionBudget.read().rework[kind] || 0; }
+  claimStageAttempt(stageKey, epoch = null) {
+    const authority = this.executionBudget.read();
+    if (!authority.run) return null; // Standalone fixtures have no admitted workflow.
+    return this.executionBudget.claimAttempt(`stage:${stageKey}`,
+      epoch ?? `${authority.rework.deployment}:${authority.rework.verification}`,
+      authority.run.policy.taskRetries + 1);
+  }
+  static readAuthority(projectDir) {
+    const data = new ExecutionBudgetStore(projectDir, { mustExist: true }).read().metrics;
+    if (!data) throw new Error('Execution budget metrics authority is missing.');
+    return MetricsCollector.prototype._validatePersisted(data);
   }
 }
 

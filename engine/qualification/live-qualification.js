@@ -80,12 +80,14 @@ function validateConfiguration(input) {
     inputUsdPerMillion: pricing.inputUsdPerMillion, outputUsdPerMillion: pricing.outputUsdPerMillion
   } };
   const budget = config.budgets;
+  if (budget) budget.taskRetries ??= 1;
   if (!budget || !Number.isSafeInteger(budget.tokenBudget) || budget.tokenBudget < 1 ||
       !Number.isFinite(budget.costBudgetUsd) || budget.costBudgetUsd < 0 ||
+      !Number.isSafeInteger(budget.taskRetries) || budget.taskRetries < 0 || budget.taskRetries > 5 ||
       !Number.isSafeInteger(budget.maxReworkCycles) || budget.maxReworkCycles < 0 || budget.maxReworkCycles > 5 ||
       !Number.isSafeInteger(budget.requestTimeoutMs) || budget.requestTimeoutMs < 1000 || budget.requestTimeoutMs > 600000 ||
       !Number.isSafeInteger(budget.wallClockMs) || budget.wallClockMs < budget.requestTimeoutMs || budget.wallClockMs > 7200000) {
-    throw new Error('Provide explicit finite token, estimated USD, rework (0-5), request timeout, and trial wall-clock limits.');
+    throw new Error('Provide explicit finite token, estimated USD, task retry and rework (0-5), request timeout, and trial wall-clock limits.');
   }
   return config;
 }
@@ -153,15 +155,17 @@ function loadInstalledRuntime(packageRoot, config) {
   const { ProductionRelease } = require(path.join(packageRoot, 'engine/deployment/production-release.js'));
   const registry = require(path.join(packageRoot, 'cli/evidence-registry.js'));
   const { EventStore } = require(path.join(packageRoot, 'engine/persistence/event-store.js'));
+  const { MetricsCollector } = require(path.join(packageRoot, 'engine/observability/metrics-collector.js'));
   return { controller: new ProductionRelease(config.workspace, config.controllerDir), registry,
     events: new EventStore(config.workspace),
+    readMetrics: () => MetricsCollector.readAuthority(config.workspace),
     requestOnce: require(path.join(packageRoot, 'engine/deployment/health-checker.js')).requestOnce };
 }
 
-function captureInvocations(config) {
+function captureInvocations(config, { readMetrics = null } = {}) {
   const metricsPath = path.join(config.workspace, '.asef', 'metrics.json');
   const tracePath = path.join(config.workspace, '.asef', 'llm-trace.jsonl');
-  const metrics = fs.existsSync(metricsPath) ? readJson(metricsPath) : null;
+  const metrics = readMetrics ? readMetrics() : fs.existsSync(metricsPath) ? readJson(metricsPath) : null;
   let trace = [];
   if (fs.existsSync(tracePath)) {
     if (fs.lstatSync(tracePath).size > 8 * 1024 * 1024) throw new Error('Invocation trace exceeds the evidence limit.');
@@ -209,7 +213,7 @@ function captureInvocations(config) {
   }
   const settled = invocations.filter(item => item.status === 'SETTLED');
   if (metrics?.tokens?.totalTokens !== settled.reduce((sum, item) => sum + (item.usage?.totalTokens || 0), 0) ||
-      Math.abs((metrics?.estimatedCostUsd || 0) - settled.reduce((sum, item) => Number((sum + (item.estimatedCostUsd || 0)).toFixed(6)), 0)) > 0.000001) {
+      Math.abs((metrics?.estimatedCostUsd || 0) - settled.reduce((sum, item) => sum + (item.estimatedCostUsd || 0), 0)) > 1e-9) {
     issues.push('Aggregate usage does not match the complete settled invocation ledger.');
   }
   return { valid: issues.length === 0, issues, invocations, unresolved, trace,
@@ -230,7 +234,7 @@ async function captureEvidence(config, runtime, { collect = false, signal, deadl
   guard();
   const state = controller.readState();
   const candidate = state.active?.acceptance || state.pending;
-  const generation = captureInvocations(config);
+  const generation = captureInvocations(config, { readMetrics: runtime.readMetrics });
   const issues = [...generation.issues];
   const eventCheck = events.verifyIntegrity({ requireNonEmpty: true, requiredEventTypes: ['PIPELINE_CREATED'] });
   if (!eventCheck.valid) issues.push('Pipeline event integrity failed: ' + eventCheck.reason);
@@ -345,13 +349,18 @@ async function qualifyLive(input, options = {}) {
       authorityHmac: crypto.createHmac('sha256', key).update(canonical(clean)).digest('hex') };
   };
   const save = (file, report) => { atomicWriteFileSync(file, JSON.stringify(authenticate(report), null, 2) + '\n'); fs.chmodSync(file, 0o600); };
-  const invoke = async (executable, args, limit = 30000, allowCredential = false) => {
+  const assertActive = () => {
     signalController.signal.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('Qualification wall-clock budget exhausted.');
-    const result = await command(executable, args, { cwd: config.outputDir,
+    return remaining;
+  };
+  const invoke = async (executable, args, limit = 30000, allowCredential = false, cwd = config.outputDir) => {
+    const remaining = assertActive();
+    const result = await command(executable, args, { cwd,
       env: allowCredential ? cleanEnvironment(config, environment, true) : childEnv,
       timeoutMs: Math.min(limit, remaining), signal: signalController.signal });
+    assertActive();
     return result;
   };
   const checked = async (...args) => {
@@ -385,13 +394,12 @@ async function qualifyLive(input, options = {}) {
         }
       }
       for (const image of new Set([config.runnerImage, contract.baseImage])) {
-        const result = await command('docker', ['image', 'inspect', '--format', '{{.Id}}', image], {
-          cwd: config.controllerDir, env: cleanEnvironment(config, environment, false), timeoutMs: 10000 });
-        if (result.exitCode !== 0 || result.timedOut) throw new Error('Docker is unavailable or a pinned image is missing: ' + image);
+        const result = await invoke('docker', ['image', 'inspect', '--format', '{{.Id}}', image], 10000, false, config.controllerDir);
+        if (result.exitCode !== 0 || result.timedOut || result.truncated) throw new Error('Docker is unavailable or a pinned image is missing: ' + image);
       }
-      const flock = await command('flock', ['--version'], { cwd: config.controllerDir,
-        env: cleanEnvironment(config, environment, false), timeoutMs: 5000 });
-      if (flock.exitCode !== 0 || flock.timedOut) throw new Error('The required flock executable is unavailable.');
+      const flock = await invoke('flock', ['--version'], 5000, false, config.controllerDir);
+      if (flock.exitCode !== 0 || flock.timedOut || flock.truncated) throw new Error('The required flock executable is unavailable.');
+      assertActive();
       return { schemaVersion: 1, status: 'PREFLIGHT_PASSED', liveModelQualified: false, configDigest,
         packageSha256: config.packageSha256, executionMode: fixture ? 'fixture' : 'live-api',
         message: 'Local prerequisites passed. No model invocation or release has been qualified.' };
@@ -432,7 +440,7 @@ async function qualifyLive(input, options = {}) {
     packageRoot = path.join(config.outputDir, 'install', 'node_modules', ...PACKAGE_NAME.split('/'));
     const metadata = readJson(path.join(packageRoot, 'package.json'), 128 * 1024);
     if (metadata.name !== PACKAGE_NAME || !metadata.version || metadata.bin?.asef !== './bin/asef.js') throw new Error('The archive did not install the expected ASEF CLI package.');
-    if (metadata.asef?.qualificationProtocolVersion !== 1) throw new Error('The archive does not support qualification protocol v1 and its required execution limits. No model call was sent.');
+    if (metadata.asef?.qualificationProtocolVersion !== 2) throw new Error('The archive does not support qualification protocol v2 and its durable execution limits. No model call was sent.');
     const manifest = packageManifest(packageRoot);
     if (mode === 'collect' && manifest.digest !== report.installedPackage?.digest) throw new Error('Installed package files changed after the trial.');
     report.installedPackage = { name: metadata.name, version: metadata.version, digest: manifest.digest, files: manifest.files };
@@ -444,6 +452,7 @@ async function qualifyLive(input, options = {}) {
       const generated = await invoke(process.execPath, [cli, 'create', '--dir', config.workspace, '--target', 'production',
         '--backend', 'direct-llm', '--problem', config.problemStatement, '--token-budget', String(config.budgets.tokenBudget),
         '--cost-budget-usd', String(config.budgets.costBudgetUsd), '--max-rework-cycles', String(config.budgets.maxReworkCycles),
+        '--task-retries', String(config.budgets.taskRetries), '--wall-clock-ms', String(assertActive()),
         '--timeout-ms', String(config.budgets.requestTimeoutMs)], config.budgets.wallClockMs, true);
       report.observations.push({ phase: 'installed-create', ...generated });
       if (generated.exitCode !== 0 || generated.timedOut || generated.truncated) report.commandFailure = {
@@ -491,7 +500,7 @@ async function qualifyLive(input, options = {}) {
     report.liveModelQualified = false;
     report.releaseObserved = false;
     report.error = error.message;
-    try { report.generationAtFailure = captureInvocations(config); } catch (captureError) { report.evidenceError = captureError.message; }
+    try { report.generationAtFailure = captureInvocations(config, { readMetrics: runtime?.readMetrics }); } catch (captureError) { report.evidenceError = captureError.message; }
     if (!canPersist) throw error;
   } finally {
     process.removeListener('SIGINT', abort);

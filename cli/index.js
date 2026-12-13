@@ -37,7 +37,8 @@ Core Autonomous Factory Command:
     [--target production|none]
     [--backend direct-llm|mock]
     [--token-budget <tokens>] [--cost-budget-usd <usd>]
-    [--max-rework-cycles <count>] [--timeout-ms <milliseconds>]
+    [--max-rework-cycles <count>] [--task-retries <count>]
+    [--timeout-ms <milliseconds>] [--wall-clock-ms <milliseconds>]
     [--stack <name>] [--dir <targetDir>] [--persistent] [--dry-run] [--ephemeral-key]
   qualify --config <json>           Run one budgeted installed-package live-model trial
     [--preflight | --collect]        Check prerequisites or collect a later approved release
@@ -552,7 +553,9 @@ async function handleCreate(args = []) {
     tokenBudget: args.includes('--token-budget') ? Number(_getFlag(args, '--token-budget', NaN)) : undefined,
     costBudgetUsd: args.includes('--cost-budget-usd') ? Number(_getFlag(args, '--cost-budget-usd', NaN)) : undefined,
     maxReworkCycles: args.includes('--max-rework-cycles') ? Number(_getFlag(args, '--max-rework-cycles', NaN)) : undefined,
-    timeoutMs: args.includes('--timeout-ms') ? Number(_getFlag(args, '--timeout-ms', NaN)) : undefined
+    taskRetries: args.includes('--task-retries') ? Number(_getFlag(args, '--task-retries', NaN)) : undefined,
+    timeoutMs: args.includes('--timeout-ms') ? Number(_getFlag(args, '--timeout-ms', NaN)) : undefined,
+    wallClockMs: args.includes('--wall-clock-ms') ? Number(_getFlag(args, '--wall-clock-ms', NaN)) : undefined
   });
 
   _printFactorySummary(res, { isSimulation: backend === 'mock' });

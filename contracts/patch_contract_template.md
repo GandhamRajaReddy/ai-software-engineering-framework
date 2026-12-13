@@ -38,3 +38,8 @@
 - **Green Verification (Passing after change):**
   - Command: `[test command]`
   - Output: `[All tests passing with Exit Code 0]`
+
+## Recorded patch contracts
+
+- Durable execution limits and crash ordering: [Execution budget qualification](../lifecycle/EXECUTION_BUDGET_QUALIFICATION.md).
+- Provider dispatch admission, absolute deadlines and installed qualification protocol v2: [Live-model qualification](../lifecycle/LIVE_MODEL_QUALIFICATION.md) and the current [verification report](../05_verification_report.md).

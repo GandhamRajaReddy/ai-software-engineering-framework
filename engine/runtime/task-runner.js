@@ -7,6 +7,7 @@
 
 const crypto = require('crypto');
 const { TASK_STATES } = require('../../cli/task-dag-scheduler');
+const { ExecutionBudgetStore } = require('../persistence/execution-budget-store');
 
 class TaskRunner {
   constructor(options = {}) {
@@ -15,7 +16,11 @@ class TaskRunner {
     this.eventStore = options.eventStore || null;
     this.metricsCollector = options.metricsCollector || null;
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 2;
+    if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) throw new Error('Invalid task retry limit.');
     this.baseBackoffMs = options.baseBackoffMs || 50;
+    this.executionBudget = options.metricsCollector?.executionBudget ||
+      (this.taskRepository ? new ExecutionBudgetStore(this.taskRepository.projectDir) : null);
+    this.executionBudget?.read();
   }
 
   _emit(type, task, stageIndex, payload = {}) {
@@ -50,6 +55,9 @@ class TaskRunner {
     const fenceToken = options.fenceToken !== undefined ? options.fenceToken : null;
 
     const assertActiveLease = () => {
+      options.leaseGuard?.();
+      options.abortSignal?.throwIfAborted();
+      this.executionBudget?.assertRunActive();
       if (this.taskRepository && workerId && fenceToken !== null && fenceToken !== undefined) {
         const chk = this.taskRepository.verifyLease(task.id, workerId, fenceToken);
         if (!chk.valid) {
@@ -81,10 +89,14 @@ class TaskRunner {
       verificationCommand: task.verification_command,
       policy: options.verificationPolicy
     })).digest('hex') : null;
+    const executionAuthority = this.executionBudget?.read();
+    const executionEpoch = options.executionEpoch || (executionAuthority?.run
+      ? `${executionAuthority.rework.deployment}:${executionAuthority.rework.verification}`
+      : crypto.createHash('sha256').update(JSON.stringify([options.verificationPolicy || 'default', definitionHash])).digest('hex'));
 
     if (canReuse && !options.forceRecompute && !options.abortSignal?.aborted) {
       assertActiveLease();
-      const saved = this.taskRepository.getTask(task.id);
+      const saved = this.executionBudget ? this.executionBudget.completedTask(task.id) : this.taskRepository.getTask(task.id);
       const savedInputKeys = saved?.inputHashes ? Object.keys(saved.inputHashes).sort() : [];
       const inputsKeyMatch = savedInputKeys.length === inputs.length && savedInputKeys.every((k, i) => k === inputs[i]);
       if (saved?.status === TASK_STATES.COMPLETED && saved.definitionHash === definitionHash &&
@@ -93,6 +105,9 @@ class TaskRunner {
           Object.keys(saved.outputHashes).length > 0 &&
           this.taskRepository.detectFileConflicts(saved.inputHashes).length === 0 &&
           this.taskRepository.detectFileConflicts(saved.outputHashes).length === 0) {
+        const restoreProjection = () => { assertActiveLease(); updateTask(saved); };
+        if (options.commitWithLease) options.commitWithLease(restoreProjection);
+        else restoreProjection();
         return {
           taskId: task.id, assignedAgent: task.assignedAgent, status: TASK_STATES.COMPLETED,
           success: true, idempotentReplay: true,
@@ -101,13 +116,26 @@ class TaskRunner {
       }
     }
 
+    retryCount = this.executionBudget?.attemptCount(task.id, executionEpoch) || 0;
+    if (retryCount > this.maxRetries) {
+      assertActiveLease();
+      const error = `Task attempt limit exhausted for ${task.id} in execution epoch ${executionEpoch}.`;
+      updateTask({ status: TASK_STATES.FAILED, retryCount: Math.max(0, retryCount - 1), lastError: error });
+      return { taskId: task.id, status: TASK_STATES.FAILED, success: false,
+        retries: Math.max(0, retryCount - 1), error };
+    }
+
     while (retryCount <= this.maxRetries) {
       const startTime = Date.now();
       const targetFiles = task.targetFiles || task.target_files || [];
       const baselines = this.taskRepository ? this.taskRepository.captureFileBaselines(targetFiles) : null;
+      let attemptClaim = null;
+      let attemptSettled = false;
+      let completionCommitted = false;
 
       try {
         assertActiveLease();
+        attemptClaim = this.executionBudget?.claimAttempt(task.id, executionEpoch, this.maxRetries + 1);
         this._emit('TASK_STARTED', task, stageIndex, { attempt: retryCount + 1, idempotencyKey, workerId, fenceToken });
         if (this.taskRepository) {
           this.taskRepository.upsertTaskWithFence({
@@ -132,12 +160,20 @@ class TaskRunner {
           expectedBaseHashes: baselines,
           workerId,
           fenceToken,
-          leaseGuard: assertActiveLease
+          leaseGuard: assertActiveLease,
+          commitWithLease: options.commitWithLease,
+          abortSignal: options.abortSignal,
+          attemptId: attemptClaim?.id || null,
+          executionEpoch
         });
 
         options.abortSignal?.throwIfAborted();
         assertActiveLease();
         if (output && output.awaitingApproval) {
+          if (attemptClaim) {
+            this.executionBudget.settleAttempt(task.id, executionEpoch, attemptClaim.id, 'AWAITING_APPROVAL');
+            attemptSettled = true;
+          }
           if (this.taskRepository) {
             updateTask({
               status: TASK_STATES.AWAITING_APPROVAL,
@@ -195,7 +231,7 @@ class TaskRunner {
         const provenanceHash = crypto.createHash('sha256').update(JSON.stringify(output.collectedFiles || output)).digest('hex');
 
         if (this.taskRepository) {
-          this.taskRepository.upsertTaskWithFence({
+          const completedTask = {
             id: task.id,
             status: TASK_STATES.COMPLETED,
             idempotencyKey,
@@ -208,7 +244,18 @@ class TaskRunner {
             ) : null,
             isMock: Boolean(output.isMock),
             completedAt: new Date().toISOString()
-          }, { workerId, fenceToken });
+          };
+          const commit = () => {
+            assertActiveLease();
+            if (attemptClaim) {
+              this.executionBudget.settleAttempt(task.id, executionEpoch, attemptClaim.id, 'COMPLETED', completedTask);
+              attemptSettled = true;
+              completionCommitted = true;
+            }
+            this.taskRepository.upsertTaskWithFence(completedTask, { workerId, fenceToken });
+          };
+          if (options.commitWithLease) options.commitWithLease(commit);
+          else commit();
         }
 
         this._emit('TASK_COMPLETED', task, stageIndex, { durationMs, provenanceHash, attempt: retryCount + 1 });
@@ -227,6 +274,19 @@ class TaskRunner {
           verificationReport: verifyRes
         };
       } catch (err) {
+        if (completionCommitted) {
+          // Generation already has an authoritative successful completion. A
+          // projection/telemetry failure must unwind the batch, not admit retry
+          // or verification rework. Resume reconstructs the fenced projection.
+          const recovery = new Error(`TASK_COMMIT_RECOVERY_REQUIRED: ${task.id} completed durably; restore its projection before continuing.`, { cause: err });
+          recovery.code = 'TASK_COMMIT_RECOVERY_REQUIRED';
+          recovery.taskId = task.id;
+          throw recovery;
+        }
+        if (attemptClaim && !attemptSettled) {
+          this.executionBudget.settleAttempt(task.id, executionEpoch, attemptClaim.id,
+            options.abortSignal?.aborted ? 'INTERRUPTED' : 'FAILED');
+        }
         if (options.abortSignal?.aborted) throw new Error('PIPELINE_ABORTED: task cancelled.');
         lastError = err.message;
         try {

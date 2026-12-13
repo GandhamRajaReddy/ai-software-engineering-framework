@@ -22,7 +22,7 @@ The natural-language problem and acceptance contract are both inputs. ASEF does 
 
 The installer runs offline with lifecycle scripts disabled and without provider credentials. The trial subprocess receives the selected credential, pinned model/rate card, controller directory and image configuration. It excludes unrelated provider credentials, Node preload hooks and mock/fault-injection settings. `NODE_OPTIONS` and `NODE_PATH` in the invoking environment are rejected rather than silently qualifying injected code. Remove global `ASEF_EVENT_HMAC_KEY` and `ASEF_EVIDENCE_HMAC_KEY` overrides for this isolated trial so the child and collector use the same trial-owned evidence configuration. The private controller evidence key still authenticates release and qualification records.
 
-The installed archive must declare ASEF qualification protocol version 1. Archives predating bounded qualification are rejected before the model credential is passed to their CLI; a matching package name or version number alone is insufficient.
+The installed archive must declare ASEF qualification protocol version 2. This version requires durable execution budgets and attempt limits. Older archives are rejected before the model credential is passed to their CLI; a matching package name or version number alone is insufficient. The qualification command passes a task retry limit (default 1) and the remaining trial wall-clock allowance to the installed CLI. Its persisted deadline includes downtime and approval waits and cannot be extended by restarting the controller.
 
 ## Trial configuration
 
@@ -53,6 +53,7 @@ Keep the JSON config outside the product workspace. Use distinct absolute paths 
     "tokenBudget": 200000,
     "costBudgetUsd": 5,
     "maxReworkCycles": 1,
+    "taskRetries": 1,
     "requestTimeoutMs": 120000,
     "wallClockMs": 1800000
   }
@@ -61,7 +62,7 @@ Keep the JSON config outside the product workspace. Use distinct absolute paths 
 
 The numeric budgets above are an example operator limit, not a price estimate or a promised success rate. Enter current rates for the selected provider/model. A zero rate represents an explicit operator assertion that the category is free. Costs in ASEF are estimates; provider billing records determine actual charges. Cached/reasoning tokens are accounted where the adapter can reconcile them. Unsupported separately priced token categories or missing usage prevent qualification and retain the uncertain reservation.
 
-The token and estimated cost limits apply cumulatively to the single trial, including failed attempts and rework. The request timeout applies to each provider operation; the wall-clock limit bounds the trial's commands. `maxReworkCycles` is persisted in the run policy. A new output directory does not give permission to discard failed trials from a reliability report or exceed the operator's total campaign budget.
+The token and estimated cost limits apply cumulatively to the single trial, including failed attempts and rework. The request timeout applies to each provider operation. The wall-clock allowance is persisted as an absolute deadline for the installed run, including controller downtime and approval waits. `taskRetries` allows that many additional attempts per task and durable rework epoch; `maxReworkCycles` bounds verification and deployment rework separately. Both counters survive cache deletion and process restart. A new output directory does not give permission to discard failed trials from a reliability report or exceed the operator's total campaign budget.
 
 ## Run and inspect
 

@@ -185,6 +185,7 @@ class ExecutionCoordinator {
   }
 
   async _acquireProviderSlot(providerId, signal) {
+    signal?.throwIfAborted();
     const active = this.providerActiveCounts.get(providerId) || 0;
     if (active < this.maxConcurrentPerProvider) {
       this.providerActiveCounts.set(providerId, active + 1);
@@ -224,6 +225,7 @@ class ExecutionCoordinator {
    */
   _guardPreFlight(abortController) {
     this.lifecycle.executionGuard?.();
+    this.metrics.assertRunActive();
     if (abortController && abortController.signal && abortController.signal.aborted) {
       throw new Error('PIPELINE_ABORTED: Execution cancelled by caller.');
     }
@@ -248,8 +250,12 @@ class ExecutionCoordinator {
   /**
    * Executes a single agent invocation with full telemetry, trace logging, and circuit breaking
    */
-  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [], abortController = null }) {
-    this._guardPreFlight(abortController);
+  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [], abortController = null, leaseGuard = null }) {
+    const guard = () => {
+      this._guardPreFlight(abortController);
+      leaseGuard?.();
+    };
+    guard();
     prompt = promptContext?.prompt ?? prompt;
     const provenance = promptContext?.provenance || null;
     if (!this.isFixture) {
@@ -277,7 +283,7 @@ class ExecutionCoordinator {
     let estimatedUsage = null;
     let estimatedCostUsd = 0;
     try {
-      this._guardPreFlight(abortController);
+      guard();
       const completionLimit = Math.min(task?.token_budget || 8192, 16000);
       if (!this.isFixture && backend === 'direct-llm') {
         const promptTokens = Buffer.byteLength(prompt || '') + 256;
@@ -301,9 +307,14 @@ class ExecutionCoordinator {
           process.exit(137);
         }
       }
-      this._guardPreFlight(abortController);
-      if (reservation) this.metrics.markDispatched(reservation);
+      const onDispatch = () => {
+        guard();
+        if (!task) this.metrics.claimStageAttempt(`${stage?.index ?? 'unknown'}:${agentId || stage?.agent || 'unknown'}`);
+        if (reservation) this.metrics.markDispatched(reservation);
+      };
+      guard();
       if (typeof this.options.executorFn === 'function') {
+        onDispatch();
         response = await this.options.executorFn({ stage, task, agentId, prompt, projectDir: this.projectDir,
           priorContent, stackKey, skills, abortSignal: abortController?.signal });
       } else {
@@ -318,6 +329,7 @@ class ExecutionCoordinator {
           strictProvider: Boolean(policy),
           maxProviderAttempts: this.isFixture ? undefined : 1,
           timeoutMs: this.options.timeoutMs || 120000,
+          onDispatch,
           abortSignal: abortController ? abortController.signal : null
         });
       }
@@ -407,7 +419,7 @@ class ExecutionCoordinator {
     });
 
     if (!qualified) throw new Error('Provider response failed pinned model, completion, or usage evidence checks.');
-    this._guardPreFlight(abortController);
+    guard();
     return response;
   }
 
@@ -669,9 +681,9 @@ class ExecutionCoordinator {
       };
     }
 
-    const maxReworkCycles = options.maxReworkCycles !== undefined ? options.maxReworkCycles : 2;
+    const maxReworkCycles = options.maxReworkCycles ?? 1;
     let reworkDiagnostics = options.deploymentReworkDiagnostics || null;
-    let attemptCycle = this.lifecycle.getState().verificationReworkCount || 0;
+    let attemptCycle = Math.max(this.lifecycle.getState().verificationReworkCount || 0, this.metrics.reworkCount('verification'));
 
     while (attemptCycle <= maxReworkCycles) {
       this._guardPreFlight(abortController);
@@ -824,6 +836,7 @@ class ExecutionCoordinator {
             };
           }, {
             abortSignal: abortController ? abortController.signal : null,
+            executionEpoch: `${Math.max(this.lifecycle.getState().deploymentReworkCount || 0, this.metrics.reworkCount('deployment'))}:${attemptCycle}`,
             forceRecompute: Boolean(options.deploymentReworkDiagnostics) && !options.pendingCandidateRework,
             initialDiagnostics: reworkDiagnostics,
             inputFiles: Array.from(new Set([
@@ -863,8 +876,8 @@ class ExecutionCoordinator {
         const failed = batchResults.filter(r => !r || !r.success);
         if (failed.length > 0) {
           reworkDiagnostics = failed.map(f => `[${f.taskId}] ${f.error}`).join('\n');
-          this.metrics.recordReworkCycle();
           if (attemptCycle < maxReworkCycles) {
+            this.metrics.claimRework('verification', attemptCycle + 1);
             attemptCycle++;
             batchAbortedForRework = true;
             break;
@@ -879,8 +892,8 @@ class ExecutionCoordinator {
         this._guardPreFlight(abortController);
         if (checkpointErrors.length > 0) {
           reworkDiagnostics = `Integration checkpoint failed after batch ${bIdx}: ${checkpointErrors.join('; ')}`;
-          this.metrics.recordReworkCycle();
           if (attemptCycle < maxReworkCycles) {
+            this.metrics.claimRework('verification', attemptCycle + 1);
             attemptCycle++;
             batchAbortedForRework = true;
             break;
@@ -903,6 +916,7 @@ class ExecutionCoordinator {
       });
       if (anyTaskFailed) {
         if (attemptCycle < maxReworkCycles) {
+          this.metrics.claimRework('verification', attemptCycle + 1);
           attemptCycle++;
           this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics || 'Task execution failed; scheduling rework cycle', 4, { reworkKind: 'verification' });
           this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queued tasks with failure diagnostics', 4);
@@ -974,11 +988,10 @@ class ExecutionCoordinator {
 
       // Verification rejected -> REWORK_REQUIRED
       reworkDiagnostics = verifyResult.reworkReasons.join('\n');
-      this.metrics.recordReworkCycle();
-      this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics, 5, { reworkKind: 'verification' });
-
       if (attemptCycle < maxReworkCycles) {
+        this.metrics.claimRework('verification', attemptCycle + 1);
         attemptCycle++;
+        this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, reworkDiagnostics, 5, { reworkKind: 'verification' });
         this.lifecycle.transition(PIPELINE_STATES.PLANNED, `Re-entering implementation for rework cycle #${attemptCycle}`, 4);
       } else {
         this.lifecycle.transition(PIPELINE_STATES.FAILED, `Verification failed after ${attemptCycle + 1} attempts: ${reworkDiagnostics}`, 5);

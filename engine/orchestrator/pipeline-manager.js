@@ -17,6 +17,7 @@ const { ProductionRelease } = require('../deployment/production-release');
 
 const RUN_POLICY = ['backend', 'allowMockFallback', 'allowMockVerification', 'maxReworkCycles',
   'allowDeploymentRework', 'tokenBudget', 'costBudgetUsd', 'timeoutMs', 'maxConcurrentPerProvider',
+  'taskRetries', 'wallClockMs', 'executionBudgetVersion',
   'concurrencyLimit', 'skipLlmForArchitecture', 'testCommand', 'requireRequirementCoverage', 'dryRunDeployment',
   'ephemeralSigningKey', 'persistentDeployment', 'executionProfile', 'providerPolicy', 'executionKind'];
 
@@ -48,6 +49,7 @@ class AutonomousOrchestrator {
       const observe = () => {
         const { owner, request } = this.lifecycle.readControl();
         if (owner?.id !== ownerId) throw new Error('Pipeline execution ownership changed; the stale operation is fenced.');
+        this.activeExecutionBudget?.assertRunActive();
         if (request && !this.abortController.signal.aborted) {
           this.abortController.abort(new Error(`PIPELINE_ABORTED: ${request.reason}`));
         }
@@ -63,6 +65,7 @@ class AutonomousOrchestrator {
     } finally {
       clearInterval(monitor);
       this.lifecycle.executionGuard = null;
+      this.activeExecutionBudget = null;
       this.executionInProgress = false;
       if (ownerId) paused = this.lifecycle.settleExecution(ownerId);
     }
@@ -87,6 +90,10 @@ class AutonomousOrchestrator {
     runOptions.costBudgetUsd ??= 10;
     runOptions.timeoutMs ??= 120000;
     runOptions.maxConcurrentPerProvider ??= 2;
+    runOptions.taskRetries ??= 1;
+    runOptions.maxReworkCycles ??= 1;
+    runOptions.wallClockMs ??= 1800000;
+    runOptions.executionBudgetVersion = 1;
     this.lastRunOptions = runOptions;
 
     await this.lifecycle.syncFromAdapter(runOptions.projectId);
@@ -204,6 +211,7 @@ class AutonomousOrchestrator {
       throw new Error('Pending candidate rework exceeds its durable cycle limit or has invalid state.');
     }
     if (counted < pending.cycle) {
+      this.activeExecutionBudget?.claimRework('deployment', pending.cycle);
       if (current.lifecycleState !== PIPELINE_STATES.PACKAGING) {
         this.lifecycle.transition(PIPELINE_STATES.PACKAGING, 'Recovering the durable candidate rework obligation', 6);
       }
@@ -248,6 +256,14 @@ class AutonomousOrchestrator {
       }
       await coordinator.prepareExecution(preflightArch, problemStatement);
       coordinator.contextBuilder.buildPromptContext({ problemStatement });
+      coordinator.metrics.admitRun({
+        taskRetries: runOptions.taskRetries ?? 1,
+        maxReworkCycles: runOptions.maxReworkCycles ?? 1,
+        tokenBudget: runOptions.tokenBudget ?? 500000,
+        costBudgetUsd: runOptions.costBudgetUsd ?? 10,
+        wallClockMs: runOptions.wallClockMs ?? 1800000
+      });
+      this.activeExecutionBudget = coordinator.metrics;
       this.lifecycle.executionGuard?.();
       return { coordinator };
     } catch (error) {
@@ -345,7 +361,8 @@ class AutonomousOrchestrator {
         }
 
         // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
-        const persistedDeploymentRework = this.lifecycle.getState().deploymentReworkCount || 0;
+        const persistedDeploymentRework = Math.max(this.lifecycle.getState().deploymentReworkCount || 0,
+          coordinator.metrics.reworkCount('deployment'));
         const canReworkDeployment = runOptions.allowDeploymentRework !== false && persistedDeploymentRework < maxDeploymentRework;
         relRes = await coordinator.runPackagingDeploymentAndRelease(
           problemStatement,
@@ -356,7 +373,6 @@ class AutonomousOrchestrator {
 
         if (!relRes.success && relRes.needsRework && canReworkDeployment) {
           const cycleNum = persistedDeploymentRework + 1;
-          coordinator.metrics.recordReworkCycle();
           if (Array.isArray(relRes.acceptanceResults)) {
             const results = relRes.acceptanceResults.slice(0, 40).map(({ id, requirementId, status, passed }) => ({
               id: String(id).slice(0, 80), requirementId: String(requirementId).slice(0, 32),
@@ -371,6 +387,7 @@ class AutonomousOrchestrator {
             this._restoreCandidateRework(pending, runOptions);
             continue;
           }
+          coordinator.metrics.claimRework('deployment', cycleNum);
           this.lifecycle.invalidateStaleVerification(`Deployment health check failed (${relRes.reason}); scheduling rework cycle #${cycleNum}`);
           this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, `Deployment unhealthy: ${relRes.reason}`, 6, { reworkKind: 'deployment' });
           this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing implementation after unhealthy deployment diagnostics', 4);
