@@ -14,11 +14,13 @@ const { LifecycleController, PIPELINE_STATES } = require('./lifecycle-controller
 const { ExecutionCoordinator } = require('./execution-coordinator');
 const { DeploymentManager } = require('../deployment/deployment-manager');
 const { ProductionRelease } = require('../deployment/production-release');
+const { assertProductionCapabilities } = require('../planning/production-capability-admission');
+const { RequirementsPlanner } = require('../planning/requirements-planner');
 
 const RUN_POLICY = ['backend', 'allowMockFallback', 'allowMockVerification', 'maxReworkCycles',
   'allowDeploymentRework', 'tokenBudget', 'costBudgetUsd', 'timeoutMs', 'maxConcurrentPerProvider',
   'taskRetries', 'wallClockMs', 'executionBudgetVersion',
-  'concurrencyLimit', 'skipLlmForArchitecture', 'testCommand', 'requireRequirementCoverage', 'dryRunDeployment',
+  'concurrencyLimit', 'skipLlmForArchitecture', 'testCommand', 'requireRequirementCoverage', 'traceabilityContractPath', 'dryRunDeployment',
   'ephemeralSigningKey', 'persistentDeployment', 'executionProfile', 'providerPolicy', 'executionKind'];
 
 class AutonomousOrchestrator {
@@ -49,7 +51,9 @@ class AutonomousOrchestrator {
       const observe = () => {
         const { owner, request } = this.lifecycle.readControl();
         if (owner?.id !== ownerId) throw new Error('Pipeline execution ownership changed; the stale operation is fenced.');
-        this.activeExecutionBudget?.assertRunActive();
+        // This watchdog must not block worker heartbeats on witness I/O. Fresh
+        // authority checks remain mandatory at every attempt/reservation/commit.
+        this.activeExecutionBudget?.assertRunDeadline();
         if (request && !this.abortController.signal.aborted) {
           this.abortController.abort(new Error(`PIPELINE_ABORTED: ${request.reason}`));
         }
@@ -238,8 +242,16 @@ class AutonomousOrchestrator {
     try {
       const target = DeploymentManager.validateTargetCapability(runOptions.deploymentTarget);
       if (!target.valid) throw new Error(target.reason);
+      const isFixture = runOptions.trustedFixture ?? (typeof runOptions.executorFn === 'function');
+      let productionRelease = null;
+      if (!isFixture && runOptions.backend !== 'mock' && runOptions.deploymentTarget === 'production') {
+        const blockers = RequirementsPlanner.productionProfileBlockers(state.problemStatement);
+        if (blockers.length) throw new Error(`node-http-single-host-v1 does not support: ${blockers.join('; ')}. No provider request was sent.`);
+        productionRelease = new ProductionRelease(this.projectDir);
+        assertProductionCapabilities({ contract: productionRelease.contract, problemStatement: state.problemStatement });
+      }
       coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, {
-        ...runOptions, projectId: state.projectId
+        ...runOptions, projectId: state.projectId, productionRelease
       });
       if (runOptions.executionKind && runOptions.executionKind !== this._executionKind(coordinator, runOptions)) {
         throw new Error('The original execution kind is required to resume this run.');
@@ -249,7 +261,8 @@ class AutonomousOrchestrator {
       const preflightArch = coordinator.archPlanner.planArchitecture({
         problemStatement,
         proposedStack: runOptions.proposedStack || state.selectedStack || state.proposedStack,
-        deploymentTarget: runOptions.deploymentTarget
+        deploymentTarget: runOptions.deploymentTarget,
+        productionContract: productionRelease?.contract
       });
       if (!coordinator.isFixture && !preflightArch.supportedByIsolatedProfile) {
         throw new Error(`Unsupported isolated stack "${preflightArch.selectedStack}". The current runtime supports Node.js.`);
@@ -361,6 +374,13 @@ class AutonomousOrchestrator {
         }
 
         // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
+        if (!this.lifecycle.isVerificationFresh(
+          coordinator.isFixture || Boolean(runOptions.allowMockVerification && runOptions.backend === 'mock'),
+          coordinator.isFixture ? null : process.env.ASEF_RUNNER_IMAGE
+        )) {
+          this.lifecycle.invalidateStaleVerification('Stage 5 verification or acceptance authority is no longer current before packaging.');
+          throw new Error('Current Stage 5 verification and required acceptance evidence must be restored before packaging.');
+        }
         const persistedDeploymentRework = Math.max(this.lifecycle.getState().deploymentReworkCount || 0,
           coordinator.metrics.reworkCount('deployment'));
         const canReworkDeployment = runOptions.allowDeploymentRework !== false && persistedDeploymentRework < maxDeploymentRework;

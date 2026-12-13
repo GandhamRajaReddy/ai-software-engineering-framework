@@ -240,8 +240,10 @@ function getValidEvidence(projectDir, evidenceType, options = {}) {
   const currentSourceHash = computeSourceTreeHash(projectDir);
 
   const matching = registry.records
-    .filter(r => r.type === evidenceType)
-    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    .map((record, index) => ({ record, index }))
+    .filter(({ record }) => record.type === evidenceType)
+    .sort((a, b) => new Date(b.record.timestamp).getTime() - new Date(a.record.timestamp).getTime() || b.index - a.index)
+    .map(({ record }) => record);
 
   if (matching.length === 0) {
     return {

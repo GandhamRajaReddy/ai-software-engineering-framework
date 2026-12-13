@@ -36,7 +36,9 @@ class MetricsCollector {
     if (!Number.isSafeInteger(this.tokenBudget) || this.tokenBudget < 0 ||
         !Number.isFinite(this.costBudgetUsd) || this.costBudgetUsd < 0) throw new Error('Invalid token or cost budget.');
     this.lock = new FileLock(this.metricsFile + '.lock');
-    this.executionBudget = new ExecutionBudgetStore(this.projectDir);
+    this.executionBudget = new ExecutionBudgetStore(this.projectDir, {
+      budgetCheckpoint: options.budgetCheckpoint, requireBudgetCheckpoint: options.requireBudgetCheckpoint
+    });
     this.data = this.lock.withLock(() => {
       const data = this._loadOrInit();
       this.executionBudget.transact(state => { state.metrics ||= data; });
@@ -336,6 +338,7 @@ class MetricsCollector {
 
   admitRun(policy) { return this.executionBudget.admitRun(policy); }
   assertRunActive() { return this.executionBudget.assertRunActive(); }
+  assertRunDeadline() { return this.executionBudget.assertRunDeadline(); }
   claimRework(kind, cycle) {
     return this.lock.withLock(() => {
       const result = this.executionBudget.claimRework(kind, cycle);
@@ -352,8 +355,8 @@ class MetricsCollector {
       epoch ?? `${authority.rework.deployment}:${authority.rework.verification}`,
       authority.run.policy.taskRetries + 1);
   }
-  static readAuthority(projectDir) {
-    const data = new ExecutionBudgetStore(projectDir, { mustExist: true }).read().metrics;
+  static readAuthority(projectDir, options = {}) {
+    const data = new ExecutionBudgetStore(projectDir, { ...options, mustExist: true }).read().metrics;
     if (!data) throw new Error('Execution budget metrics authority is missing.');
     return MetricsCollector.prototype._validatePersisted(data);
   }

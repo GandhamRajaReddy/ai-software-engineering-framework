@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "workspace": "/srv/asef/greeting/product",
+  "controllerDir": "/var/lib/asef/greeting/release",
+  "mode": "observe",
+  "expectActive": true
+}

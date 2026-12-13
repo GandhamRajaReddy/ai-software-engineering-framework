@@ -1,0 +1,11 @@
+[Unit]
+Description=Check ASEF approved release after boot and every minute (%i)
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=asef-release@%i.service
+
+[Install]
+WantedBy=timers.target

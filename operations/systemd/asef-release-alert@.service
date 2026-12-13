@@ -1,0 +1,12 @@
+[Unit]
+Description=Record ASEF release supervision failure (%i)
+
+[Service]
+Type=oneshot
+User=asef
+Group=asef
+ExecStart=/usr/bin/logger --priority daemon.err --tag asef-release-alert -- ASEF release %i needs operator attention; inspect asef-release@%i.service
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

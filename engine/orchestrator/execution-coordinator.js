@@ -45,6 +45,8 @@ const { ProductionRelease } = require('../deployment/production-release');
 const { DeploymentManager } = require('../deployment/deployment-manager');
 const { ExecutionLogger, redactSensitive } = require('../observability/execution-logger');
 const { MetricsCollector } = require('../observability/metrics-collector');
+const { assertProductionCapabilities } = require('../planning/production-capability-admission');
+const { loadTraceabilityContract } = require('../verification/requirement-traceability');
 
 class ExecutionCoordinator {
   constructor(projectDir, lifecycleController, options = {}) {
@@ -53,6 +55,7 @@ class ExecutionCoordinator {
     this.options = options;
     this.isFixture = options.trustedFixture ?? (typeof options.executorFn === 'function');
     this.executeCommand = this.isFixture ? executeInSandbox : null;
+    this.productionRelease = options.productionRelease || null;
 
     this.taskRepo = new TaskRepository(this.projectDir, { adapter: this.lifecycle.adapter });
     this.agentRegistry = new AgentRegistry();
@@ -82,7 +85,8 @@ class ExecutionCoordinator {
     });
     this.archPlanner = new ArchitecturePlanner({
       templateRegistry: this.templateRegistry,
-      agentRegistry: this.agentRegistry
+      agentRegistry: this.agentRegistry,
+      productionContract: this.productionRelease?.contract
     });
     this.dagPlanner = new TaskDagPlanner({
       agentRegistry: this.agentRegistry
@@ -91,13 +95,17 @@ class ExecutionCoordinator {
       verifierAgentId: 'test_lead',
       agentRegistry: this.agentRegistry,
       executeCommand: (command, settings) => this.executeCommand(command, settings),
+      runnerImage: process.env.ASEF_RUNNER_IMAGE,
       runnerIdentity: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE
     });
     this.deploymentManager = new DeploymentManager(this.projectDir, { localOnly: this.isFixture });
     this.logger = new ExecutionLogger(this.projectDir);
     this.metrics = new MetricsCollector(this.projectDir, {
       tokenBudget: options.tokenBudget ?? 500000,
-      costBudgetUsd: options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0
+      costBudgetUsd: options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0,
+      budgetCheckpoint: options.budgetCheckpoint,
+      requireBudgetCheckpoint: !this.isFixture && (options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm') !== 'mock' &&
+        options.deploymentTarget === 'production'
     });
 
     this.providerManager = new ProviderExecutionManager({
@@ -133,16 +141,32 @@ class ExecutionCoordinator {
     if (backend !== 'mock' && this.options.deploymentTarget === 'production') {
       const requested = RequirementsPlanner.productionProfileBlockers(problemStatement);
       if (requested.length) throw new Error(`node-http-single-host-v1 does not support: ${requested.join('; ')}. No provider request was sent.`);
-      this.productionRelease = new ProductionRelease(this.projectDir);
+      this.productionRelease ||= new ProductionRelease(this.projectDir);
+      this.capabilityAdmission = assertProductionCapabilities({ contract: this.productionRelease.contract, problemStatement });
       if (this.productionRelease.contract.projectId !== this.options.projectId) {
         throw new Error('The production contract belongs to a different project.');
       }
       const unsupported = RequirementsPlanner.productionProfileBlockers('', this.productionRelease.contract.requirements);
       if (unsupported.length) throw new Error(`The operator contract exceeds node-http-single-host-v1: ${unsupported.join('; ')}. No provider request was sent.`);
       this.contextBuilder.productionContract = this.productionRelease.contract;
+      this.archPlanner.productionContract = this.productionRelease.contract;
     }
     const runnerImage = process.env.ASEF_RUNNER_IMAGE;
+    this.executionProfile = {
+      runnerImage,
+      productionContractDigest: this.productionRelease?.contractDigest || null,
+      capabilityDeclarationDigest: this.capabilityAdmission?.declarationDigest || null,
+      traceabilityContractDigest: this.options.traceabilityContractPath
+        ? loadTraceabilityContract(this.projectDir, this.options.traceabilityContractPath).contractDigest : null,
+      budgetCheckpointPolicy: this.metrics.executionBudget?.checkpoint?.policy || null
+    };
+    if (this.options.executionProfile &&
+        JSON.stringify(this.options.executionProfile) !== JSON.stringify(this.executionProfile)) {
+      throw new Error('The pinned execution profile or operator contract changed since run admission.');
+    }
     this.executeCommand = createIsolatedTestRunner(runnerImage);
+    this.independentVerifier.executeCommand = this.executeCommand;
+    this.independentVerifier.runnerImage = runnerImage;
     if (backend === 'direct-llm' && typeof this.options.executorFn !== 'function') {
       const configured = this.options.providerPolicy;
       const provider = configured?.provider || process.env.ASEF_LLM_PROVIDER;
@@ -171,14 +195,6 @@ class ExecutionCoordinator {
     }
     if (this.productionRelease) {
       await this.productionRelease.locked(() => this.productionRelease.readState());
-    }
-    this.executionProfile = {
-      runnerImage,
-      productionContractDigest: this.productionRelease?.contractDigest || null
-    };
-    if (this.options.executionProfile &&
-        JSON.stringify(this.options.executionProfile) !== JSON.stringify(this.executionProfile)) {
-      throw new Error('The pinned execution profile or operator contract changed since run admission.');
     }
     this.metrics.recoverInvocations();
     this._guardPreFlight();
@@ -250,7 +266,8 @@ class ExecutionCoordinator {
   /**
    * Executes a single agent invocation with full telemetry, trace logging, and circuit breaking
    */
-  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [], abortController = null, leaseGuard = null }) {
+  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [],
+    abortController = null, leaseGuard = null, dispatchLeaseGuard = null }) {
     const guard = () => {
       this._guardPreFlight(abortController);
       leaseGuard?.();
@@ -309,8 +326,18 @@ class ExecutionCoordinator {
       }
       const onDispatch = () => {
         guard();
+        if (leaseGuard && typeof dispatchLeaseGuard !== 'function') {
+          throw new Error('Leased provider execution requires a separate local dispatch lease guard.');
+        }
         if (!task) this.metrics.claimStageAttempt(`${stage?.index ?? 'unknown'}:${agentId || stage?.agent || 'unknown'}`);
         if (reservation) this.metrics.markDispatched(reservation);
+        // Witness CAS can block past a deadline/lease while timer callbacks are
+        // unable to run. Recheck locally after all durable writes; the ordinary
+        // guard performs remote reads and must not reopen that waiting window.
+        this.lifecycle.executionGuard?.();
+        dispatchLeaseGuard?.();
+        abortController?.signal?.throwIfAborted();
+        this.metrics.assertRunDeadline();
       };
       guard();
       if (typeof this.options.executorFn === 'function') {
@@ -791,7 +818,8 @@ class ExecutionCoordinator {
               agentId: tk.assignedAgent,
               promptContext,
               abortController: runCtx.abortSignal ? { signal: runCtx.abortSignal } : abortController,
-              leaseGuard: runCtx.leaseGuard
+              leaseGuard: runCtx.leaseGuard,
+              dispatchLeaseGuard: leaseCtx?.assertLeaseOwned
             });
 
             const completeness = AntiHallucinationEnforcer.verifyOutputCompleteness(res.content || '');
@@ -952,6 +980,7 @@ class ExecutionCoordinator {
         testCommand: options.testCommand || null,
         strictMode: strictVerification,
         requireRequirementCoverage: Boolean(options.requireRequirementCoverage),
+        traceabilityContractPath: options.traceabilityContractPath || null,
         allowMock,
         isMock: this.isFixture || generatedAnyMock,
         loadedSkills: architecturePlan.recommendedSkills,
@@ -1206,7 +1235,7 @@ class ExecutionCoordinator {
       fs.writeFileSync(manifestPath, manifestBody, 'utf8');
     }
 
-    const releaseGate = evaluateReleasePolicy(this.projectDir);
+    const releaseGate = evaluateReleasePolicy(this.projectDir, { traceabilityContractPath: options.traceabilityContractPath });
 
     this.lifecycle.markStageCompleted(7, ['07_release_manifest.md']);
     this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Trusted fixture lifecycle completed', 7);

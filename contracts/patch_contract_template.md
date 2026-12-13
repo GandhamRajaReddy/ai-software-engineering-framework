@@ -42,6 +42,11 @@
 ## Recorded patch contracts
 
 - Durable execution limits and crash ordering: [Execution budget qualification](../lifecycle/EXECUTION_BUDGET_QUALIFICATION.md).
-- Provider dispatch admission, absolute deadlines and installed qualification protocol v2: [Live-model qualification](../lifecycle/LIVE_MODEL_QUALIFICATION.md) and the current [verification report](../05_verification_report.md).
+- Provider dispatch admission, absolute deadlines and installed qualification protocol v3: [Live-model qualification](../lifecycle/LIVE_MODEL_QUALIFICATION.md) and the current [verification report](../05_verification_report.md).
 - Renewable worker ownership and atomic publication: [Worker lease patch contract](renewable_worker_leases.md).
 - Healthy release selection, release-lock loss and qualification state: [Release recovery qualification](../lifecycle/RELEASE_RECOVERY_QUALIFICATION.md).
+- Structured production capability admission and operator declaration pins: [Production capability admission](../lifecycle/PRODUCTION_CAPABILITY_ADMISSION.md).
+- Executable requirement/case/test traceability with external controller receipts: [Traceability patch contract](executable_requirement_traceability.md).
+
+- Independent whole-authority rollback detection: [External checkpoint](../lifecycle/EXTERNAL_BUDGET_CHECKPOINT.md).
+- Explicit operator-managed observation, approved recovery and restoration: [Operations supervision](../lifecycle/OPERATIONS_SUPERVISION.md).

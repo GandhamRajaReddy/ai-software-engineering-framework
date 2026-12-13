@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { FileLock, atomicWriteFileSync } = require('./persistence-adapter');
+const { configuredCheckpoint } = require('./execution-budget-checkpoint');
+const { canonical, error: checkpointError } = require('./checkpoint-protocol');
 
 function syncDirectory(directory) {
   // Windows does not support opening directories through this fs API.
@@ -24,13 +26,14 @@ function emptyState() {
 }
 
 class ExecutionBudgetStore {
-  constructor(projectDir, { mustExist = false } = {}) {
+  constructor(projectDir, options = {}) {
     this.directory = path.join(path.resolve(projectDir), '.asef');
     this.journalFile = path.join(this.directory, 'execution-budget.jsonl');
     this.keyFile = path.join(this.directory, 'execution-budget.key');
     this.anchorFile = path.join(this.directory, 'execution-budget-anchor.json');
     this.lock = new FileLock(this.journalFile + '.lock');
-    this.mustExist = mustExist;
+    this.mustExist = options.mustExist === true;
+    this.checkpoint = configuredCheckpoint(path.resolve(projectDir), options);
   }
 
   _initialize() {
@@ -45,15 +48,24 @@ class ExecutionBudgetStore {
     if (fs.existsSync(events) && /"executionBudgetVersion"\s*:\s*1/.test(fs.readFileSync(events, 'utf8'))) {
       throw new Error('The admitted run is missing its execution budget authority. Restore it before resuming.');
     }
+    // A provisioned controller may initialize exactly once. Losing every local
+    // file never permits replacing an authority already bound at the witness.
+    const checkpointHead = this.checkpoint?.lookup();
+    if (checkpointHead && checkpointHead.generation !== -1) {
+      throw checkpointError('ROLLBACK', 'Checkpoint is ahead of missing local authority; restore the current complete history.');
+    }
     fs.mkdirSync(this.directory, { recursive: true });
     const key = crypto.randomBytes(32);
     const fd = fs.openSync(this.keyFile, 'wx', 0o600);
     try { fs.writeFileSync(fd, key); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     syncDirectory(this.directory);
-    this._append(emptyState(), { sequence: -1, hash: null, key });
+    const state = emptyState();
+    if (this.checkpoint) state.checkpoint = this.checkpoint.policy;
+    this._append(state, { sequence: -1, hash: null, key, checkpointHead });
   }
 
   _append(state, previous) {
+    if (this.checkpoint) this.checkpoint.assertPolicy(state.checkpoint);
     const body = { version: 1, sequence: previous.sequence + 1, previousHash: previous.hash,
       timestamp: new Date().toISOString(), state };
     const hash = crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex');
@@ -75,6 +87,13 @@ class ExecutionBudgetStore {
     const anchor = { version: 1, sequence: record.sequence, hash };
     atomicWriteFileSync(this.anchorFile, JSON.stringify({ ...anchor, hmac: signature(anchor, previous.key) }));
     syncDirectory(this.directory);
+    // A local commit alone may not authorize execution. The independent CAS is
+    // durable before this API returns; response loss leaves a recoverable charge.
+    if (this.checkpoint) this.checkpoint.compareAndSet(previous.checkpointHead, {
+      authorityId: crypto.createHash('sha256').update(previous.key).digest('hex'),
+      generation: record.sequence, historyHash: record.hash
+    });
+    this.admittedDeadlineAtMs = state.run?.deadlineAtMs ?? null;
     return record;
   }
 
@@ -97,6 +116,7 @@ class ExecutionBudgetStore {
     complete.pop();
     let previous = null;
     let anchorFound = false;
+    const records = [];
     for (let i = 0; i < complete.length; i++) {
       let record;
       try { record = JSON.parse(complete[i]); } catch { throw new Error('Execution budget journal is corrupt.'); }
@@ -108,15 +128,46 @@ class ExecutionBudgetStore {
       }
       if (i === anchor.sequence && hash === anchor.hash) anchorFound = true;
       previous = record;
+      records.push(record);
     }
     if (!previous || !anchorFound) throw new Error('Execution budget authority is missing committed records; restore the journal.');
+    // A restored old anchor alone does not establish that a trailing fragment
+    // was unacknowledged: check the independent witness before discarding it.
+    const checkpointHead = this._verifyCheckpoint(records, key);
     if (lastNewline + 1 !== raw.length) {
       // Only an unacknowledged trailing append may be discarded, after validating
       // the committed anchor. No provider dispatch can precede its durable claim.
       const fd = fs.openSync(this.journalFile, 'r+');
       try { fs.ftruncateSync(fd, lastNewline + 1); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     }
-    return { state: previous.state, sequence: previous.sequence, hash: previous.hash, key };
+    this.admittedDeadlineAtMs = previous.state.run?.deadlineAtMs ?? null;
+    return { state: previous.state, sequence: previous.sequence, hash: previous.hash, key, checkpointHead };
+  }
+
+  _verifyCheckpoint(records, key) {
+    const pinned = records[0].state.checkpoint;
+    if (pinned && !this.checkpoint) throw checkpointError('CONFIG', 'Pinned checkpoint configuration is missing; downgrade is forbidden.');
+    if (!pinned && this.checkpoint) throw checkpointError('MIGRATION', 'Existing local authority has no checkpoint binding; an explicit reviewed migration is required.');
+    if (!this.checkpoint) return undefined;
+    this.checkpoint.assertPolicy(pinned);
+    if (records.some(record => canonical(record.state.checkpoint) !== canonical(pinned) ||
+        (record.state.run && canonical(record.state.run.checkpointPolicy) !== canonical(pinned)))) {
+      throw checkpointError('BINDING', 'Checkpoint policy changed within the admitted authority history.');
+    }
+    const authorityId = crypto.createHash('sha256').update(key).digest('hex');
+    let head = this.checkpoint.lookup(); // New nonce and signed response on every read/admission.
+    if (head.authorityId !== null && head.authorityId !== authorityId) {
+      throw checkpointError('BINDING', 'Checkpoint belongs to another authority key; old key restoration cannot reset it.');
+    }
+    if (head.generation >= records.length || (head.generation >= 0 && records[head.generation].hash !== head.historyHash)) {
+      throw checkpointError('ROLLBACK', 'Checkpoint is ahead of or diverges from local history; dispatch and resume are blocked.');
+    }
+    // Only an authenticated forward local tail can complete an interrupted
+    // publication. Never copy an older witness head over current local state.
+    for (let i = head.generation + 1; i < records.length; i++) {
+      head = this.checkpoint.compareAndSet(head, { authorityId, generation: i, historyHash: records[i].hash });
+    }
+    return head;
   }
 
   read() {
@@ -150,7 +201,8 @@ class ExecutionBudgetStore {
         const startedAtMs = Date.now();
         const deadlineAtMs = startedAtMs + pinned.wallClockMs;
         if (!Number.isSafeInteger(deadlineAtMs)) throw new Error('Invalid execution wall-clock limit.');
-        state.run = { policy: pinned, startedAtMs, deadlineAtMs };
+        state.run = { policy: pinned, startedAtMs, deadlineAtMs,
+          ...(state.checkpoint ? { checkpointPolicy: state.checkpoint } : {}) };
       }
       return state.run;
     });
@@ -158,6 +210,14 @@ class ExecutionBudgetStore {
 
   assertRunActive(state = this.read()) {
     if (state.run && Date.now() >= state.run.deadlineAtMs) {
+      throw new Error('WALL_CLOCK_EXCEEDED: The original execution deadline expired; resume cannot extend it.');
+    }
+  }
+
+  // Watchdog-only: this cached immutable deadline cannot grant an allowance or
+  // replace fresh checkpoint admission. It avoids network I/O on timer ticks.
+  assertRunDeadline() {
+    if (this.admittedDeadlineAtMs != null && Date.now() >= this.admittedDeadlineAtMs) {
       throw new Error('WALL_CLOCK_EXCEEDED: The original execution deadline expired; resume cannot extend it.');
     }
   }

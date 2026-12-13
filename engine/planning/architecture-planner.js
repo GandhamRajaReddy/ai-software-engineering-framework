@@ -6,15 +6,19 @@
 
 const { evaluateStack, PRESET_STACKS } = require('../../cli/stack-evaluator');
 const { RequirementsPlanner } = require('./requirements-planner');
+const { assessProductionCapabilities } = require('./production-capability-admission');
 
 class ArchitecturePlanner {
   constructor(options = {}) {
     this.templateRegistry = options.templateRegistry || null;
     this.agentRegistry = options.agentRegistry || null;
+    this.productionContract = options.productionContract || null;
   }
 
-  planArchitecture({ problemStatement = '', proposedStack = null, deploymentTarget = 'staging' } = {}) {
-    const profile = RequirementsPlanner.analyzeProblemProfile(problemStatement, proposedStack);
+  planArchitecture({ problemStatement = '', proposedStack = null, deploymentTarget = 'staging', productionContract = this.productionContract } = {}) {
+    const profile = RequirementsPlanner.analyzeProblemProfile(problemStatement, proposedStack, { productionContract });
+    const productionCapabilityAdmission = deploymentTarget === 'production'
+      ? profile.productionCapabilityAdmission || assessProductionCapabilities({ problemStatement, contract: productionContract }) : null;
     const text = (problemStatement || '').toLowerCase();
     const langConstraint = profile.hardConstraints && profile.hardConstraints.languageConstraint;
 
@@ -73,6 +77,7 @@ class ArchitecturePlanner {
       proposedStack: defaultProposal,
       selectedStack,
       productionProfile,
+      productionCapabilityAdmission,
       supportedByIsolatedProfile,
       evaluation: executionEvaluation,
       blueprint,

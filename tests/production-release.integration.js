@@ -1,3 +1,5 @@
+const { HTTP_ONLY, fixtureCapabilityDeclaration } = require('./helpers/http-capability-fixture');
+const { witness } = require('./helpers/checkpoint-witness-fixture');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -39,7 +41,7 @@ test('installed production CLI authenticates operators and recovers immutable re
     { id: 'REQ-002', description: 'Anonymous requests cannot access the administration endpoint.' },
     { id: 'REQ-003', description: 'The product provides its published public HTTP response.' }
   ];
-  fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify({
+  const contract = {
     profile: 'node-http-single-host-v1', workspace: work, projectId: 'fixture', environment: 'test-production',
     port, baseImage: image, files: ['server.js', 'version.txt'],
     operators: { alice: { role: 'release-director', publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }) } },
@@ -50,7 +52,12 @@ test('installed production CLI authenticates operators and recovers immutable re
       { id: 'AC-AUTH', requirementId: 'REQ-002', path: '/admin', method: 'GET', status: 401, expectedBody: 'unauthorized' },
       { id: 'AC-PUBLIC', requirementId: 'REQ-003', path: '/', method: 'GET', status: 200, expectedBody: 'product' }
     ]
-  }));
+  };
+  contract.capabilityDeclaration = fixtureCapabilityDeclaration({ contract, problemStatement: 'Build a stateless Node HTTP product with a public response and a denied administration endpoint.',
+    reviewedBy: 'alice', capabilities: HTTP_ONLY, requirementCapabilities: {
+      'REQ-001': ['http-request-response'], 'REQ-002': ['http-request-response'], 'REQ-003': ['http-request-response']
+    } });
+  fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify(contract));
   const evidenceKey = crypto.randomBytes(32).toString('hex');
   fs.writeFileSync(path.join(root, 'approval.key'), crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
   fs.writeFileSync(path.join(root, 'evidence.key'), evidenceKey, { mode: 0o600 });
@@ -120,6 +127,17 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal(active.artifactDigest, artifact);
   assert.equal(verifyEnvelope(active, evidenceKey), true);
   assert.equal(verifyEnvelope({ ...active, url: url + '/modified' }, evidenceKey), false);
+
+  const supervisorConfig = path.join(operatorDir, 'operations.json');
+  fs.writeFileSync(supervisorConfig, JSON.stringify({ schemaVersion: 1, workspace: work, controllerDir: root,
+    mode: 'recover-approved', expectActive: true }), { mode: 0o600 });
+  const supervise = (args = []) => run(process.execPath, [cli, 'supervise', '--config', supervisorConfig, ...args], { timeout: 70000 });
+  assert.equal(JSON.parse((await supervise(['--check-only'])).stdout).status, 'HEALTHY');
+  await controller.removeContainer(controller.gateway);
+  const supervision = JSON.parse((await supervise()).stdout);
+  assert.equal(supervision.status, 'HEALTHY');
+  assert.equal(supervision.recoveryAttempted, true);
+  assert.equal(supervision.artifactDigest, artifact);
 
   writeCandidate({ permitsAnonymous: true, version: 'two' });
   assert.equal((await fetch(url)).headers.get('x-version'), 'one');
@@ -218,6 +236,11 @@ test('installed production CLI authenticates operators and recovers immutable re
   await assert.rejects(command('status'), /No healthy approved release/);
 
   await command('stop');
+  await assert.rejects(supervise(), error => {
+    assert.equal(JSON.parse(error.stdout).status, 'UNAVAILABLE');
+    return true;
+  });
+  assert.equal(controller.readState().active, null, 'Supervision cannot restart an explicitly stopped release');
   await assert.rejects(fetch(url));
   assert.equal(controller.readState().active, null);
 });
@@ -281,7 +304,8 @@ test('the installed CLI carries a problem contract through generation and promot
     { id: 'AC-ECHO-JSON', requirementId: 'REQ-003', path: '/echo', method: 'POST', status: 200,
       body: { greeting: 'hola' }, expectedBody: '{"greeting":"hola"}' }
   ];
-  fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify({
+  const problemStatement = 'Build a stateless Node.js greeting API without a database. Echo the exact POST body on /echo.';
+  const contract = {
     profile: 'node-http-single-host-v1', workspace: work, projectId, environment: 'test-factory',
     port, baseImage: process.env.ASEF_RUNNER_IMAGE, files: ['server.js'],
     operators: { alice: { role: 'release-director', publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }) } },
@@ -291,7 +315,12 @@ test('the installed CLI carries a problem contract through generation and promot
       { id: 'REQ-003', description: 'POST /echo returns the exact request body.' }
     ],
     cases
-  }));
+  };
+  contract.capabilityDeclaration = fixtureCapabilityDeclaration({ contract, problemStatement, reviewedBy: 'alice',
+    capabilities: HTTP_ONLY, requirementCapabilities: {
+      'REQ-001': ['http-request-response'], 'REQ-002': ['http-request-response'], 'REQ-003': ['http-request-response']
+    } });
+  fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify(contract));
   for (const name of ['approval.key', 'evidence.key']) {
     fs.writeFileSync(path.join(root, name), crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
   }
@@ -362,15 +391,16 @@ test('the installed CLI carries a problem contract through generation and promot
     };
   `);
   const cli = process.env.ASEF_INSTALLED_CLI || path.resolve(__dirname, '../bin/asef.js');
+  const checkpoint = await witness(t, { moduleRoot: path.resolve(path.dirname(fs.realpathSync(cli)), '..') });
   const command = (args, withFixture = false) => run(process.execPath,
     [...(withFixture ? ['--require', providerFixture] : []), cli, ...args, '--dir', work], {
-      env: { ...process.env, ASEF_RELEASE_DIR: root, OPENAI_API_KEY: 'fixture-only',
+      env: { ...process.env, ASEF_RELEASE_DIR: root, ASEF_BUDGET_CHECKPOINT_CONFIG: checkpoint.configFile, OPENAI_API_KEY: 'fixture-only',
         ASEF_LLM_PROVIDER: 'openai', ASEF_LLM_MODEL: 'fixture-model',
         ASEF_LLM_PRICING: JSON.stringify({ version: 'fixture-v1', provider: 'openai', model: 'fixture-model',
           inputUsdPerMillion: 1, outputUsdPerMillion: 2 }) }, timeout: 110000
     });
   const first = await command(['create', '--target', 'production', '--problem',
-    'Build a stateless Node.js greeting API without a database. Echo the exact POST body on /echo.'], true);
+    problemStatement], true);
   assert.match(first.stdout, /APPROVAL_REQUIRED/);
   const state = controller.readState();
   assert.equal(state.active, null);
@@ -429,7 +459,7 @@ test('the installed CLI carries a problem contract through generation and promot
     } },
     budgets: { tokenBudget: 500000, costBudgetUsd: 10 }
   }, { controller, registry, events: new EventStore(work), requestOnce,
-    readMetrics: () => MetricsCollector.readAuthority(work) }, { collect: true });
+    readMetrics: () => MetricsCollector.readAuthority(work, { budgetCheckpoint: checkpoint.configFile, requireBudgetCheckpoint: true }) }, { collect: true });
   assert.equal(observed.valid, true, JSON.stringify(observed.issues));
   assert.equal(observed.acceptance.artifactDigest, active.artifactDigest);
   assert.equal(observed.active.artifactDigest, active.artifactDigest);

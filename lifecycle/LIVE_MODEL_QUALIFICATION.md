@@ -18,15 +18,17 @@ The natural-language problem and acceptance contract are both inputs. ASEF does 
 2. Keep operator private signing keys on the signing machine. The qualification command does not need them and never generates or copies them.
 3. Install Node 22 or newer, npm, Docker and `flock` on the Linux controller. Pull the trusted runner and runtime images by digest before running the trial. The controller needs access to that local Docker daemon.
 4. Configure only the chosen provider's credential in the controller environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`. Use the provider's exact response model identifier, not a moving alias that resolves to an unapproved model. Never put credentials in the config or problem statement.
-5. Prepare a local npm archive of the reviewed ASEF revision. For a checkout, `npm pack --pack-destination /secure/asef-artifacts` creates the archive. Compute its SHA-256 with `sha256sum /secure/asef-artifacts/<archive>.tgz` and retain the build/review record. A `sourceCommit` in the trial config is an operator assertion; the archive digest is the artifact the command actually verifies.
+5. Review the exact problem and requirement capabilities using [structured admission](PRODUCTION_CAPABILITY_ADMISSION.md). The release contract must contain a complete `capabilityDeclaration`; its problem statement must equal the trial text exactly.
+6. Provision a fresh controller ID at an independently retained HTTPS witness using [the checkpoint runbook](EXTERNAL_BUDGET_CHECKPOINT.md). Keep the client configuration, token and optional CA outside the product and release-controller directories. The initial head must be unused; a fresh trial never resets an existing identity.
+7. Prepare a local npm archive of the reviewed ASEF revision. For a checkout, `npm pack --pack-destination /secure/asef-artifacts` creates the archive. Compute its SHA-256 with `sha256sum /secure/asef-artifacts/<archive>.tgz` and retain the build/review record. A `sourceCommit` in the trial config is an operator assertion; the archive digest is the artifact the command actually verifies.
 
-The installer runs offline with lifecycle scripts disabled and without provider credentials. The trial subprocess receives the selected credential, pinned model/rate card, controller directory and image configuration. It excludes unrelated provider credentials, Node preload hooks and mock/fault-injection settings. `NODE_OPTIONS` and `NODE_PATH` in the invoking environment are rejected rather than silently qualifying injected code. Remove global `ASEF_EVENT_HMAC_KEY` and `ASEF_EVIDENCE_HMAC_KEY` overrides for this isolated trial so the child and collector use the same trial-owned evidence configuration. The private controller evidence key still authenticates release and qualification records.
+The installer runs offline with lifecycle scripts disabled and without provider credentials. The trial subprocess receives the selected credential, pinned model/rate card, controller directory, image configuration and external checkpoint configuration path. The npm installer receives neither the provider credential nor the checkpoint configuration path. It excludes unrelated provider credentials, Node preload hooks and mock/fault-injection settings. `NODE_OPTIONS` and `NODE_PATH` in the invoking environment are rejected rather than silently qualifying injected code. Remove global `ASEF_EVENT_HMAC_KEY` and `ASEF_EVIDENCE_HMAC_KEY` overrides for this isolated trial so the child and collector use the same trial-owned evidence configuration. The private controller evidence key still authenticates release and qualification records.
 
-The installed archive must declare ASEF qualification protocol version 2. This version requires durable execution budgets and attempt limits. Older archives are rejected before the model credential is passed to their CLI; a matching package name or version number alone is insufficient. The qualification command passes a task retry limit (default 1) and the remaining trial wall-clock allowance to the installed CLI. Its persisted deadline includes downtime and approval waits and cannot be extended by restarting the controller.
+The installed archive must declare ASEF qualification protocol version 3. This version requires durable execution budgets, attempt limits, structured production capability admission and an independently checkpointed budget authority. Older archives are rejected before the model credential is passed to their CLI; a matching package name or version number alone is insufficient. The qualification command passes a task retry limit (default 1) and the remaining trial wall-clock allowance to the installed CLI. Its persisted deadline includes downtime and approval waits and cannot be extended by restarting the controller.
 
 ## Trial configuration
 
-Keep the JSON config outside the product workspace. Use distinct absolute paths for product, controller and qualification output. The output directory must be fresh for a new trial. Replace all placeholders and `null` rates below before using it; invalid configuration fails before a provider request.
+Keep the JSON config outside the product workspace. Use distinct absolute paths for product, controller and qualification output. The output directory and independently provisioned checkpoint controller ID must be fresh for a new trial. The qualification report pins the checkpoint policy and configuration-file SHA-256; changing either invalidates collection. Token bytes are never recorded in that report. Replace all placeholders and `null` rates below before using it; invalid configuration fails before a provider request.
 
 ```json
 {
@@ -36,6 +38,7 @@ Keep the JSON config outside the product workspace. Use distinct absolute paths 
   "workspace": "/srv/asef-trials/greeting-001",
   "controllerDir": "/srv/asef-controllers/greeting-001",
   "outputDir": "/srv/asef-evidence/greeting-001",
+  "budgetCheckpointConfig": "/etc/asef/canary-001-checkpoint.json",
   "runnerImage": "node@sha256:<trusted locally installed image digest>",
   "problemStatement": "Build a stateless Node HTTP greeting API matching the approved health, readiness, and greeting requirements. No database or external dependencies.",
   "provider": {
@@ -71,7 +74,7 @@ asef qualify --config /secure/qualification-greeting-001.json --preflight
 asef qualify --config /secure/qualification-greeting-001.json
 ```
 
-`--preflight` checks prerequisites without installing the archive, sending model requests or creating trial files. The default run installs the approved archive into the evidence directory and calls its actual CLI. It writes a controller-authenticated `qualification.json` and records package metadata, installed-file digest, config/contract hashes, invocation IDs, request/completion IDs, model, token usage, estimated cost, attempts, rework, elapsed time, verification records, and accepted image identity. Failed trial evidence is retained. Inspect the report's exact status and issues; an approval-pending candidate is not a deployed release.
+`--preflight` checks the reviewed capability declaration and performs a fresh signed lookup at the preprovisioned witness, then checks local prerequisites without installing the archive, sending model requests or creating trial files. Witness configuration or service failure is a blocking failure. The default run installs the approved archive into the evidence directory and calls its actual CLI. It writes a controller-authenticated `qualification.json` and records package metadata, installed-file digest, config/contract hashes, invocation IDs, request/completion IDs, model, token usage, estimated cost, attempts, rework, elapsed time, verification records, and accepted image identity. Failed trial evidence is retained. Inspect the report's exact status and issues; an approval-pending candidate is not a deployed release.
 
 Qualification requires fresh authenticated tests from the pinned isolated runner and a source security scan, together with every approved HTTP case passing against the exact immutable candidate image. It rejects unresolved usage, mock responses, missing trace linkage, a different model, changed source or contract, missing evidence and mismatched image identity. The static scanner detects configured patterns; it is not a complete vulnerability analysis or a proof of no bugs.
 
@@ -85,7 +88,7 @@ The successful candidate report exports a public approval request. Review its en
 <outputDir>/install/node_modules/@gandhamrajareddy/ai-software-engineering-framework/bin/asef.js
 ```
 
-Do not sign using controller HMAC keys or supply another person's name as identity. Transfer the operator-signed token back outside the product workspace, submit approval, then resume the pipeline using the same controller and runner settings. The ordinary controller performs pre-cutover acceptance, cutover and post-cutover verification with automatic rollback on a failed check.
+Do not sign using controller HMAC keys or supply another person's name as identity. Transfer the operator-signed token back outside the product workspace, submit approval, then resume the pipeline using the same controller and runner settings, including `ASEF_BUDGET_CHECKPOINT_CONFIG` pointing at the original private witness configuration. The ordinary controller performs pre-cutover acceptance, cutover and post-cutover verification with automatic rollback on a failed check.
 
 After promotion:
 
@@ -95,7 +98,7 @@ asef qualify --config /secure/qualification-greeting-001.json --collect
 
 Collection verifies the original report, installed package, generation history and acceptance identity, then observes the approved image and repeats the approved route probes. It writes a separate collection report; it does not replace the original attempt or send new model requests. A changed image or extra model generation requires a new, explicitly identified trial rather than silently reclassifying the old result.
 
-Preserve the output, controller evidence, operator approval, exact npm archive and image. Stop disposable staging deployments with the installed CLI's `deploy stop` after collecting results. A completed generation trial does not install a recovery daemon; use the runbook's recovery/supervision procedure.
+Preserve the output, controller evidence, operator approval, exact npm archive and image. Stop disposable staging deployments with the installed CLI's `deploy stop` after collecting results. A completed generation trial does not install a recovery daemon; explicitly install and rehearse the [operator-managed supervisor](OPERATIONS_SUPERVISION.md).
 
 ## Measuring reliability
 

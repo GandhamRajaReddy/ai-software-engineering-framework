@@ -40,6 +40,9 @@ jobs:
       - name: Reproducible Node Install (No Fallback)
         run: npm ci
 
+      - name: Validate Operator Systemd Units
+        run: systemd-analyze verify operations/systemd/asef-release@.service operations/systemd/asef-release@.timer operations/systemd/asef-release-alert@.service
+
       - name: Run Node Test Suite
         run: npm test
 

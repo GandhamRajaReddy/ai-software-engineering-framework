@@ -25,6 +25,13 @@ const args = process.argv.slice(2);
 const command = args[0] ? args[0].toLowerCase() : 'help';
 
 switch (command) {
+  case 'supervise':
+    require('../engine/operations/release-supervisor').handleSupervise(args.slice(1)).catch(err => {
+      console.error(err.message || err);
+      process.exitCode = 1;
+    });
+    break;
+
   case 'qualify':
     handleQualify(args.slice(1)).catch(err => {
       console.error(err.message || err);
@@ -107,7 +114,7 @@ switch (command) {
 
   case 'gate-check':
   case 'release-gate': {
-    const gateRes = handleGateCheck(args[1] || '.');
+    const gateRes = handleGateCheck(args.slice(1));
     if (!gateRes || !gateRes.isProductionReady) {
       process.exit(1);
     }

@@ -10,9 +10,25 @@ const { parseCommandString } = require('../../cli/execution-sandbox');
 const execFileAsync = promisify(execFile);
 const IMAGE_DIGEST = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const PRIVATE_FILE = /^(?:\.env(?:$|\.(?!example$))|\.npmrc$|.*\.(?:key|pem|pfx)$)/i;
+const isolatedRunners = new WeakSet();
 
-function copyTestInputs(projectDir, snapshot) {
-  for (const [relative, type, executable, hash] of getBuildInputManifest(projectDir)) {
+function getIsolatedInputManifest(projectDir) {
+  return getBuildInputManifest(projectDir).filter(([relative]) =>
+    !relative.split('/').some(name => PRIVATE_FILE.test(name)));
+}
+
+function inputDigest(manifest) {
+  return crypto.createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+}
+
+function copyTestInputs(projectDir, snapshot, expectedSourceTreeHash) {
+  const manifest = getBuildInputManifest(projectDir);
+  const sourceTreeHash = inputDigest(manifest);
+  if (expectedSourceTreeHash && sourceTreeHash !== expectedSourceTreeHash) {
+    throw new Error('Project inputs changed before preparing isolated execution.');
+  }
+  const copied = [];
+  for (const [relative, type, executable, hash] of manifest) {
     if (relative.split('/').some(name => PRIVATE_FILE.test(name))) continue;
     if (type !== 'file') throw new Error(`Unsupported input for isolated execution: ${relative}`);
     const contents = fs.readFileSync(path.join(projectDir, relative));
@@ -27,7 +43,9 @@ function copyTestInputs(projectDir, snapshot) {
     }
     fs.writeFileSync(target, contents);
     fs.chmodSync(target, executable ? 0o755 : 0o644);
+    copied.push([relative, type, executable, hash]);
   }
+  return { sourceTreeHash, snapshotTreeHash: inputDigest(copied) };
 }
 
 function getNodeArgs(command) {
@@ -42,28 +60,37 @@ function getNodeArgs(command) {
   throw new Error(`Unsupported isolated command "${command}". Use npm test, node --test, or node --check.`);
 }
 
-function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
+function validateImage(image) {
   if (!IMAGE_DIGEST.test(image || '')) {
     throw new Error('Isolated execution requires ASEF_RUNNER_IMAGE set to a trusted, locally installed Node image pinned by digest.');
   }
+}
 
-  return async (command, { projectDir, timeoutMs = 60000, abortSignal } = {}) => {
+async function runIsolatedNode(image, args, {
+  projectDir, timeoutMs = 60000, abortSignal, stdin = null, expectedSourceTreeHash = null, requiredEntrypoint = null
+} = {}) {
     const start = Date.now();
     const name = `asef-test-${crypto.randomUUID()}`;
+    const executionId = crypto.randomUUID();
     let snapshot;
     let started = false;
+    let binding = {};
     try {
-      const args = getNodeArgs(command);
       abortSignal?.throwIfAborted();
       snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-runner-'));
       if (snapshot.includes(',')) throw new Error('Temporary execution path must not contain commas.');
-      copyTestInputs(projectDir, snapshot);
+      binding = copyTestInputs(projectDir, snapshot, expectedSourceTreeHash);
+      if (requiredEntrypoint && (!fs.existsSync(path.join(snapshot, requiredEntrypoint)) ||
+          !fs.lstatSync(path.join(snapshot, requiredEntrypoint)).isFile())) {
+        throw new Error(`Acceptance entrypoint is missing or not a regular file in the isolated source snapshot: ${requiredEntrypoint}`);
+      }
       fs.mkdirSync(path.join(snapshot, '.data'));
       fs.chmodSync(snapshot, 0o755);
       const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
       started = true;
-      const result = await execFileAsync('docker', [
+      const dockerArgs = [
         'run', '--rm', '--pull=never', '--name', name, '--init',
+        ...(stdin === null ? [] : ['--interactive']),
         '--network=none', '--read-only', '--cap-drop=ALL',
         '--security-opt=no-new-privileges', '--user=65534:65534',
         '--memory=512m', '--cpus=1', '--pids-limit=128',
@@ -74,10 +101,24 @@ function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
         ),
         '--mount', `type=bind,source=${snapshot},target=/workspace,readonly`,
         '--workdir=/workspace', '--env=NODE_ENV=test', '--entrypoint=timeout', image, '-k', '2s', `${seconds}s`, 'node', ...args
-      ], { timeout: timeoutMs, signal: abortSignal || undefined, maxBuffer: 1024 * 1024, windowsHide: true });
-      return { ...result, passed: true, exitCode: 0, durationMs: Date.now() - start };
+      ];
+      const result = await new Promise((resolve, reject) => {
+        const child = execFile('docker', dockerArgs, {
+          timeout: timeoutMs, signal: abortSignal || undefined, maxBuffer: 1024 * 1024,
+          encoding: 'utf8', windowsHide: true
+        }, (error, stdout, stderr) => {
+          if (error) return reject(Object.assign(error, { stdout, stderr }));
+          resolve({ stdout, stderr });
+        });
+        child.stdin.on('error', () => {});
+        child.stdin.end(stdin === null ? '' : stdin);
+      });
+      return { ...result, ...binding, executionId, completed: true,
+        passed: true, exitCode: 0, durationMs: Date.now() - start };
     } catch (error) {
       return {
+        ...binding, executionId,
+        completed: started && !error.killed && !error.signal && Number.isInteger(error.code) && error.code >= 0 && error.code < 124,
         passed: false,
         exitCode: Number.isInteger(error.code) ? error.code : null,
         stdout: error.stdout || '',
@@ -91,7 +132,38 @@ function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
       }
       if (snapshot) fs.rmSync(snapshot, { recursive: true, force: true });
     }
+}
+
+function createIsolatedTestRunner(image = process.env.ASEF_RUNNER_IMAGE) {
+  validateImage(image);
+  const runner = async (command, options = {}) => {
+    try {
+      return await runIsolatedNode(image, getNodeArgs(command), options);
+    } catch (error) {
+      return { passed: false, completed: false, exitCode: null, stdout: '', stderr: '', error: error.message, durationMs: 0 };
+    }
+  };
+  isolatedRunners.add(runner);
+  return runner;
+}
+
+// Only controller-owned acceptance definitions can select this bounded adapter.
+// Application output is an observation; it never supplies test IDs or outcomes.
+function createIsolatedAcceptanceRunner(image = process.env.ASEF_RUNNER_IMAGE) {
+  validateImage(image);
+  return async (acceptanceCase, options = {}) => {
+    if (!/^(?:[\w-]+\/)*[\w-][\w.-]*\.(?:js|cjs|mjs)$/.test(acceptanceCase?.entrypoint || '') ||
+        !Array.isArray(acceptanceCase.args) || acceptanceCase.args.some(arg => typeof arg !== 'string' || arg.includes('\0')) ||
+        typeof acceptanceCase.stdin !== 'string') {
+      throw new Error('Invalid Node CLI acceptance command.');
+    }
+    return runIsolatedNode(image, [`/workspace/${acceptanceCase.entrypoint}`, ...acceptanceCase.args], {
+      ...options, stdin: acceptanceCase.stdin, requiredEntrypoint: acceptanceCase.entrypoint
+    });
   };
 }
 
-module.exports = { createIsolatedTestRunner };
+module.exports = {
+  createIsolatedTestRunner, createIsolatedAcceptanceRunner, getIsolatedInputManifest,
+  isIsolatedTestRunner: runner => isolatedRunners.has(runner)
+};

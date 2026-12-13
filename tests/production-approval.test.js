@@ -1,3 +1,5 @@
+const { assertProductionCapabilities } = require('../engine/planning/production-capability-admission');
+const { HTTP_ONLY, fixtureCapabilityDeclaration } = require('./helpers/http-capability-fixture');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -44,6 +46,8 @@ function fixture(t) {
   fs.writeFileSync(path.join(workspace, '01_requirements_spec.md'), contract.requirements
     .map(item => `${item.id}: ${item.description}`).join('\n'));
   fs.writeFileSync(path.join(workspace, 'server.js'), '// Approval-boundary fixture; no application is executed.\n');
+  contract.capabilityDeclaration = fixtureCapabilityDeclaration({ contract, problemStatement: 'Build a stateless Node.js HTTP greeting API.',
+    reviewedBy: 'alice', capabilities: HTTP_ONLY, requirementCapabilities: { 'REQ-001': ['http-request-response'], 'REQ-002': ['http-request-response'] } });
   fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify(contract));
   fs.writeFileSync(path.join(root, 'approval.key'), crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
   fs.writeFileSync(path.join(root, 'evidence.key'), crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
@@ -74,11 +78,13 @@ function fixture(t) {
   }
 
   const controller = newController();
+  const capability = assertProductionCapabilities({ contract });
   const candidate = controller.envelope({
     type: 'CANDIDATE_ACCEPTANCE', profile: PROFILE, target: 'production',
     projectId: contract.projectId, environment: contract.environment, configDigest: controller.configDigest,
     sourceHash: computeSourceTreeHash(workspace), artifactDigest: 'sha256:' + 'b'.repeat(64),
     contractDigest: controller.contractDigest, runnerIdentity: contract.baseImage,
+    capabilityDeclarationDigest: capability.declarationDigest, productionProfileDigest: capability.profileDigest, capabilitySchemaDigest: capability.schemaDigest,
     results: contract.cases.map(item => ({ id: item.id, requirementId: item.requirementId, status: item.status, passed: true })),
     timestamp: new Date().toISOString()
   });

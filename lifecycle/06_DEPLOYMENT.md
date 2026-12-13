@@ -12,7 +12,7 @@
 
 The `node-http-single-host-v1` profile runs stateless applications that use Node built-in modules. It requires Linux, a local Docker daemon, `flock`, and a trusted Node image installed by digest. The product listens on port 3000 with `NODE_ENV=production` and serves `/healthz` and `/readyz`. Docker runs the product without outbound network access, with a non-root identity and a read-only filesystem. Put any external ingress and TLS in front of the loopback gateway. Database-backed products and runtime secret injection require a separate release profile.
 
-Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product workspace with permissions `0700`. Create distinct `approval.key` and `evidence.key` files containing at least 32 random bytes encoded as hex, and set both files to `0600`. These keys authenticate internal controller records; they do not establish an operator's identity. Use a distinct directory for each project and production environment. The operator owns this directory and approves the requirement meanings, cases, source-file allowlist, and operator public keys in `contract.json`.
+Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product workspace with permissions `0700`. Create distinct `approval.key` and `evidence.key` files containing at least 32 random bytes encoded as hex, and set both files to `0600`. These keys authenticate internal controller records; they do not establish an operator's identity. Use a distinct directory for each project and production environment. The operator owns this directory and approves the requirement meanings, cases, source-file allowlist, operator public keys and complete capability declaration in `contract.json`. Use [structured capability admission](PRODUCTION_CAPABILITY_ADMISSION.md) to compute the declaration/schema/profile pins and review every capability. Unknown or unsupported scope blocks generation.
 
 Each approver needs a distinct Ed25519 key pair. Keep the private key on the operator's signing machine or under an operating-system identity that the controller and generated product cannot access. Pin only the public key and the permitted role in the contract. Claiming Alice's identity while signing with Bob's key is rejected. Access to the controller's `approval.key` cannot create an operator signature. Protect each operator's private key as their approval credential.
 
@@ -56,6 +56,38 @@ Replace the public-key placeholder below with that operator's complete SPKI publ
     { "id": "REQ-001", "description": "Report liveness and readiness." },
     { "id": "REQ-002", "description": "Return a greeting at the API root." }
   ],
+  "capabilityDeclaration": {
+    "schemaVersion": 1,
+    "schemaDigest": "<installed-capability-schema-sha256>",
+    "profile": "node-http-single-host-v1",
+    "profileDigest": "<installed-profile-sha256>",
+    "problemStatement": "Build a stateless Node HTTP greeting API without a database",
+    "problemStatementDigest": "<exact-problem-sha256>",
+    "requirementsDigest": "<canonical-requirements-array-sha256>",
+    "complete": true,
+    "reviewedBy": "release-operator",
+    "capabilities": {
+      "http-request-response": "required",
+      "static-assets": "not-required",
+      "stateless-computation": "not-required",
+      "database": "not-required",
+      "durable-storage": "not-required",
+      "cross-request-state": "not-required",
+      "background-work": "not-required",
+      "runtime-secrets": "not-required",
+      "credential-authentication": "not-required",
+      "outbound-network": "not-required",
+      "distributed-coordination": "not-required",
+      "third-party-runtime-dependencies": "not-required",
+      "non-node-runtime": "not-required",
+      "non-linux-platform": "not-required",
+      "unclassified-capability": "not-required"
+    },
+    "requirementCapabilities": {
+      "REQ-001": ["http-request-response"],
+      "REQ-002": ["http-request-response"]
+    }
+  },
   "cases": [
     { "id": "AC-HEALTH", "requirementId": "REQ-001", "method": "GET", "path": "/healthz", "status": 200, "expectedBody": "{\"status\":\"ok\"}" },
     { "id": "AC-READY", "requirementId": "REQ-001", "method": "GET", "path": "/readyz", "status": 200, "expectedBody": "{\"ready\":true}" },
@@ -63,6 +95,8 @@ Replace the public-key placeholder below with that operator's complete SPKI publ
   ]
 }
 ```
+
+For model-backed production generation, first provision an independent HTTPS budget witness and set `ASEF_BUDGET_CHECKPOINT_CONFIG` to its private client configuration outside the product and release directory. Follow [checkpoint setup and recovery](EXTERNAL_BUDGET_CHECKPOINT.md). This is required for the normal `create`/`resume` production path; it cannot be disabled for an enrolled authority. Direct deployment of existing source does not spend a model budget.
 
 For model-backed generation, set `ASEF_LLM_PROVIDER` to `openai`, `anthropic`, `groq`, `gemini`, or `openrouter`. Set `ASEF_LLM_MODEL` to an exact model identifier and supply the matching credential from the controller environment. The provider selection is fixed for the run. Configure `ASEF_LLM_PRICING` with the estimated rates you use for budgeting, for example:
 
@@ -118,13 +152,13 @@ Resume the pipeline or run `asef deploy promote` again after approval. ASEF star
 
 ### Controller migration and recovery operations
 
-This version requires authenticated release state with `stateVersion: 1` and object-form operator entries containing pinned public keys. Legacy unsigned state and string-only operator mappings are deliberately rejected. They are not silently upgraded or reauthenticated.
+This version requires authenticated release state with `stateVersion: 1`, object-form operator entries containing pinned public keys, structured capability declarations and acceptance receipts bound to the installed profile/schema. Legacy unsigned state and string-only operator mappings are deliberately rejected. They are not silently upgraded or reauthenticated.
 
 Before upgrading an active legacy controller, use its **original installed ASEF version and unchanged original contract** to stop and decommission the release. Preserve the original controller directory, evidence, public trust configuration and qualified artifacts as a restricted backup. Configure a fresh controller directory using the new public-key contract, qualify the product again, and obtain a fresh independent operator approval. Do not manually edit, copy-convert, or re-HMAC legacy release state to bypass migration.
 
-The same decommission/requalification boundary applies when changing the operator map after this upgrade. Stop the active profile using the currently installed version and unchanged current contract before editing trust. Saved approval requests bind the full operator map, so even adding an operator invalidates those requests. This avoids treating a revoked key as trusted merely because it once approved a release. Preserve the old records for audit and plan any service interruption before changing trust.
+The same decommission/requalification boundary applies when changing the operator map, capability catalog/schema or upgrading a release from an older acceptance protocol. Stop the active profile using the currently installed version and unchanged current contract before editing trust. Saved approval requests bind the full operator map, so even adding an operator invalidates those requests. This avoids treating a revoked key as trusted merely because it once approved a release. Preserve the old records for audit and plan any service interruption before changing trust.
 
-`asef deploy recover` is an explicit reconciliation command. It verifies and restores a healthy retained approved destination after an interrupted transition and reconciles recorded container recreation; inspect its result with `deploy status`. A restored container must match its approved image, expected container/network and controller ownership before health checks can qualify it. Pending recovery and unavailable state cannot qualify as a running release. Docker restart policies help retain service processes, but ASEF does not install an automatic controller recovery daemon or distributed worker scheduler. An operator or separately configured supervisor must invoke recovery after a controller/host interruption. A recovery failure remains a failure requiring investigation; do not change authenticated state by hand to force an active status. See [release recovery qualification](RELEASE_RECOVERY_QUALIFICATION.md) for failure cases and release-lock boundaries.
+`asef deploy recover` is an explicit reconciliation command. It verifies and restores a healthy retained approved destination after an interrupted transition and reconciles recorded container recreation; inspect its result with `deploy status`. A restored container must match its approved image, expected container/network and controller ownership before health checks can qualify it. Pending recovery and unavailable state cannot qualify as a running release. Docker restart policies help retain service processes, but ASEF does not install an automatic controller recovery daemon or distributed worker scheduler. An operator or separately configured supervisor must invoke recovery after a controller/host interruption. The package now includes an explicit `asef supervise` command and opt-in systemd templates; follow [operational supervision and backup restoration](OPERATIONS_SUPERVISION.md). No host service is installed automatically. A recovery failure remains a failure requiring investigation; do not change authenticated state by hand to force an active status. See [release recovery qualification](RELEASE_RECOVERY_QUALIFICATION.md) for failure cases and release-lock boundaries.
 
 ## 1. Production Deployment Philosophy
 
