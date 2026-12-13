@@ -300,7 +300,9 @@ jobs:
         run: npm ci
 
       - name: Run Node Test Suite on Windows
-        run: npm test -- --test-concurrency=2
+        # npm installs and cold PowerShell identity probes compete heavily on
+        # this runner. Contention tests still spawn their own real processes.
+        run: npm test -- --test-concurrency=1
 
   required-qualification:
     name: Required Production Qualification
