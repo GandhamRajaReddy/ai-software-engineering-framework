@@ -12,8 +12,8 @@ const readline = require('node:readline');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 const { IdeAgentBridge } = require('../engine/runtime/ide-agent-bridge');
 
-const PROTOCOL_VERSION = '2026-07-28';
-const SUPPORTED_PROTOCOL_VERSIONS = new Set([PROTOCOL_VERSION, '2025-11-25']);
+const PROTOCOL_VERSION = '2025-11-25';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([PROTOCOL_VERSION]);
 const MAX_PROBLEM_LENGTH = 12000;
 
 const TOOL_DEFINITIONS = [
