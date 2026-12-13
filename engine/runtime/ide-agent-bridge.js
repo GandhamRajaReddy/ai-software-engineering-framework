@@ -43,7 +43,7 @@ class IdeAgentBridge {
       throw new Error('An IDE-hosted ASEF run is already active.');
     }
     this.queue = [];
-    this.invocationCount = 0;
+    if (metadata.resumed !== true) this.invocationCount = 0;
     this.run = {
       status: 'RUNNING',
       result: null,
@@ -207,9 +207,9 @@ class IdeAgentBridge {
   }
 
   finishRun(result) {
-    this.run.status = result?.success === true
-      ? (result.lifecycleState === 'BLOCKED' ? 'BLOCKED' : 'COMPLETED')
-      : 'FAILED';
+    const blocked = result?.lifecycleState === 'BLOCKED' || result?.awaitingApproval === true ||
+      ['BLOCKED', 'APPROVAL_REQUIRED', 'WORKSPACE VERIFIED'].includes(result?.releaseStatus);
+    this.run.status = blocked ? 'BLOCKED' : (result?.success === true ? 'COMPLETED' : 'FAILED');
     this.run.result = result || null;
     this.run.error = result?.error || null;
     this.run.finishedAt = new Date().toISOString();
