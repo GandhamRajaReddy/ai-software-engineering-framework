@@ -8,10 +8,11 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 function atomicWrite(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const temp = filePath + '.asef-tmp-' + process.pid;
+  const temp = filePath + '.asef-tmp-' + process.pid + '-' + crypto.randomUUID();
   fs.writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   try {
     fs.renameSync(temp, filePath);
