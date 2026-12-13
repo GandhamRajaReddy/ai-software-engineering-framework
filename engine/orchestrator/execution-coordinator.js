@@ -9,6 +9,10 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { UnifiedLLMClient } = require('../../resources/free_llm_apis/unified_llm_client');
+const runFile = promisify(execFile);
 
 const { STAGES } = require('../../cli/stages-config');
 const { collectArtifactsSafely, validatePathContainment } = require('../../cli/artifact-integrity-manager');
@@ -73,7 +77,8 @@ class ExecutionCoordinator {
     });
     this.contextBuilder = new ContextBuilder(this.projectDir, {
       skillRegistry: this.skillRegistry,
-      agentRegistry: this.agentRegistry
+      agentRegistry: this.agentRegistry,
+      templateRegistry: this.templateRegistry
     });
     this.archPlanner = new ArchitecturePlanner({
       templateRegistry: this.templateRegistry,
@@ -91,7 +96,7 @@ class ExecutionCoordinator {
     this.deploymentManager = new DeploymentManager(this.projectDir, { localOnly: this.isFixture });
     this.logger = new ExecutionLogger(this.projectDir);
     this.metrics = new MetricsCollector(this.projectDir, {
-      tokenBudget: options.tokenBudget || 500000,
+      tokenBudget: options.tokenBudget ?? 500000,
       costBudgetUsd: options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0
     });
 
@@ -106,10 +111,17 @@ class ExecutionCoordinator {
     this.llmTraceFile = path.join(this.projectDir, '.asef', 'llm-trace.jsonl');
     this.providerActiveCounts = new Map();
     this.providerQueues = new Map();
-    this.maxConcurrentPerProvider = options.maxConcurrentPerProvider || 2;
+    this.maxConcurrentPerProvider = options.maxConcurrentPerProvider ?? 2;
+    if (!Number.isSafeInteger(this.maxConcurrentPerProvider) || this.maxConcurrentPerProvider < 1 ||
+        !Number.isSafeInteger(this.metrics.tokenBudget) || this.metrics.tokenBudget < 1 ||
+        !Number.isFinite(this.metrics.costBudgetUsd) || this.metrics.costBudgetUsd < 0 ||
+        !Number.isSafeInteger(options.timeoutMs ?? 120000) || (options.timeoutMs ?? 120000) < 1 ||
+        !Number.isSafeInteger(options.maxReworkCycles ?? 1) || (options.maxReworkCycles ?? 1) < 0) {
+      throw new Error('Invalid execution concurrency or budget settings.');
+    }
   }
 
-  prepareExecution(architecturePlan = null, problemStatement = '') {
+  async prepareExecution(architecturePlan = null, problemStatement = '') {
     if (this.isFixture) return;
     if (this.lifecycle.adapter.kind === 'postgresql') {
       throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
@@ -129,18 +141,70 @@ class ExecutionCoordinator {
       if (unsupported.length) throw new Error(`The operator contract exceeds node-http-single-host-v1: ${unsupported.join('; ')}. No provider request was sent.`);
       this.contextBuilder.productionContract = this.productionRelease.contract;
     }
-    this.executeCommand = createIsolatedTestRunner();
+    const runnerImage = process.env.ASEF_RUNNER_IMAGE;
+    this.executeCommand = createIsolatedTestRunner(runnerImage);
+    if (backend === 'direct-llm' && typeof this.options.executorFn !== 'function') {
+      const configured = this.options.providerPolicy;
+      const provider = configured?.provider || process.env.ASEF_LLM_PROVIDER;
+      const model = configured?.model || process.env.ASEF_LLM_MODEL;
+      const pricing = configured?.pricing || JSON.parse(process.env.ASEF_LLM_PRICING || 'null');
+      if (!provider || typeof model !== 'string' || !model.trim() || !new UnifiedLLMClient().hasCredentials(provider)) {
+        throw new Error('Direct LLM execution requires ASEF_LLM_PROVIDER, ASEF_LLM_MODEL and credentials for that exact provider.');
+      }
+      if (!pricing || typeof pricing.version !== 'string' || !pricing.version.trim() ||
+          pricing.provider !== provider || pricing.model !== model ||
+          ![pricing.inputUsdPerMillion, pricing.outputUsdPerMillion].every(rate => Number.isFinite(rate) && rate >= 0)) {
+        throw new Error('ASEF_LLM_PRICING must provide versioned estimated input and output rates for the pinned provider and model.');
+      }
+      this.providerPolicy = { provider, model, pricing: {
+        version: pricing.version, provider, model,
+        inputUsdPerMillion: pricing.inputUsdPerMillion, outputUsdPerMillion: pricing.outputUsdPerMillion
+      } };
+    }
+    const images = new Set([runnerImage, this.productionRelease?.contract.baseImage].filter(Boolean));
+    for (const image of images) {
+      try {
+        await runFile('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { timeout: 10000 });
+      } catch {
+        throw new Error(`Docker is unavailable or the pinned image is missing locally: ${image}`);
+      }
+    }
+    if (this.productionRelease) {
+      await this.productionRelease.locked(() => this.productionRelease.readState());
+    }
+    this.executionProfile = {
+      runnerImage,
+      productionContractDigest: this.productionRelease?.contractDigest || null
+    };
+    if (this.options.executionProfile &&
+        JSON.stringify(this.options.executionProfile) !== JSON.stringify(this.executionProfile)) {
+      throw new Error('The pinned execution profile or operator contract changed since run admission.');
+    }
+    this.metrics.recoverInvocations();
+    this._guardPreFlight();
   }
 
-  async _acquireProviderSlot(providerId) {
+  async _acquireProviderSlot(providerId, signal) {
     const active = this.providerActiveCounts.get(providerId) || 0;
     if (active < this.maxConcurrentPerProvider) {
       this.providerActiveCounts.set(providerId, active + 1);
       return;
     }
-    await new Promise(resolve => {
+    signal?.throwIfAborted();
+    await new Promise((resolve, reject) => {
       if (!this.providerQueues.has(providerId)) this.providerQueues.set(providerId, []);
-      this.providerQueues.get(providerId).push(resolve);
+      const queue = this.providerQueues.get(providerId);
+      const wake = () => {
+        signal?.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        const index = queue.indexOf(wake);
+        if (index >= 0) queue.splice(index, 1);
+        reject(signal.reason);
+      };
+      queue.push(wake);
+      signal?.addEventListener('abort', abort, { once: true });
     });
   }
 
@@ -159,6 +223,7 @@ class ExecutionCoordinator {
    * Checks budget & cancellation before dispatching LLM / execution work
    */
   _guardPreFlight(abortController) {
+    this.lifecycle.executionGuard?.();
     if (abortController && abortController.signal && abortController.signal.aborted) {
       throw new Error('PIPELINE_ABORTED: Execution cancelled by caller.');
     }
@@ -176,15 +241,17 @@ class ExecutionCoordinator {
       fs.mkdirSync(path.dirname(this.llmTraceFile), { recursive: true });
       fs.appendFileSync(this.llmTraceFile, JSON.stringify(redactSensitive(entry)) + '\n', 'utf8');
     } catch (e) {
-      // Non-fatal
+      if (entry.invocationId) throw new Error('Failed to persist LLM invocation evidence.', { cause: e });
     }
   }
 
   /**
    * Executes a single agent invocation with full telemetry, trace logging, and circuit breaking
    */
-  async _dispatchAgentCall({ stage, task = null, agentId, prompt, priorContent = '', stackKey = null, skills = [], abortController = null }) {
+  async _dispatchAgentCall({ stage, task = null, agentId, promptContext, prompt = '', priorContent = '', stackKey = null, skills = [], abortController = null }) {
     this._guardPreFlight(abortController);
+    prompt = promptContext?.prompt ?? prompt;
+    const provenance = promptContext?.provenance || null;
     if (!this.isFixture) {
       prompt += '\n\nExecution profile: Node.js built-in modules and node:test. Verification is offline, with read-only project files and writable /tmp and /workspace/.data.';
     }
@@ -199,7 +266,13 @@ class ExecutionCoordinator {
     }
 
     let response;
-    await this._acquireProviderSlot(backend);
+    const policy = this.providerPolicy;
+    const providerId = policy?.provider || backend;
+    const estimate = usage => policy
+      ? (usage.promptTokens * policy.pricing.inputUsdPerMillion + usage.completionTokens * policy.pricing.outputUsdPerMillion) / 1e6
+      : this.providerRegistry.estimateCostCeilingUsd(usage);
+    const promptHash = crypto.createHash('sha256').update(prompt).digest('hex');
+    await this._acquireProviderSlot(providerId, abortController?.signal);
     let reservation = null;
     let estimatedUsage = null;
     let estimatedCostUsd = 0;
@@ -209,9 +282,11 @@ class ExecutionCoordinator {
       if (!this.isFixture && backend === 'direct-llm') {
         const promptTokens = Buffer.byteLength(prompt || '') + 256;
         estimatedUsage = { promptTokens, completionTokens: completionLimit, totalTokens: promptTokens + completionLimit };
-        estimatedCostUsd = this.providerRegistry.estimateCostCeilingUsd(estimatedUsage);
+        estimatedCostUsd = estimate(estimatedUsage);
         const budget = this.metrics.reserveBudget({
-          estimatedTokens: estimatedUsage.totalTokens, estimatedCostUsd, taskId: task?.id
+          estimatedTokens: estimatedUsage.totalTokens, estimatedCostUsd, taskId: task?.id || null,
+          invocation: { provider: providerId, model: policy?.model || null, pricingVersion: policy?.pricing.version || null,
+            stageIndex: stage?.index ?? null, agentId, promptHash, context: provenance }
         });
         if (!budget.allowed) throw new Error(budget.reason);
         reservation = budget.reservationId;
@@ -224,8 +299,11 @@ class ExecutionCoordinator {
           process.exit(137);
         }
       }
+      this._guardPreFlight(abortController);
+      if (reservation) this.metrics.markDispatched(reservation);
       if (typeof this.options.executorFn === 'function') {
-        response = await this.options.executorFn({ stage, task, agentId, prompt, projectDir: this.projectDir, priorContent, stackKey, skills });
+        response = await this.options.executorFn({ stage, task, agentId, prompt, projectDir: this.projectDir,
+          priorContent, stackKey, skills, abortSignal: abortController?.signal });
       } else {
         response = await this.providerManager.execute(prompt, {
           ...stage,
@@ -233,6 +311,9 @@ class ExecutionCoordinator {
         }, {
           backend,
           maxTokens: completionLimit,
+          provider: policy?.provider,
+          model: policy?.model,
+          strictProvider: Boolean(policy),
           maxProviderAttempts: this.isFixture ? undefined : 1,
           timeoutMs: this.options.timeoutMs || 120000,
           abortSignal: abortController ? abortController.signal : null
@@ -240,9 +321,10 @@ class ExecutionCoordinator {
       }
       this.providerRegistry.recordProviderSuccess(response.actualBackend || backend);
     } catch (err) {
-      if (reservation) this.metrics.releaseReservation(reservation, {
-        provider: backend, usage: estimatedUsage, costUsd: estimatedCostUsd, stageIndex: stage?.index
-      });
+      const error = redactSensitive({ message: err.message }).message;
+      const outcome = abortController?.signal.aborted ? 'CANCELLED' :
+        /timeout|timed out/i.test(error) ? 'TIMED_OUT' : 'FAILED';
+      if (reservation) this.metrics.markUncertain(reservation, { status: outcome, error });
       this.providerRegistry.recordProviderFailure(backend, /429|rate limit/i.test(err.message));
       this._recordLlmTrace({
         timestamp: new Date().toISOString(),
@@ -251,27 +333,41 @@ class ExecutionCoordinator {
         agentId,
         backend,
         success: false,
-        error: err.message,
-        promptHash: crypto.createHash('sha256').update(prompt || '').digest('hex')
+        error, outcome, invocationId: reservation,
+        context: provenance,
+        promptHash
       });
-      throw err;
+      if (abortController?.signal.aborted) throw abortController.signal.reason;
+      throw new Error(error);
     } finally {
-      this._releaseProviderSlot(backend);
+      this._releaseProviderSlot(providerId);
     }
 
     const durationMs = Date.now() - startTime;
-    const usage = response.usage?.totalTokens > 0 ? response.usage : estimatedUsage || {
+    const reported = response.usage && Object.values(response.usage).every(n => Number.isSafeInteger(n) && n >= 0) && response.usage.totalTokens > 0;
+    const usage = reported ? response.usage : estimatedUsage || {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
       totalTokens: Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
     };
     const actualProvider = response.provider || response.actualBackend || backend;
-    const costUsd = this.providerRegistry.estimateCostUsd(actualProvider, usage);
+    const costUsd = policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage);
+    const finishOk = ['stop', 'STOP', 'end_turn', 'stop_sequence'].includes(response.finishReason);
+    const qualified = !policy || (actualProvider === policy.provider && response.model === policy.model &&
+      finishOk && !response.refused && reported && Boolean(response.requestId || response.completionId));
+    const outcome = {
+      status: qualified ? 'COMPLETED' : 'UNQUALIFIED_RESPONSE',
+      requestId: response.requestId || null, completionId: response.completionId || null,
+      finishReason: response.finishReason || null, refused: Boolean(response.refused),
+      usageSource: reported ? 'provider-reported' : 'estimated',
+      model: response.model || null,
+      responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex')
+    };
 
     const settled = {
       stageIndex: stage?.index ?? null, provider: actualProvider, usage, costUsd, durationMs
     };
-    if (reservation) this.metrics.releaseReservation(reservation, settled);
+    if (reservation) this.metrics.releaseReservation(reservation, settled, outcome);
     else this.metrics.recordUsage(settled);
 
     this._recordLlmTrace({
@@ -287,11 +383,16 @@ class ExecutionCoordinator {
       usage,
       costUsd,
       durationMs,
-      promptHash: crypto.createHash('sha256').update(prompt || '').digest('hex'),
-      responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex'),
-      success: true
+      promptHash,
+      invocationId: reservation,
+      outcome,
+      context: provenance,
+      responseHash: outcome.responseHash,
+      success: qualified
     });
 
+    if (!qualified) throw new Error('Provider response failed pinned model, completion, or usage evidence checks.');
+    this._guardPreFlight(abortController);
     return response;
   }
 
@@ -337,7 +438,7 @@ class ExecutionCoordinator {
 
     if (!reqContent || !/REQ-\d+/i.test(reqContent)) {
       const stage1 = STAGES[1];
-      const prompt = this.contextBuilder.buildPrompt({
+      const promptContext = this.contextBuilder.buildPromptContext({
         stage: stage1,
         assignedAgent: 'requirements_analyst',
         problemStatement,
@@ -347,7 +448,7 @@ class ExecutionCoordinator {
       const res = await this._dispatchAgentCall({
         stage: stage1,
         agentId: 'requirements_analyst',
-        prompt,
+        promptContext,
         abortController
       });
 
@@ -419,7 +520,7 @@ class ExecutionCoordinator {
 
       if (!options.skipLlmForArchitecture) {
         try {
-          const prompt = this.contextBuilder.buildPrompt({
+          const promptContext = this.contextBuilder.buildPromptContext({
             stage: stage2,
             assignedAgent: 'system_architect',
             problemStatement,
@@ -430,7 +531,7 @@ class ExecutionCoordinator {
           const res = await this._dispatchAgentCall({
             stage: stage2,
             agentId: 'system_architect',
-            prompt,
+            promptContext,
             abortController
           });
           if (!res.isMock && res.content && res.content.length > 200) {
@@ -444,7 +545,7 @@ class ExecutionCoordinator {
             }
           }
         } catch (e) {
-          if (/PIPELINE_ABORTED|BUDGET_EXCEEDED|Mandatory Skill Blocked|prompt budget/i.test(e.message)) throw e;
+          if (this.providerPolicy || /PIPELINE_ABORTED|BUDGET_EXCEEDED|Mandatory Skill Blocked|prompt budget/i.test(e.message)) throw e;
           // Fall back to deterministic evaluated decision summary if architect LLM call fails softly
           this.logger.warn('ArchitecturePlanner', `Fallback to deterministic ADR: ${e.message}`);
         }
@@ -474,7 +575,7 @@ class ExecutionCoordinator {
 
     let executableTasks = [];
     if (!fs.existsSync(planPath)) {
-      const prompt = this.contextBuilder.buildPrompt({
+      const promptContext = this.contextBuilder.buildPromptContext({
         stage: stage3,
         assignedAgent: 'task_planner',
         problemStatement,
@@ -485,7 +586,7 @@ class ExecutionCoordinator {
       const res = await this._dispatchAgentCall({
         stage: stage3,
         agentId: 'task_planner',
-        prompt,
+        promptContext,
         abortController
       });
 
@@ -525,10 +626,8 @@ class ExecutionCoordinator {
       });
     }
 
-    const state = this.lifecycle.getState();
-    state.plannedTasks = executableTasks;
-    state.planDigest = crypto.createHash('sha256').update(fs.readFileSync(planPath)).digest('hex');
-    this.lifecycle.saveState(state);
+    const planDigest = crypto.createHash('sha256').update(fs.readFileSync(planPath)).digest('hex');
+    this.lifecycle.recordPlan(planDigest, executableTasks);
 
     this.lifecycle.markStageCompleted(3, ['03_implementation_plan.md']);
     this.lifecycle.transition(PIPELINE_STATES.PLANNED, `Planned ${executableTasks.length} dependency-ordered tasks`, 3);
@@ -648,7 +747,7 @@ class ExecutionCoordinator {
               }
             }
 
-            const prompt = this.contextBuilder.buildPrompt({
+            const promptContext = this.contextBuilder.buildPromptContext({
               stage: STAGES[4],
               task: tk,
               assignedAgent: tk.assignedAgent,
@@ -663,7 +762,7 @@ class ExecutionCoordinator {
               stage: STAGES[4],
               task: tk,
               agentId: tk.assignedAgent,
-              prompt,
+              promptContext,
               abortController
             });
 
@@ -719,6 +818,8 @@ class ExecutionCoordinator {
             verificationPolicy: JSON.stringify({
               runner: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE,
               productionContract: this.productionRelease?.contractDigest || null,
+              stageGuidanceDigest: crypto.createHash('sha256')
+                .update(JSON.stringify(this.contextBuilder.stageGuidance(STAGES[4], task.assignedAgent))).digest('hex'),
               deploymentReworkCycle: this.lifecycle.getState().deploymentReworkCount || 0,
               verificationReworkCycle: attemptCycle
             }),
@@ -727,6 +828,7 @@ class ExecutionCoordinator {
           });
         }, { abortSignal: abortController ? abortController.signal : null });
 
+        this._guardPreFlight(abortController);
         for (const result of batchResults) {
           if (result?.result?.isMock) generatedAnyMock = true;
           for (const file of result?.result?.collectedFiles || []) allCollectedFiles.add(file);
@@ -759,6 +861,7 @@ class ExecutionCoordinator {
 
         // Integration Checkpoint after batch completion: verify JS/Python syntax coherence
         const checkpointErrors = await this._runIntegrationCheckpoint(batchResults, bIdx, abortController?.signal);
+        this._guardPreFlight(abortController);
         if (checkpointErrors.length > 0) {
           reworkDiagnostics = `Integration checkpoint failed after batch ${bIdx}: ${checkpointErrors.join('; ')}`;
           this.metrics.recordReworkCycle();
@@ -821,6 +924,7 @@ class ExecutionCoordinator {
         abortSignal: abortController ? abortController.signal : null
       });
 
+      this._guardPreFlight(abortController);
       if (verifyResult.passed) {
         // Generate authentic 05_verification_report.md bound to actual verification evidence
         const reportMd = `# Verification & Security Audit Report\n\n` +
@@ -915,7 +1019,7 @@ class ExecutionCoordinator {
       try {
         const publisher = this.productionRelease || new ProductionRelease(this.projectDir);
         if (publisher.contract.projectId !== state.projectId) throw new Error('The production contract belongs to a different project.');
-        decision = await publisher.release();
+        decision = await publisher.release({ signal: abortController?.signal, guard: () => this._guardPreFlight(abortController) });
       } catch (error) {
         decision = {
           success: false, reason: error.message,
@@ -1081,7 +1185,7 @@ class ExecutionCoordinator {
     const dockerfilePath = path.join(this.projectDir, 'Dockerfile');
     if (!fs.existsSync(dockerfilePath)) {
       const stage6 = STAGES[6];
-      const prompt = this.contextBuilder.buildPrompt({
+      const promptContext = this.contextBuilder.buildPromptContext({
         stage: stage6,
         assignedAgent: 'devops_engineer',
         problemStatement,
@@ -1091,7 +1195,7 @@ class ExecutionCoordinator {
       const res = await this._dispatchAgentCall({
         stage: stage6,
         agentId: 'devops_engineer',
-        prompt,
+        promptContext,
         abortController
       });
       if (!res.isMock && res.content) {

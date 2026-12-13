@@ -3,48 +3,41 @@
  * Executes live HTTP probes against deployed containers or sandboxed services.
  */
 
-const http = require('http');
-const https = require('https');
+function requestOnce(url, { method = 'GET', body = null, headers = {}, timeoutMs = 2500, signal } = {}) {
+  const http = require('node:http');
+  const https = require('node:https');
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Invalid HTTP probe protocol.');
+    const client = parsed.protocol === 'https:' ? https : http;
+    const payload = body == null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const reqHeaders = { ...headers };
+    const headerNames = new Set(Object.keys(headers).map(name => name.toLowerCase()));
+    if (payload !== null && !headerNames.has('content-type')) reqHeaders['Content-Type'] = 'application/json';
+    if (payload !== null && !headerNames.has('content-length')) reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+
+    const req = client.request(parsed, { method, headers: reqHeaders, signal }, resp => {
+      let size = 0;
+      const chunks = [];
+      resp.on('data', chunk => {
+        size += chunk.length;
+        if (size > 65536) req.destroy(new Error('HTTP probe response exceeded 64 KiB.'));
+        else chunks.push(chunk);
+      });
+      resp.on('error', reject);
+      resp.on('end', () => resolve({
+        statusCode: resp.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: resp.headers
+      }));
+    });
+    const deadline = setTimeout(() => req.destroy(new Error('HTTP probe request timeout')), timeoutMs);
+    req.on('close', () => clearTimeout(deadline));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
 
 class HealthChecker {
-  static requestOnce(url, { method = 'GET', body = null, headers = {}, timeoutMs = 2500 } = {}) {
-    return new Promise((resolve, reject) => {
-      const parsed = new URL(url);
-      const client = parsed.protocol === 'https:' ? https : http;
-      const payload = body !== null && body !== undefined
-        ? (typeof body === 'string' ? body : JSON.stringify(body))
-        : null;
-      const reqHeaders = { ...headers };
-      if (payload !== null && !reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
-        reqHeaders['Content-Type'] = 'application/json';
-      }
-      if (payload !== null && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
-        reqHeaders['Content-Length'] = Buffer.byteLength(payload);
-      }
-
-      const req = client.request(parsed, { method, headers: reqHeaders, timeout: timeoutMs }, (resp) => {
-        let respBody = '';
-        resp.setEncoding('utf8');
-        resp.on('data', chunk => {
-          respBody += chunk;
-          if (respBody.length > 65536) req.destroy(new Error('HTTP probe response exceeded 64 KiB.'));
-        });
-        resp.on('error', reject);
-        resp.on('end', () => {
-          resolve({ statusCode: resp.statusCode, body: respBody, headers: resp.headers });
-        });
-      });
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('HTTP probe request timeout'));
-      });
-      req.on('error', reject);
-      if (payload !== null) {
-        req.write(payload);
-      }
-      req.end();
-    });
-  }
+  static requestOnce = requestOnce;
 
   static _tryParseJson(raw) {
     if (!raw || typeof raw !== 'string') return null;
@@ -66,7 +59,7 @@ class HealthChecker {
 
     while ((Date.now() - startTime) < timeoutMs) {
       try {
-        const res = await this.requestOnce(url, { timeoutMs: Math.min(2500, timeoutMs) });
+        const res = await this.requestOnce(url, { timeoutMs: Math.min(2500, Math.max(1, timeoutMs - (Date.now() - startTime))) });
 
         lastStatus = res.statusCode;
         lastBody = res.body;
@@ -84,7 +77,7 @@ class HealthChecker {
         lastError = err.message;
       }
 
-      await new Promise(r => setTimeout(r, intervalMs));
+      await new Promise(r => setTimeout(r, Math.max(0, Math.min(intervalMs, timeoutMs - (Date.now() - startTime)))));
     }
 
     return {
@@ -253,5 +246,6 @@ class HealthChecker {
 }
 
 module.exports = {
-  HealthChecker
+  HealthChecker,
+  requestOnce
 };

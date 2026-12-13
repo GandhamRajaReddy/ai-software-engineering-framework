@@ -15,6 +15,11 @@ const { ExecutionCoordinator } = require('./execution-coordinator');
 const { DeploymentManager } = require('../deployment/deployment-manager');
 const { ProductionRelease } = require('../deployment/production-release');
 
+const RUN_POLICY = ['backend', 'allowMockFallback', 'allowMockVerification', 'maxReworkCycles',
+  'allowDeploymentRework', 'tokenBudget', 'costBudgetUsd', 'timeoutMs', 'maxConcurrentPerProvider',
+  'concurrencyLimit', 'skipLlmForArchitecture', 'testCommand', 'requireRequirementCoverage', 'dryRunDeployment',
+  'ephemeralSigningKey', 'persistentDeployment', 'executionProfile', 'providerPolicy', 'executionKind'];
+
 class AutonomousOrchestrator {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
@@ -30,15 +35,41 @@ class AutonomousOrchestrator {
     return this._withExecution(() => this._run(config));
   }
 
-  async _withExecution(operation) {
+  async _withExecution(operation, { resume = false } = {}) {
     if (this.executionInProgress) throw new Error('A pipeline operation is already running. Wait for it to settle before run or resume.');
     this.executionInProgress = true;
     if (this.abortController.signal.aborted) this.abortController = new AbortController();
+    let ownerId;
+    let monitor;
+    let result;
+    let paused;
     try {
-      return await operation();
+      ownerId = this.lifecycle.claimExecution(resume);
+      const observe = () => {
+        const request = this.lifecycle.readControl().request;
+        if (request && !this.abortController.signal.aborted) {
+          this.abortController.abort(new Error(`PIPELINE_ABORTED: ${request.reason}`));
+        }
+      };
+      this.lifecycle.executionGuard = () => {
+        observe();
+        this.abortController.signal.throwIfAborted();
+      };
+      monitor = setInterval(() => {
+        try { observe(); } catch (error) { this.abortController.abort(error); }
+      }, 50);
+      result = await operation();
     } finally {
+      clearInterval(monitor);
+      this.lifecycle.executionGuard = null;
       this.executionInProgress = false;
+      if (ownerId) paused = this.lifecycle.settleExecution(ownerId);
     }
+    if (paused && result?.lifecycleState) {
+      return { ...result, success: false, lifecycleState: paused.lifecycleState, state: paused,
+        error: this.abortController.signal.reason?.message || 'Execution paused by operator.' };
+    }
+    return result;
   }
 
   async _run(config = {}) {
@@ -50,12 +81,16 @@ class AutonomousOrchestrator {
       verification: config.verification || this.options.verification || 'strict',
       deploymentTarget: config.deploymentTarget || this.options.deploymentTarget || 'staging'
     };
+    runOptions.backend ||= process.env.ASEF_AGENT_BACKEND || 'direct-llm';
+    runOptions.tokenBudget ??= 500000;
+    runOptions.costBudgetUsd ??= 10;
+    runOptions.timeoutMs ??= 120000;
+    runOptions.maxConcurrentPerProvider ??= 2;
     this.lastRunOptions = runOptions;
 
     await this.lifecycle.syncFromAdapter(runOptions.projectId);
 
-    // Recover cleanly if resuming from interrupted snapshot
-    const state = this.lifecycle.initializePipeline({
+    const intent = {
       projectId: runOptions.projectId,
       projectName: runOptions.projectName || runOptions.projectId,
       problemStatement: runOptions.problemStatement || '',
@@ -64,16 +99,27 @@ class AutonomousOrchestrator {
       approvalPolicy: runOptions.approvalPolicy,
       verificationMode: runOptions.verification,
       deploymentTarget: runOptions.deploymentTarget
+    };
+    const candidate = this.lifecycle.pipelineRepo.buildInitialState(intent);
+    const admission = await this._admit(candidate, runOptions);
+    if (!admission.coordinator) return admission;
+    const { coordinator } = admission;
+    runOptions.providerPolicy = coordinator.providerPolicy;
+    runOptions.executionProfile = coordinator.executionProfile;
+    runOptions.executionKind = this._executionKind(coordinator, runOptions);
+    const state = this.lifecycle.initializePipeline({
+      ...intent,
+      runPolicy: Object.fromEntries(RUN_POLICY.filter(key => runOptions[key] !== undefined).map(key => [key, runOptions[key]]))
     });
 
-    return this._executeFromState(state, runOptions);
+    return this._executeFromState(state, runOptions, coordinator);
   }
 
   /**
    * Resumes a paused, crashed, or approval-blocked pipeline seamlessly
    */
   async resume(config = {}) {
-    return this._withExecution(() => this._resume(config));
+    return this._withExecution(() => this._resume(config), { resume: true });
   }
 
   async _resume(config = {}) {
@@ -81,22 +127,43 @@ class AutonomousOrchestrator {
     const recovery = this.lifecycle.recoverIfInterrupted();
     const state = recovery.state || this.lifecycle.getState();
 
+    const configured = { ...this.options, ...(this.lastRunOptions || {}),
+      ...Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) };
     const runOptions = {
-      ...this.options,
-      ...(this.lastRunOptions || {}),
-      ...config,
-      projectId: config.projectId || this.options.projectId || state.projectId,
-      problemStatement: config.problemStatement || state.problemStatement,
-      autonomy: config.autonomy || state.autonomyMode || 'autonomous',
-      approvalPolicy: config.approvalPolicy || state.approvalPolicy || 'risk-based',
-      verification: config.verification || state.verificationMode || 'strict',
-      deploymentTarget: config.deploymentTarget || state.deploymentTarget || 'staging'
+      ...configured,
+      ...state.runPolicy,
+      projectId: state.projectId,
+      projectName: state.projectName,
+      problemStatement: state.problemStatement,
+      proposedStack: state.proposedStack,
+      autonomy: state.autonomyMode,
+      approvalPolicy: state.approvalPolicy,
+      verification: state.verificationMode,
+      deploymentTarget: state.deploymentTarget
     };
+    for (const key of Object.keys(state.runPolicy || {})) {
+      if (config[key] !== undefined && config[key] !== runOptions[key]) {
+        throw new Error(`Resume cannot change the original ${key} policy.`);
+      }
+    }
+    for (const key of ['projectId', 'problemStatement', 'proposedStack', 'autonomy', 'approvalPolicy', 'verification', 'deploymentTarget']) {
+      if (config[key] !== undefined && config[key] !== runOptions[key]) {
+        return { success: false, lifecycleState: state.lifecycleState, state, deploymentStatus: 'NOT DEPLOYED',
+          releaseStatus: 'ADMISSION_REJECTED', error: `Resume cannot change the original ${key}.` };
+      }
+    }
     this.lastRunOptions = runOptions;
+    if (state.lifecycleState === PIPELINE_STATES.COMPLETED) {
+      return { success: true, lifecycleState: state.lifecycleState, state, releaseStatus: 'COMPLETED',
+        deploymentStatus: state.releaseReference ? 'RELEASE RECORDED' : 'NOT DEPLOYED' };
+    }
+    const admission = await this._admit(state, runOptions);
+    if (!admission.coordinator) return admission;
+    const { coordinator } = admission;
 
     if (state.pendingCandidateRework) {
       this._restoreCandidateRework(state.pendingCandidateRework, runOptions);
-      return this._executeFromState(this.lifecycle.getState(), runOptions);
+      return this._executeFromState(this.lifecycle.getState(), runOptions, coordinator);
     }
 
     const isFixture = runOptions.trustedFixture ?? (typeof runOptions.executorFn === 'function');
@@ -113,7 +180,9 @@ class AutonomousOrchestrator {
       const latestAfterInvalidate = this.lifecycle.getState();
       const resumeState = (latestAfterInvalidate.currentStageIndex >= 6 && stage5Fresh)
         ? PIPELINE_STATES.PACKAGING
-        : (latestAfterInvalidate.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED : (latestAfterInvalidate.pausedFromState || PIPELINE_STATES.ANALYZING));
+        : (latestAfterInvalidate.currentStageIndex >= 4 ? PIPELINE_STATES.PLANNED
+          : ([PIPELINE_STATES.REQUIREMENTS_READY, PIPELINE_STATES.ARCHITECTURE_READY].includes(latestAfterInvalidate.pausedFromState)
+            ? latestAfterInvalidate.pausedFromState : PIPELINE_STATES.ANALYZING));
       this.lifecycle.transition(resumeState, `Resuming pipeline from ${state.lifecycleState} state`);
     } else if (state.currentStageIndex >= 6 && !this.lifecycle.isVerificationFresh(allowMockVerification, runnerIdentity)) {
       this.lifecycle.invalidateStaleVerification('Source tree mutated after Stage 5 verification');
@@ -121,7 +190,7 @@ class AutonomousOrchestrator {
       this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing verification after source change', 4);
     }
 
-    return this._executeFromState(this.lifecycle.getState(), runOptions);
+    return this._executeFromState(this.lifecycle.getState(), runOptions, coordinator);
   }
 
   _restoreCandidateRework(pending, runOptions) {
@@ -149,21 +218,25 @@ class AutonomousOrchestrator {
     runOptions.deploymentReworkDiagnostics = pending.diagnostics;
   }
 
-  async _executeFromState(state, runOptions) {
-    const coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, {
-      ...runOptions,
-      projectId: runOptions.projectId || state.projectId
-    });
-    const problemStatement = runOptions.problemStatement || state.problemStatement || 'Build production service';
+  _executionKind(coordinator, options) {
+    if (coordinator.isFixture) return 'fixture';
+    if (typeof options.executorFn === 'function') return 'injected';
+    return options.backend === 'mock' ? 'mock' : 'provider';
+  }
 
-    let architecturePlan = null;
-    let executableTasks = [];
-
+  async _admit(state, runOptions) {
+    let coordinator;
     try {
-      const targetCheck = DeploymentManager.validateTargetCapability(runOptions.deploymentTarget || 'staging');
-      if (!targetCheck.valid) {
-        throw new Error(targetCheck.reason);
+      const target = DeploymentManager.validateTargetCapability(runOptions.deploymentTarget);
+      if (!target.valid) throw new Error(target.reason);
+      coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, {
+        ...runOptions, projectId: state.projectId
+      });
+      if (runOptions.executionKind && runOptions.executionKind !== this._executionKind(coordinator, runOptions)) {
+        throw new Error('The original execution kind is required to resume this run.');
       }
+      const problemStatement = state.problemStatement;
+      if (!problemStatement.trim() && !coordinator.isFixture) throw new Error('A complete problem statement is required.');
       const preflightArch = coordinator.archPlanner.planArchitecture({
         problemStatement,
         proposedStack: runOptions.proposedStack || state.selectedStack || state.proposedStack,
@@ -172,9 +245,22 @@ class AutonomousOrchestrator {
       if (!coordinator.isFixture && !preflightArch.supportedByIsolatedProfile) {
         throw new Error(`Unsupported isolated stack "${preflightArch.selectedStack}". The current runtime supports Node.js.`);
       }
+      await coordinator.prepareExecution(preflightArch, problemStatement);
+      coordinator.contextBuilder.buildPromptContext({ problemStatement });
+      this.lifecycle.executionGuard?.();
+      return { coordinator };
+    } catch (error) {
+      return { success: false, lifecycleState: state.lifecycleState, releaseStatus: 'ADMISSION_REJECTED',
+        error: error.message, state, metrics: coordinator?.metrics.data };
+    }
+  }
 
-      coordinator.prepareExecution(preflightArch, problemStatement);
+  async _executeFromState(state, runOptions, coordinator) {
+    const problemStatement = state.problemStatement;
+    let architecturePlan = null;
+    let executableTasks = [];
 
+    try {
       // 1. Problem Ingestion & Requirements
       if (state.currentStageIndex <= 1) {
         await coordinator.runAnalysisAndRequirements(problemStatement, runOptions, this.abortController);
@@ -202,7 +288,8 @@ class AutonomousOrchestrator {
         const planPath = path.join(this.projectDir, '03_implementation_plan.md');
         const planMarkdown = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const planDigest = crypto.createHash('sha256').update(planMarkdown).digest('hex');
-        if (state.planDigest === planDigest && Array.isArray(state.plannedTasks) && state.plannedTasks.length > 0) {
+        if (state.planDigest && Array.isArray(state.plannedTasks) && state.plannedTasks.length > 0) {
+          if (state.planDigest !== planDigest) throw new Error('The implementation plan no longer matches the journal. Restore the original plan.');
           executableTasks = state.plannedTasks;
         } else {
           executableTasks = coordinator.dagPlanner.buildExecutableDag({
@@ -329,7 +416,9 @@ class AutonomousOrchestrator {
       };
     } catch (err) {
       const current = this.lifecycle.getState();
-      if (err.message.includes('PIPELINE_ABORTED') || err.message.includes('BUDGET_EXCEEDED')) {
+      if (this.abortController.signal.aborted) {
+        // The execution owner acknowledges pause after the operation has fully unwound.
+      } else if (err.message.includes('PIPELINE_ABORTED') || err.message.includes('BUDGET_EXCEEDED')) {
         if (current.lifecycleState !== PIPELINE_STATES.PAUSED && current.lifecycleState !== PIPELINE_STATES.FAILED) {
           this.lifecycle.transition(PIPELINE_STATES.PAUSED, err.message);
         }
@@ -351,12 +440,13 @@ class AutonomousOrchestrator {
   }
 
   pause(reason = 'Paused by operator') {
-    return this.lifecycle.transition(PIPELINE_STATES.PAUSED, reason);
+    const state = this.lifecycle.requestPause(reason);
+    if (this.executionInProgress) this.abortController.abort(new Error(`PIPELINE_ABORTED: ${reason}`));
+    return state;
   }
 
   cancel(reason = 'Cancelled by operator') {
-    this.abortController.abort();
-    return this.lifecycle.transition(PIPELINE_STATES.PAUSED, reason);
+    return this.pause(reason);
   }
 
   approve(approvalId, approved = true, approver = '', comment = '', authOptions = {}) {

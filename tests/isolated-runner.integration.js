@@ -47,5 +47,5 @@ test('mock CLI completes its isolated workflow without claiming deployment', t =
   ], { encoding: 'utf8', timeout: 30000 });
   assert.equal(promotion.status, 1);
   assert.match(promotion.stdout, /DEPLOYMENT STATUS: NOT DEPLOYED/);
-  assert.match(promotion.stderr, /Deployment blocked/);
+  assert.match(promotion.stderr, /Resume cannot change the original deploymentTarget/);
 });

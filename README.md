@@ -134,7 +134,7 @@ node bin/asef.js create --dir ./simulation-workspace --backend mock --target non
   --problem "Build a minimal Node.js HTTP JSON API with health checks"
 ```
 
-For model-backed generation, configure a supported provider and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
+For model-backed generation, configure the [pinned provider, model, and estimated rates](lifecycle/06_DEPLOYMENT.md#single-host-production-release) and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
 
 `--target none` produces a workspace for inspection and verification. The `node-http-single-host-v1` production profile uses an operator-owned [release contract](lifecycle/06_DEPLOYMENT.md#single-host-production-release), an immutable Docker image, independent HTTP acceptance, and an approval scoped to the image and environment. The benchmark runs trusted fixtures. Distributed PostgreSQL task coordination and other production profiles remain outside this release boundary.
 
@@ -161,7 +161,7 @@ asef deploy sign-approval --request "$ASEF_APPROVAL_TRANSFER_DIR/approval-reques
 # Transfer only the signed token back to the controller.
 asef deploy approve --dir /srv/products/hello-api --approval-id APR-... \
   --approver alice --token-file "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
-asef pipeline resume --dir /srv/products/hello-api --backend direct-llm --target production
+asef pipeline resume --dir /srv/products/hello-api
 asef deploy status --dir /srv/products/hello-api
 ```
 

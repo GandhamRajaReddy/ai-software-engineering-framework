@@ -54,7 +54,8 @@ Core Workflow Commands (Orchestration Engine):
   pipeline advance                  Validate current stage gates and advance to next stage
   pipeline status                   Display living status, active stage, and mermaid chart
   pipeline resume                   Resume a paused, interrupted, or approved pipeline
-  pipeline pause                    Pause active pipeline execution safely at checkpoint
+  pipeline pause                    Request a pause and abort cancellable work
+  pipeline reconcile-usage <id>     Confirm uncertain provider usage using --tokens and --estimated-usd
   pipeline approve <approvalId>     Grant human approval for a pending gated operation
   pipeline rollback <stageIndex>    Rollback to an earlier stage with safe context recovery
   pipeline auto-run                 Run the isolated create workflow
@@ -230,7 +231,7 @@ function handlePipeline(args = []) {
   if (subCommand === 'execute' || subCommand === 'run-stage') {
     throw new Error('Standalone stage execution is disabled. Use create in an isolated workspace.');
   }
-  const engine = ['resume', 'approve', 'pause'].includes(subCommand) ? null : new OrchestrationEngine(targetDir);
+  const engine = ['resume', 'approve', 'pause', 'reconcile-usage'].includes(subCommand) ? null : new OrchestrationEngine(targetDir);
 
   switch (subCommand) {
     case 'start': {
@@ -284,8 +285,30 @@ function handlePipeline(args = []) {
     case 'pause': {
       const orchestrator = new AutonomousOrchestrator(targetDir);
       const state = orchestrator.pause('Paused via CLI');
-      console.log(`\n⏸️  Pipeline paused safely at Stage ${state.currentStageIndex} (State: ${state.lifecycleState})`);
+      if (state.controlStatus === 'PAUSE_REQUESTED') {
+        console.log('Pause requested. The running controller will acknowledge after active work settles.');
+      } else {
+        console.log(`Pipeline paused at Stage ${state.currentStageIndex}.`);
+      }
       return state;
+    }
+
+    case 'reconcile-usage': {
+      const id = args[1];
+      const tokens = _getFlag(args, '--tokens', '');
+      const cost = _getFlag(args, '--estimated-usd', '');
+      if (!id || !/^\d+$/.test(tokens) || !cost.trim()) {
+        throw new Error('Specify the uncertain invocation ID, --tokens, and --estimated-usd.');
+      }
+      const orchestrator = new AutonomousOrchestrator(targetDir);
+      const { MetricsCollector } = require('../engine/observability/metrics-collector');
+      const reconciled = orchestrator.lifecycle.adapter.withLock(() => {
+        if (orchestrator.lifecycle.hasActiveExecution()) throw new Error('Pause execution before reconciling provider usage.');
+        return new MetricsCollector(targetDir).reconcileInvocation(id, Number(tokens), Number(cost));
+      });
+      if (!reconciled) throw new Error('No unreconciled uncertain invocation matches this ID.');
+      console.log(`Reconciled provider invocation ${id}.`);
+      return { reconciled };
     }
 
     case 'approve': {
@@ -305,9 +328,9 @@ function handlePipeline(args = []) {
     }
 
     case 'resume': {
-      const backend = _getFlag(args, '--backend', process.env.ASEF_AGENT_BACKEND || 'direct-llm');
-      const allowMock = args.includes('--allow-mock') || backend === 'mock';
-      const target = _getFlag(args, '--target', undefined);
+      const backend = _getFlag(args, '--backend', null) ?? undefined;
+      const allowMock = (args.includes('--allow-mock') || backend === 'mock') ? true : undefined;
+      const target = _getFlag(args, '--target', null) ?? undefined;
       const orchestrator = new AutonomousOrchestrator(targetDir, { backend, allowMockFallback: allowMock });
       console.log(`\n▶️  Resuming Autonomous Orchestration Engine in ${targetDir}...`);
       return orchestrator.resume({
@@ -316,10 +339,10 @@ function handlePipeline(args = []) {
         allowMockFallback: allowMock,
         allowMockVerification: allowMock,
         persistentDeployment: args.includes('--persistent') ? true : undefined,
-        dryRunDeployment: args.includes('--dry-run'),
-        ephemeralSigningKey: args.includes('--ephemeral-key')
+        dryRunDeployment: args.includes('--dry-run') ? true : undefined,
+        ephemeralSigningKey: args.includes('--ephemeral-key') ? true : undefined
       }).then(res => {
-        _printFactorySummary(res, { isSimulation: backend === 'mock' });
+        _printFactorySummary(res, { isSimulation: (res.state?.runPolicy?.backend || backend) === 'mock' });
         if (!res.success && !res.awaitingApproval && !res.stagingReady) {
           process.exit(1);
         }
@@ -342,6 +365,8 @@ function handlePipeline(args = []) {
     case 'status':
     default: {
       const state = engine.getState();
+      const control = new AutonomousOrchestrator(targetDir).lifecycle.readControl();
+      if (control.request && !control.request.acknowledgedAt) console.log('Pause requested. Waiting for controller acknowledgement.');
       console.log(`\n📊 Pipeline Status: ${state.projectName}`);
       if (state.lifecycleState) {
         console.log(`   Lifecycle State: ${state.lifecycleState}`);
@@ -369,6 +394,11 @@ function handlePipeline(args = []) {
       if (fs.existsSync(metricsPath)) {
         try {
           const m = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
+          for (const [id, entry] of Object.entries(m.reservations || {})) {
+            if (entry.status === 'UNCERTAIN') {
+              console.log(`   Uncertain provider invocation ${id} holds ${entry.estimatedTokens} reserved tokens.`);
+            }
+          }
           if (m.tokens) {
             console.log(`\n📈 Telemetry: ${m.tokens.totalTokens || 0} tokens | Est. Cost: $${(m.estimatedCostUsd || 0).toFixed(4)} | Rework Cycles: ${m.reworkCycles || 0}`);
           }
@@ -490,7 +520,9 @@ async function handleCreate(args = []) {
   const targetDir = path.resolve(output);
   const allowMock = backend === 'mock';
   fs.mkdirSync(targetDir, { recursive: true });
-  if (fs.readdirSync(targetDir).length > 0) {
+  const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+  if (entries.some(entry => entry.name !== '.asef' || !entry.isDirectory() ||
+      fs.readdirSync(path.join(targetDir, entry.name)).length > 0)) {
     throw new Error('The output workspace is not empty. Use pipeline resume for an existing run.');
   }
 
@@ -512,7 +544,9 @@ async function handleCreate(args = []) {
     allowMockVerification: allowMock,
     persistentDeployment: args.includes('--persistent') ? true : undefined,
     dryRunDeployment: args.includes('--dry-run'),
-    ephemeralSigningKey: args.includes('--ephemeral-key')
+    ephemeralSigningKey: args.includes('--ephemeral-key'),
+    tokenBudget: args.includes('--token-budget') ? Number(_getFlag(args, '--token-budget', NaN)) : undefined,
+    costBudgetUsd: args.includes('--cost-budget-usd') ? Number(_getFlag(args, '--cost-budget-usd', NaN)) : undefined
   });
 
   _printFactorySummary(res, { isSimulation: backend === 'mock' });

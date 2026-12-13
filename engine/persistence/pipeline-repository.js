@@ -77,8 +77,8 @@ class PipelineRepository {
     }
   }
 
-  createInitialState(options = {}) {
-    const now = new Date().toISOString();
+  buildInitialState(options = {}) {
+    const now = options.createdAt || new Date().toISOString();
     const projectName = options.projectName || path.basename(this.projectDir);
     const projectId = options.projectId || projectName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
 
@@ -93,6 +93,7 @@ class PipelineRepository {
       verificationReworkCount: 0,
       deploymentReworkCount: 0,
       problemStatement: options.problemStatement || '',
+      ...(options.runPolicy ? { runPolicy: options.runPolicy } : {}),
       proposedStack: options.proposedStack || 'modern-ts-fullstack',
       selectedStack: null,
       autonomyMode: options.autonomyMode || 'autonomous',
@@ -131,7 +132,11 @@ class PipelineRepository {
       ]
     };
 
-    return this.save(initialState);
+    return initialState;
+  }
+
+  createInitialState(options = {}) {
+    return this.save(this.buildInitialState(options));
   }
 
   load(options = {}) {
@@ -186,6 +191,7 @@ class PipelineRepository {
   validateTransition(currentState, targetState) {
     const current = currentState || PIPELINE_STATES.CREATED;
     if (current === targetState) return true;
+    if (targetState === PIPELINE_STATES.PAUSED && current !== PIPELINE_STATES.COMPLETED) return true;
     const allowed = PIPELINE_TRANSITIONS[current] || [];
     if (!allowed.includes(targetState)) {
       throw new Error(`Invalid pipeline lifecycle transition: Cannot transition from ${current} to ${targetState}`);
@@ -251,45 +257,39 @@ class PipelineRepository {
     }
 
     return this.adapter.withLock(() => {
-      const createdEvent = events.find(e => e.type === 'PIPELINE_CREATED');
-      const baseOpts = createdEvent && createdEvent.payload ? {
-        projectId: createdEvent.payload.projectId,
-        autonomyMode: createdEvent.payload.autonomyMode,
-        approvalPolicy: createdEvent.payload.approvalPolicy,
-        deploymentTarget: createdEvent.payload.deploymentTarget
-      } : {};
-
-      let snapshotCorruptOrMissing = !fs.existsSync(this.stateFile);
-      let state = null;
-      if (!snapshotCorruptOrMissing) {
-        try {
-          state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
-        } catch (e) {
-          snapshotCorruptOrMissing = true;
+      const genesis = events.find(event => event.type === 'PIPELINE_CREATED');
+      const manifest = genesis?.payload?.manifest;
+      if (manifest && manifest.version !== 1) throw new Error('Unsupported pipeline run manifest version.');
+      let state;
+      try {
+        state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      } catch (error) {
+        if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+      }
+      let modified = !state;
+      if (!state) {
+        if (!manifest) throw new Error('Cannot restore the pipeline: the original run manifest is missing.');
+        state = this.buildInitialState(manifest.intent);
+      }
+      if (manifest) {
+        for (const [key, value] of Object.entries(manifest.intent)) {
+          if (JSON.stringify(state[key]) !== JSON.stringify(value)) {
+            state[key] = value;
+            modified = true;
+          }
         }
       }
-      if (!state) {
-        state = this.createInitialState(baseOpts);
-      }
 
-      let modified = snapshotCorruptOrMissing;
       let replayedReworkCount = 0;
       let replayedDeployReworkCount = 0;
       let replayedVerifyReworkCount = 0;
-
-      const sorted = [...events].sort((a, b) => {
-        if (typeof a.sequence === 'number' && typeof b.sequence === 'number') {
-          return a.sequence - b.sequence;
-        }
-        return String(a.timestamp || '').localeCompare(String(b.timestamp || ''));
-      });
 
       const knownTransitions = new Set(
         (state.stateTransitions || []).map(t => `${t.to}@${t.timestamp || ''}`)
       );
 
-      for (const ev of sorted) {
-        if (ev.type && ev.type.startsWith('STATE_') && ev.pipeline_state) {
+      for (const ev of events) {
+        if ((ev.type.startsWith('STATE_') || ev.type === 'CRASH_RECOVERY') && ev.pipeline_state) {
           if (ev.pipeline_state === PIPELINE_STATES.REWORK_REQUIRED) {
             replayedReworkCount++;
             if (ev.payload && ev.payload.reworkKind === 'deployment') replayedDeployReworkCount++;

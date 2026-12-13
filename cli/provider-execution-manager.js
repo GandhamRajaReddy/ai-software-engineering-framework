@@ -79,10 +79,16 @@ class ProviderExecutionManager {
         provider: result.provider || targetBackend,
         model: result.model || null,
         usage: result.usage || null,
+        requestId: result.requestId || null,
+        completionId: result.completionId || null,
+        finishReason: result.finishReason || null,
+        refused: Boolean(result.refused),
         isMock: targetBackend === 'mock',
         fallbackChain
       };
     }
+
+    if (options.strictProvider) throw new Error(result.error || 'Pinned provider dispatch failed.');
 
     // 2. Select next healthy fallback provider
     const candidateFallbacks = [
@@ -310,7 +316,11 @@ class ProviderExecutionManager {
         content,
         provider: response.provider || 'direct-llm',
         model: response.model || null,
-        usage: response.usage || null
+        usage: response.usage || null,
+        requestId: response.requestId,
+        completionId: response.completionId,
+        finishReason: response.finishReason,
+        refused: response.refused
       };
     } catch (e) {
       return { success: false, error: `Direct LLM client error: ${e.message}` };

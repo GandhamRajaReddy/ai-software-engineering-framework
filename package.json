@@ -32,7 +32,7 @@
     "benchmarks", "bin", "cli", "contracts", "engine", "lifecycle", "resources", "skills"
   ],
   "scripts": {
-    "test": "node --test tests/cli.test.js tests/skillspector.test.js tests/stack-evaluator.test.js tests/verification.test.js tests/orchestration.test.js tests/image-generator.test.js tests/agent-execution.test.js tests/backend-skills.test.js tests/orchestrator-runtime-hardening.test.js tests/orchestrator-integration.test.js tests/orchestrator-control-plane.test.js tests/autonomous-engine.test.js tests/hardening-adversarial.test.js tests/production-readiness.test.js tests/operator-identity.test.js tests/production-approval.test.js tests/production-recovery.test.js tests/workflow-contract.test.js",
+    "test": "node --test tests/cli.test.js tests/skillspector.test.js tests/stack-evaluator.test.js tests/verification.test.js tests/orchestration.test.js tests/image-generator.test.js tests/agent-execution.test.js tests/backend-skills.test.js tests/orchestrator-runtime-hardening.test.js tests/orchestrator-integration.test.js tests/orchestrator-control-plane.test.js tests/autonomous-engine.test.js tests/hardening-adversarial.test.js tests/production-readiness.test.js tests/operator-identity.test.js tests/production-approval.test.js tests/production-recovery.test.js tests/workflow-contract.test.js tests/orchestration-durability.test.js",
     "test:production": "bash scripts/smoke-package.sh --production",
     "test:isolation": "node --test tests/isolated-runner.integration.js",
     "test:package": "bash scripts/smoke-package.sh",

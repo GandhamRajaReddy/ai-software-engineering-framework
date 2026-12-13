@@ -11,6 +11,7 @@ const { validatePathContainment } = require('../../cli/artifact-integrity-manage
  */
 
 const fs = require('fs');
+const { createHash } = require('node:crypto');
 const path = require('path');
 const { RequirementsPlanner } = require('./requirements-planner');
 
@@ -19,6 +20,7 @@ class ContextBuilder {
     this.projectDir = path.resolve(projectDir);
     this.skillRegistry = options.skillRegistry || null;
     this.agentRegistry = options.agentRegistry || null;
+    this.templateRegistry = options.templateRegistry || null;
     this.productionContract = options.productionContract || null;
   }
 
@@ -113,7 +115,25 @@ class ContextBuilder {
   /**
    * Assembles a token-budgeted specialist prompt for any lifecycle stage or DAG task
    */
-  buildPrompt({
+  buildPrompt(options) {
+    return this.buildPromptContext(options).prompt;
+  }
+
+  stageGuidance(stage, agentName) {
+    const agent = this.agentRegistry?.getAgent(agentName);
+    const template = stage?.template && this.templateRegistry?.getContractTemplate(stage.template);
+    if (stage?.template && this.templateRegistry && !template) throw new Error(`Missing stage template: ${stage.template}`);
+    return {
+      agentId: agent?.agent_id || agentName,
+      role: agent?.role || null,
+      personaExcerpt: agent?.promptExcerpt || '',
+      stageId: stage?.id || null,
+      templatePath: template ? stage.template : null,
+      templateContent: template?.content || ''
+    };
+  }
+
+  buildPromptContext({
     stage,
     task = null,
     assignedAgent = null,
@@ -129,13 +149,30 @@ class ContextBuilder {
     const agentName = assignedAgent || (task && task.assignedAgent) || (stage && stage.agent) || 'Senior Builder';
     const agentMeta = this.agentRegistry ? this.agentRegistry.getAgent(agentName) : null;
 
-    let sections = [];
+    const guidance = this.stageGuidance(stage, agentName);
+    const sections = [];
+    const hash = value => createHash('sha256').update(value).digest('hex');
+    const provenance = {
+      version: 1,
+      agentId: guidance.agentId,
+      stageId: guidance.stageId,
+      personaDigest: guidance.personaExcerpt ? hash(guidance.personaExcerpt) : null,
+      templatePath: guidance.templatePath,
+      templateDigest: guidance.templateContent ? hash(guidance.templateContent) : null,
+      skillContextDigest: null,
+      skills: []
+    };
     sections.push(`You are operating as specialist persona: "${agentMeta ? agentMeta.name : agentName}".`);
     if (agentMeta && agentMeta.role) {
       sections.push(`Role: ${agentMeta.role}`);
     }
+    if (guidance.personaExcerpt) sections.push(`## Bundled persona guidance\n${guidance.personaExcerpt}`);
     if (stage) {
-      sections.push(`Lifecycle Stage: Stage ${stage.index} - ${stage.name} (${stage.id})`);
+      sections.push(`Lifecycle Stage: Stage ${stage.index} - ${stage.name} (${stage.id})\n${stage.description || ''}`);
+      if (guidance.templateContent) {
+        sections.push(`## Stage template reference\nUse this reference where applicable to the assigned work. ` +
+          `The strict delivery contract below defines which files to emit.\n${guidance.templateContent}`);
+      }
     }
     if (task) {
       sections.push(`Task ID: ${task.id} | Title: ${task.name}`);
@@ -174,7 +211,7 @@ class ContextBuilder {
       if (mandatoryItems.length > 0) {
         sections.push(`\n## 0. Mandatory Constraints (Protected Non-Truncatable)\n${mandatoryItems.join('\n')}`);
       }
-      sections.push(`\n## 1. Problem Statement & Business Constraints\n${problemStatement.slice(0, 1500)}`);
+      sections.push(`\n## 1. Problem Statement & Business Constraints\n${problemStatement}`);
     }
 
     const reqSummary = this.extractRequirementsSummary(Math.floor(tokenBudget * 1.2));
@@ -227,6 +264,8 @@ class ContextBuilder {
         : { promptContext: '', loadedSkills: [] };
       if (extras.promptContext) sections.push(`\n${extras.promptContext}`);
       this.lastLoadedSkills = [...new Set([...mandatoryNames, ...extras.loadedSkills])];
+      provenance.skills = this.lastLoadedSkills;
+      provenance.skillContextDigest = hash(JSON.stringify([requiredText, extras.promptContext]));
     } else {
       this.lastLoadedSkills = [];
     }
@@ -242,7 +281,11 @@ class ContextBuilder {
       `\`\`\`filepath:relative/path/to/file.ext\n[complete file contents]\n\`\`\`\n` +
       `4. Required Output Targets: \`${expectedOutputs}\``);
 
-    return sections.join('\n');
+    const prompt = sections.join('\n');
+    if (Buffer.byteLength(prompt) > tokenBudget * 4) {
+      throw new Error('The complete stage context exceeds the prompt budget. Split the problem or contract before dispatch.');
+    }
+    return { prompt, provenance };
   }
 }
 

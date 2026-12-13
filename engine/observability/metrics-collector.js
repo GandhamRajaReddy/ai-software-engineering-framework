@@ -13,7 +13,7 @@ class MetricsCollector {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.metricsFile = path.join(this.projectDir, '.asef', 'metrics.json');
-    this.tokenBudget = options.tokenBudget || 500000;
+    this.tokenBudget = options.tokenBudget ?? 500000;
     this.costBudgetUsd = options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0;
     this.lock = new FileLock(this.metricsFile + '.lock');
     this.data = this._loadOrInit();
@@ -59,7 +59,7 @@ class MetricsCollector {
     });
   }
 
-  reserveBudget({ estimatedTokens = 0, estimatedCostUsd = 0, taskId = null } = {}) {
+  reserveBudget({ estimatedTokens = 0, estimatedCostUsd = 0, taskId = null, invocation = null } = {}) {
     if (!Number.isSafeInteger(estimatedTokens) || estimatedTokens < 0 ||
         !Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) throw new Error('Invalid budget reservation.');
     return this._update(() => {
@@ -74,7 +74,7 @@ class MetricsCollector {
           reason: `BUDGET_EXCEEDED: Projected tokens (${projectedTokens}) exceed tokenBudget (${this.tokenBudget}).`
         };
       }
-      if (this.costBudgetUsd > 0 && projectedCost > this.costBudgetUsd) {
+      if (projectedCost > this.costBudgetUsd || (this.costBudgetUsd === 0 && estimatedCostUsd > 0)) {
         return {
           allowed: false,
           reason: `BUDGET_EXCEEDED: Projected cost ($${projectedCost}) exceeds costBudgetUsd ($${this.costBudgetUsd}).`
@@ -85,6 +85,7 @@ class MetricsCollector {
       if (!this.data.reservations) this.data.reservations = {};
       this.data.reservations[reservationId] = {
         taskId,
+        ...(invocation ? { invocation, status: 'RESERVED' } : {}),
         estimatedTokens,
         estimatedCostUsd,
         createdAt: new Date().toISOString()
@@ -95,15 +96,77 @@ class MetricsCollector {
     });
   }
 
-  releaseReservation(reservationId, actual = null) {
+  markDispatched(reservationId) {
     return this._update(() => {
-      const reservations = this.data.reservations || {};
-      const entry = reservations[reservationId];
+      const entry = this.data.reservations?.[reservationId];
+      if (entry?.status !== 'RESERVED') throw new Error('Invalid provider dispatch reservation.');
+      entry.status = 'DISPATCHED';
+      entry.dispatchedAt = new Date().toISOString();
+    });
+  }
+
+  _finishReservation(reservationId, entry, status, actual = null, outcome = {}) {
+    this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - entry.estimatedTokens);
+    this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - entry.estimatedCostUsd).toFixed(6)));
+    delete this.data.reservations[reservationId];
+    if (entry.invocation || status === 'RECONCILED') {
+      this.data.invocations ||= {};
+      this.data.invocations[reservationId] = {
+        ...entry, status, outcome, usage: actual?.usage || null,
+        estimatedCostUsd: actual?.costUsd ?? entry.estimatedCostUsd,
+        completedAt: new Date().toISOString()
+      };
+    }
+    if (actual) this._recordUsage(actual);
+  }
+
+  releaseReservation(reservationId, actual = null, outcome = {}) {
+    return this._update(() => {
+      const entry = this.data.reservations?.[reservationId];
       if (!entry) return false;
-      this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - entry.estimatedTokens);
-      this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - entry.estimatedCostUsd).toFixed(6)));
-      delete reservations[reservationId];
-      if (actual) this._recordUsage(actual);
+      this._finishReservation(reservationId, entry, actual ? 'SETTLED' : 'NOT_DISPATCHED', actual, outcome);
+      return true;
+    });
+  }
+
+  markUncertain(reservationId, outcome = {}) {
+    return this._update(() => {
+      const entry = this.data.reservations?.[reservationId];
+      if (!entry || entry.status === 'UNCERTAIN') return false;
+      if (entry.status === 'RESERVED') {
+        this._finishReservation(reservationId, entry, 'NOT_DISPATCHED', null, outcome);
+      } else {
+        entry.status = 'UNCERTAIN';
+        entry.outcome = outcome;
+      }
+      return true;
+    });
+  }
+
+  recoverInvocations() {
+    if (!fs.existsSync(this.metricsFile)) return;
+    this._update(() => {
+      for (const [id, entry] of Object.entries(this.data.reservations || {})) {
+        if (entry.status === 'RESERVED') {
+          this._finishReservation(id, entry, 'NOT_DISPATCHED', null, { reason: 'Controller interrupted before dispatch' });
+        } else if (entry.status !== 'UNCERTAIN') {
+          entry.status = 'UNCERTAIN';
+          entry.outcome = { reason: 'Controller interrupted with unconfirmed provider usage' };
+        }
+      }
+    });
+  }
+
+  reconcileInvocation(reservationId, totalTokens, estimatedCostUsd) {
+    if (!Number.isSafeInteger(totalTokens) || totalTokens < 0 || !Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) {
+      throw new Error('Reconciliation requires a nonnegative token count and estimated USD cost.');
+    }
+    return this._update(() => {
+      const entry = Object.hasOwn(this.data.reservations || {}, reservationId) ? this.data.reservations[reservationId] : null;
+      if (entry?.status !== 'UNCERTAIN') return false;
+      this._finishReservation(reservationId, entry, 'RECONCILED', {
+        provider: entry.invocation?.provider || 'direct-llm', usage: { totalTokens }, costUsd: estimatedCostUsd
+      }, { ...entry.outcome, usageSource: 'operator-confirmed' });
       return true;
     });
   }
@@ -163,7 +226,7 @@ class MetricsCollector {
     const effectiveTokens = this.data.tokens.totalTokens + (this.data.reservedTokens || 0);
     const effectiveCost = Number((this.data.estimatedCostUsd + (this.data.reservedCostUsd || 0)).toFixed(6));
     const tokenExceeded = effectiveTokens > this.tokenBudget;
-    const costExceeded = this.costBudgetUsd > 0 && effectiveCost > this.costBudgetUsd;
+    const costExceeded = effectiveCost > this.costBudgetUsd;
     return {
       withinBudget: !tokenExceeded && !costExceeded,
       tokenExceeded,

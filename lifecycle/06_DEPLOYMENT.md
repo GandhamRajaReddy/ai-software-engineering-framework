@@ -64,7 +64,26 @@ Replace the public-key placeholder below with that operator's complete SPKI publ
 }
 ```
 
-With a configured model provider and `ASEF_RUNNER_IMAGE`, run `asef create --dir /srv/products/hello-api --target production --problem "Build a Node HTTP greeting API"`. For an existing source workspace with the same requirement IDs, run `asef deploy promote --dir /srv/products/hello-api`. Qualification packages only the declared files and runs every mandatory case against the image on a private Docker network. The result includes the candidate's image ID and an approval ID.
+For model-backed generation, set `ASEF_LLM_PROVIDER` to `openai`, `anthropic`, `groq`, `gemini`, or `openrouter`. Set `ASEF_LLM_MODEL` to an exact model identifier and supply the matching credential from the controller environment. The provider selection is fixed for the run. Configure `ASEF_LLM_PRICING` with the estimated rates you use for budgeting, for example:
+
+```json
+{
+  "version": "operator-rate-card-v1",
+  "provider": "openai",
+  "model": "<exact-model-id>",
+  "inputUsdPerMillion": 0,
+  "outputUsdPerMillion": 0
+}
+```
+
+Replace the example rates with your verified rates and use the same model ID in both settings. ASEF records reported token usage and estimated USD cost. Use provider records for confirmed billing. `asef create` accepts `--token-budget` and `--cost-budget-usd`, which default to 500,000 tokens and USD 10 in estimated cost. Admission checks the pinned runner and runtime images, Docker and `flock` access, contract identity, provider credentials, and budget settings before dispatch.
+
+```bash
+asef create --dir /srv/products/hello-api --backend direct-llm --target production \
+  --problem "Build a stateless Node HTTP greeting API without a database"
+```
+
+For an existing source workspace with the same requirement IDs, run `asef deploy promote --dir /srv/products/hello-api`. Qualification packages the declared files and runs every mandatory case against the image on a private Docker network. A case with a string body sends its UTF-8 bytes. Other JSON values are serialized as JSON, and an omitted or null body sends no payload. Staged and routed probes use the same serialization and a deadline that includes the complete response. The qualification result includes the candidate image ID and an approval ID.
 
 Export the public request on the controller, setting `APPROVAL_ID` to the returned ID:
 

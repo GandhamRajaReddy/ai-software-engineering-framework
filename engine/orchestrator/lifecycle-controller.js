@@ -4,6 +4,9 @@
  * and schema-bound event emission via PipelineRepository & EventStore.
  */
 
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { PIPELINE_STATES, PipelineRepository } = require('../persistence/pipeline-repository');
 const { EventStore } = require('../persistence/event-store');
 const { TaskRepository } = require('../persistence/task-repository');
@@ -14,8 +17,9 @@ const { computeSourceTreeHash, getValidEvidence } = require('../../cli/evidence-
 
 class LifecycleController {
   constructor(projectDir, options = {}) {
-    this.projectDir = projectDir;
+    this.projectDir = path.resolve(projectDir);
     this.options = options;
+    this.controlFile = path.join(projectDir, '.asef', 'run-control.json');
     this.schemaValidator = options.schemaValidator || new SchemaValidator();
     this.adapter = createPersistenceAdapter(projectDir, options);
     this.pipelineRepo = options.pipelineRepo || new PipelineRepository(projectDir, {
@@ -45,29 +49,132 @@ class LifecycleController {
 
   initializePipeline(options = {}) {
     return this.adapter.withLock(() => {
-      const state = this.pipelineRepo.createInitialState(options);
+      if (this.eventStore.readVerified().some(event => event.type === 'PIPELINE_CREATED')) {
+        throw new Error('A pipeline already exists in this workspace. Use pipeline resume.');
+      }
+      const state = this.pipelineRepo.buildInitialState(options);
+      const { projectId, projectName, problemStatement, proposedStack, autonomyMode, approvalPolicy,
+        verificationMode, deploymentTarget, createdAt, runPolicy } = state;
       this.eventStore.append({
         type: 'PIPELINE_CREATED',
         pipelineState: state.lifecycleState,
         stageIndex: 0,
         actor: 'orchestrator',
         payload: {
-          projectId: state.projectId,
-          autonomyMode: state.autonomyMode,
-          approvalPolicy: state.approvalPolicy,
-          deploymentTarget: state.deploymentTarget
+          projectId, autonomyMode, approvalPolicy, deploymentTarget,
+          manifest: {
+            version: 1,
+            intent: { projectId, projectName, problemStatement, proposedStack, autonomyMode, approvalPolicy,
+              verificationMode, deploymentTarget, createdAt, ...(runPolicy ? { runPolicy } : {}) }
+          }
         }
       });
-      return state;
+      return this.pipelineRepo.save(state);
+    });
+  }
+
+  readControl() {
+    return this.adapter.readJsonSafe(this.controlFile, { owner: null, request: null });
+  }
+
+  hasActiveExecution() {
+    return this._ownerIsAlive(this.readControl().owner);
+  }
+
+  _ownerIsAlive(owner) {
+    if (!owner) return false;
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw new Error('Invalid pipeline execution owner.');
+    try {
+      process.kill(owner.pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      if (error.code === 'EPERM') return true;
+      throw error;
+    }
+  }
+
+  claimExecution(resume) {
+    return this.adapter.withLock(() => {
+      let control = this.readControl();
+      if (this._ownerIsAlive(control.owner)) throw new Error('A pipeline operation is already running in this workspace.');
+      if (control.request && !resume) throw new Error('The pipeline is paused. Use pipeline resume.');
+      if (control.request) {
+        const events = this.eventStore.readVerified({ requiredEventTypes: ['PIPELINE_CREATED'] });
+        this.pipelineRepo.reconcileFromEvents(events);
+        this.settleExecution(control.owner?.id);
+        control = { owner: null, request: null };
+      }
+      const owner = { id: randomUUID(), pid: process.pid };
+      this.adapter.writeJsonAtomic(this.controlFile, { ...control, owner });
+      return owner.id;
+    });
+  }
+
+  requestPause(reason) {
+    return this.adapter.withLock(() => {
+      const control = this.readControl();
+      const events = this.eventStore.readVerified({ requiredEventTypes: ['PIPELINE_CREATED'] });
+      const active = this._ownerIsAlive(control.owner);
+      const state = active ? this.getState() : this.pipelineRepo.reconcileFromEvents(events).state;
+      if (state.lifecycleState === PIPELINE_STATES.COMPLETED) throw new Error('The pipeline has already completed.');
+      control.request ||= { id: randomUUID(), reason, requestedAt: new Date().toISOString() };
+      this.adapter.writeJsonAtomic(this.controlFile, control);
+      if (active) return { ...state, controlStatus: 'PAUSE_REQUESTED' };
+      return this.settleExecution(control.owner?.id);
+    });
+  }
+
+  settleExecution(ownerId) {
+    return this.adapter.withLock(() => {
+      const control = this.readControl();
+      if (control.owner?.id !== ownerId) throw new Error('Pipeline execution ownership changed.');
+      let paused = null;
+      if (control.request) {
+        const state = this.pipelineRepo.load();
+        if (state.lifecycleState !== PIPELINE_STATES.COMPLETED) {
+          paused = this.transition(PIPELINE_STATES.PAUSED, control.request.reason, null, {
+            idempotencyKey: `pause:${control.request.id}`
+          });
+          control.request.acknowledgedAt ||= new Date().toISOString();
+        } else {
+          control.request = null;
+        }
+      }
+      if (control.request) this.adapter.writeJsonAtomic(this.controlFile, { ...control, owner: null });
+      else fs.rmSync(this.controlFile, { force: true });
+      return paused;
     });
   }
 
   getState() {
+    if (!fs.existsSync(this.pipelineRepo.stateFile)) {
+      return this.adapter.withLock(() => {
+        const events = this.eventStore.readVerified();
+        if (events.length) return this.pipelineRepo.reconcileFromEvents(events).state;
+        return this.pipelineRepo.load();
+      });
+    }
     return this.pipelineRepo.load();
   }
 
   saveState(state) {
-    return this.pipelineRepo.save(state);
+    return this.adapter.withLock(() => {
+      this.executionGuard?.();
+      return this.pipelineRepo.save(state);
+    });
+  }
+
+  recordPlan(planDigest, plannedTasks) {
+    return this.adapter.withLock(() => {
+      this.executionGuard?.();
+      const state = this.getState();
+      this.eventStore.append({
+        type: 'PLAN_RECORDED', pipelineState: state.lifecycleState, stageIndex: 3,
+        actor: 'task_planner', payload: { planDigest, plannedTasks }
+      });
+      return this.saveState({ ...state, planDigest, plannedTasks });
+    });
   }
 
   recordCandidateRework(pending) {
@@ -112,8 +219,11 @@ class LifecycleController {
     let sawRework = false;
     let pending = null;
     let reference;
+    let plan;
     for (const event of events) {
-      if (event.type === 'CANDIDATE_REWORK_PENDING') {
+      if (event.type === 'PLAN_RECORDED') {
+        plan = event.payload;
+      } else if (event.type === 'CANDIDATE_REWORK_PENDING') {
         pending = event.payload.pending;
         sawRework = true;
       } else if (event.type === 'CANDIDATE_REWORK_VERIFIED' && pending?.cycle === event.payload.cycle) {
@@ -133,6 +243,12 @@ class LifecycleController {
       state.releaseReference = reference;
       changed = true;
     }
+    if (plan && (state.planDigest !== plan.planDigest ||
+        JSON.stringify(state.plannedTasks) !== JSON.stringify(plan.plannedTasks))) {
+      state.planDigest = plan.planDigest;
+      state.plannedTasks = plan.plannedTasks;
+      changed = true;
+    }
     if (changed) this.saveState(state);
     return changed;
   }
@@ -145,6 +261,7 @@ class LifecycleController {
    */
   transition(targetState, reason = null, stageIndex = null, extra = {}) {
     return this.adapter.withLock(() => {
+      this.executionGuard?.();
       const preState = this.pipelineRepo.load();
       this.pipelineRepo.validateTransition(preState.lifecycleState, targetState);
 
@@ -170,6 +287,7 @@ class LifecycleController {
 
   markStageCompleted(stageIndex, artifacts = [], extra = {}) {
     return this.adapter.withLock(() => {
+      this.executionGuard?.();
       const state = this.getState();
       const stage = state.stages[stageIndex];
       if (stage) {
@@ -251,6 +369,7 @@ class LifecycleController {
   }
 
   invalidateStaleVerification(reason = 'Source tree changed after verification') {
+    this.executionGuard?.();
     const state = this.getState();
     this.eventStore.append({
       type: 'STALE_VERIFICATION_DETECTED',
@@ -275,7 +394,11 @@ class LifecycleController {
   }
 
   recoverIfInterrupted() {
-    const events = this.eventStore.readAll();
+    return this.adapter.withLock(() => this._recoverIfInterrupted());
+  }
+
+  _recoverIfInterrupted() {
+    const events = this.eventStore.readVerified({ requiredEventTypes: ['PIPELINE_CREATED'] });
     const reconcile = this.pipelineRepo.reconcileFromEvents(events);
     const workflowMetadataRecovered = this._restoreWorkflowMetadata(events);
     const recovery = this.pipelineRepo.recoverInterrupted();

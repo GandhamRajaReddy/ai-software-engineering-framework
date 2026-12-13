@@ -153,7 +153,7 @@ function fixture(t) {
       live.State.Running = true;
       return live.Id;
     }
-    if (args[0] === 'run' && args.includes('--rm')) {
+    if (args[0] === 'run' && args.includes('--entrypoint=node') && args.includes('-e')) {
       const runtime = lookup(args.at(-2));
       if (!runtime?.State.Running) throw new Error('Candidate runtime unavailable');
       const image = images.get(runtime.Image);

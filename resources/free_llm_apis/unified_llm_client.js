@@ -14,6 +14,11 @@ class UnifiedLLMClient {
     this.defaultTimeoutMs = config.timeoutMs || 120000;
   }
 
+  hasCredentials(provider) {
+    return ['anthropic', 'openai', 'groq', 'gemini', 'openrouter'].includes(provider) &&
+      Boolean(this[provider + 'Key']);
+  }
+
   async complete(messages, options = {}) {
     return this.chatCompletion(messages, options);
   }
@@ -30,6 +35,9 @@ class UnifiedLLMClient {
       { id: 'openrouter', key: this.openrouterKey, fn: () => this._callOpenRouter(messages, options) }
     ];
 
+    if (options.strictProvider && (!preferred || !this.hasCredentials(preferred))) {
+      throw new Error('The pinned LLM provider lacks configured credentials.');
+    }
     if (preferred) {
       chains.sort((a, b) => (a.id === preferred ? -1 : b.id === preferred ? 1 : 0));
     }
@@ -39,7 +47,7 @@ class UnifiedLLMClient {
     let attempts = 0;
     for (const p of chains) {
       signal.throwIfAborted();
-      if (!p.key) continue;
+      if (!p.key || (options.strictProvider && p.id !== preferred)) continue;
       if (attempts >= (options.maxProviderAttempts || chains.length)) break;
       attempts++;
       const startTime = Date.now();
@@ -91,7 +99,7 @@ class UnifiedLLMClient {
     });
 
     if (!res.ok) {
-      throw new Error(`Anthropic HTTP ${res.status}: ${await res.text()}`);
+      throw new Error(`Anthropic HTTP ${res.status}`);
     }
 
     const data = await res.json();
@@ -101,7 +109,11 @@ class UnifiedLLMClient {
 
     return {
       provider: 'anthropic',
-      model: data.model || body.model,
+      model: data.model || (options.strictProvider ? null : body.model),
+      requestId: res.headers?.get('request-id') || null,
+      completionId: data.id || null,
+      finishReason: data.stop_reason || null,
+      refused: data.stop_reason === 'refusal',
       content: text,
       usage: {
         promptTokens,
@@ -128,7 +140,7 @@ class UnifiedLLMClient {
     });
 
     if (!res.ok) {
-      throw new Error(`OpenAI HTTP ${res.status}: ${await res.text()}`);
+      throw new Error(`OpenAI HTTP ${res.status}`);
     }
 
     const data = await res.json();
@@ -138,7 +150,11 @@ class UnifiedLLMClient {
     return {
       provider: 'openai',
       model: data.model,
-      content: data.choices[0].message.content,
+      requestId: res.headers?.get('x-request-id') || null,
+      completionId: data.id || null,
+      finishReason: data.choices?.[0]?.finish_reason || null,
+      refused: Boolean(data.choices?.[0]?.message?.refusal),
+      content: data.choices?.[0]?.message?.content || '',
       usage: {
         promptTokens,
         completionTokens,
@@ -164,8 +180,7 @@ class UnifiedLLMClient {
     });
 
     if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Groq HTTP ${res.status}: ${errText}`);
+      throw new Error(`Groq HTTP ${res.status}`);
     }
 
     const data = await res.json();
@@ -175,7 +190,11 @@ class UnifiedLLMClient {
     return {
       provider: 'groq',
       model: data.model,
-      content: data.choices[0].message.content,
+      requestId: res.headers?.get('x-request-id') || null,
+      completionId: data.id || null,
+      finishReason: data.choices?.[0]?.finish_reason || null,
+      refused: Boolean(data.choices?.[0]?.message?.refusal),
+      content: data.choices?.[0]?.message?.content || '',
       usage: {
         promptTokens,
         completionTokens,
@@ -202,17 +221,16 @@ class UnifiedLLMClient {
       body.systemInstruction = { parts: [{ text: systemMsg.content }] };
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${this.geminiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.geminiKey },
       body: JSON.stringify(body),
       signal: this._getSignal(options)
     });
 
     if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Gemini HTTP ${res.status}: ${errText}`);
+      throw new Error(`Gemini HTTP ${res.status}`);
     }
 
     const data = await res.json();
@@ -223,7 +241,11 @@ class UnifiedLLMClient {
 
     return {
       provider: 'gemini',
-      model: modelName,
+      model: data.modelVersion || (options.strictProvider ? null : modelName),
+      requestId: res.headers?.get('x-request-id') || null,
+      completionId: data.responseId || null,
+      finishReason: data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || null,
+      refused: Boolean(data.promptFeedback?.blockReason),
       content: text,
       usage: {
         promptTokens,
@@ -250,8 +272,7 @@ class UnifiedLLMClient {
     });
 
     if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenRouter HTTP ${res.status}: ${errText}`);
+      throw new Error(`OpenRouter HTTP ${res.status}`);
     }
 
     const data = await res.json();
@@ -261,7 +282,11 @@ class UnifiedLLMClient {
     return {
       provider: 'openrouter',
       model: data.model,
-      content: data.choices[0].message.content,
+      requestId: res.headers?.get('x-request-id') || null,
+      completionId: data.id || null,
+      finishReason: data.choices?.[0]?.finish_reason || null,
+      refused: Boolean(data.choices?.[0]?.message?.refusal),
+      content: data.choices?.[0]?.message?.content || '',
       usage: {
         promptTokens,
         completionTokens,

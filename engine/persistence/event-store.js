@@ -60,7 +60,7 @@ class EventStore {
   }) {
     return this.adapter.withLock(() => {
       this.ensureDir();
-      const existing = this.readAll();
+      const existing = this.readVerified();
 
       if (idempotencyKey) {
         const duplicate = existing.find(e => e.idempotency_key === idempotencyKey);
@@ -114,7 +114,14 @@ class EventStore {
   /**
    * Verifies hash chain, sequence monotonicity, optional HMAC integrity, and minimum lifecycle provenance
    */
-  verifyIntegrity({ requireNonEmpty = false, requiredEventTypes = [] } = {}) {
+  readVerified(options = {}) {
+    const readRes = this.adapter.readEventsStrict(this.eventsFile);
+    const result = this._verifyRecords(readRes, options);
+    if (!result.valid) throw new Error(`[EventStore] ${result.reason}`);
+    return readRes.events;
+  }
+
+  verifyIntegrity(options = {}) {
     let readRes;
     try {
       readRes = this.adapter.readEventsStrict(this.eventsFile);
@@ -125,6 +132,10 @@ class EventStore {
       };
     }
 
+    return this._verifyRecords(readRes, options);
+  }
+
+  _verifyRecords(readRes, { requireNonEmpty = false, requiredEventTypes = [] } = {}) {
     const events = readRes.events;
     if (requireNonEmpty && events.length === 0) {
       return {
@@ -140,11 +151,11 @@ class EventStore {
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      if (ev.sequence !== undefined && ev.sequence !== i) {
+      if (!ev || ev.sequence !== i) {
         return {
           valid: false,
           brokenAtSequence: i,
-          reason: `Sequence discontinuity at index ${i}: found sequence ${ev.sequence}`
+          reason: `Sequence discontinuity at index ${i}: found sequence ${ev?.sequence}`
         };
       }
       if (ev.prev_hash !== expectedPrev) {
@@ -165,8 +176,11 @@ class EventStore {
         };
       }
 
+      if (hmacSig && !this.hmacKey) {
+        return { valid: false, reason: `A journal HMAC key is required at sequence ${i}.` };
+      }
       if (this.hmacKey) {
-        if (!hmacSig) {
+        if (typeof hmacSig !== 'string' || !hmacSig) {
           return {
             valid: false,
             brokenAtSequence: i,

@@ -223,12 +223,13 @@ test('requirements constraints, stack fidelity, context truncation protection, s
   assert.equal(goArch.supportedByIsolatedProfile, false);
 
   const cb = new ContextBuilder(workspace(t));
-  const prompt = cb.buildPrompt({
+  const inputs = {
     stage: { index: 4, name: 'Impl', agent: 'senior_builder' },
     problemStatement: 'Build a Go stateless API using SQLite only. ' + 'Long product background. '.repeat(90) + ' MUST NOT use PostgreSQL. Avoid Redis.',
     priorArtifactContent: 'HUGE HISTORY '.repeat(600),
-    tokenBudget: 150
-  });
+  };
+  assert.throws(() => cb.buildPrompt({ ...inputs, tokenBudget: 150 }), /prompt budget/i);
+  const prompt = cb.buildPrompt(inputs);
   assert.match(prompt, /Mandatory Constraints/i);
   assert.match(prompt, /Avoid Redis/i);
 

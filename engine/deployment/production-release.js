@@ -15,7 +15,7 @@ const {
   validateOperators, createApprovalRequest, signOperatorApproval, verifyOperatorApproval
 } = require('../governance/operator-identity');
 const { atomicWriteFileSync, appendLineDurableSync } = require('../persistence/persistence-adapter');
-const { HealthChecker } = require('./health-checker');
+const { HealthChecker, requestOnce } = require('./health-checker');
 
 const runFile = promisify(execFile);
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
@@ -119,7 +119,7 @@ class ProductionRelease {
     validateContract(this.contract, this.projectDir);
     this.contractDigest = digest(canonicalJson(this.contract));
     this.policyDigest = digest([__filename, require.resolve('./release-gateway'),
-      require.resolve('../governance/operator-identity'), require.resolve('../../cli/skillspector-scanner'),
+      require.resolve('./health-checker'), require.resolve('../governance/operator-identity'), require.resolve('../../cli/skillspector-scanner'),
       require.resolve('../../cli/evidence-registry')].map(file => digest(fs.readFileSync(file))).join(':'));
     this.configDigest = digest(canonicalJson({
       profile: PROFILE, projectId: this.contract.projectId, workspace: this.projectDir,
@@ -137,8 +137,8 @@ class ProductionRelease {
     });
   }
 
-  async docker(args, timeout = 30000) {
-    const { stdout } = await runFile('docker', args, { timeout, maxBuffer: 1024 * 1024 });
+  async docker(args, timeout = 30000, signal) {
+    const { stdout } = await runFile('docker', args, { timeout, signal, maxBuffer: 1024 * 1024 });
     return stdout.trim();
   }
 
@@ -377,6 +377,7 @@ class ProductionRelease {
 
   async removeCandidate(candidate) {
     if (!candidate) return;
+    await this.removeContainer(candidate.container + '-probe');
     await this.removeContainer(candidate.container);
     const gateway = await this.inspect(this.gateway);
     if (gateway?.NetworkSettings?.Networks?.[candidate.network]) {
@@ -389,47 +390,43 @@ class ProductionRelease {
     }
   }
 
-  async stagedProbe(runtime, cases, { allowRework = false } = {}) {
+  async stagedProbe(runtime, cases, { allowRework = false, signal } = {}) {
     // The probe runs in a separate trusted image on the private candidate network.
     const program = `
-      const http = require('node:http');
+      const requestOnce = ${requestOnce.toString()};
       const [hostname, raw] = process.argv.slice(1);
       (async () => {
         const results = [];
+        const deadline = Date.now() + 45000;
         for (const item of JSON.parse(raw)) {
           let response;
-          for (let attempt = 0; attempt < 15 && !response; attempt++) {
+          for (let attempt = 0; attempt < 15 && !response && Date.now() < deadline; attempt++) {
             try {
-              response = await new Promise((resolve, reject) => {
-                const request = http.request({ hostname, port: 3000, path: item.path, method: item.method,
-                  timeout: 1000, headers: { 'content-type': 'application/json' } }, res => {
-                  let body = '';
-                  res.setEncoding('utf8');
-                  res.on('data', chunk => {
-                    body += chunk;
-                    if (body.length > 65536) request.destroy(new Error('Response too large'));
-                  });
-                  res.on('end', () => resolve({ status: res.statusCode, body }));
-                  res.on('error', reject);
-                });
-                request.on('timeout', () => request.destroy(new Error('Probe timed out')));
-                request.on('error', reject);
-                request.end(item.body === undefined ? undefined : JSON.stringify(item.body));
+              response = await requestOnce('http://' + hostname + ':3000' + item.path, {
+                method: item.method, body: item.body, timeoutMs: Math.min(1000, deadline - Date.now())
               });
             } catch {
               await new Promise(resolve => setTimeout(resolve, 150));
             }
           }
-          results.push({ id: item.id, requirementId: item.requirementId, status: response?.status ?? null,
-            passed: response?.status === item.status && response?.body === item.expectedBody });
+          results.push({ id: item.id, requirementId: item.requirementId, status: response?.statusCode ?? null,
+            passed: response?.statusCode === item.status && response?.body === item.expectedBody });
         }
         process.stdout.write(JSON.stringify(results));
       })().catch(() => { process.exitCode = 1; });
     `;
-    const stdout = await this.docker(['run', '--rm', '--pull=never', '--network', runtime.network,
-      ...containerLimits, '--entrypoint=node', this.contract.baseImage, '-e', program,
-      runtime.container, JSON.stringify(cases)], 60000);
-    const results = JSON.parse(stdout);
+    const name = runtime.container + '-probe';
+    let results;
+    signal?.throwIfAborted();
+    try {
+      // The controller owns removal so Docker auto-removal cannot race cancellation cleanup.
+      const stdout = await this.docker(['run', '--pull=never', '--name', name, '--network', runtime.network,
+        ...containerLimits, '--entrypoint=node', this.contract.baseImage, '-e', program,
+        runtime.container, JSON.stringify(cases)], 60000, signal);
+      results = JSON.parse(stdout);
+    } finally {
+      await this.removeContainer(name);
+    }
     if (results.length !== cases.length || results.some((result, i) => result.id !== cases[i].id || !result.passed)) {
       const error = new Error('Independent stage acceptance failed: ' + results.filter(item => !item.passed).map(item => item.id).join(', '));
       if (allowRework) {
@@ -446,7 +443,8 @@ class ProductionRelease {
     return { container: 'asef-candidate-' + id, network: 'asef-release-' + id };
   }
 
-  async qualify(state, sourceHash) {
+  async qualify(state, sourceHash, signal) {
+    signal?.throwIfAborted();
     const cached = state.pending;
     if (cached?.sourceHash === sourceHash && cached.contractDigest === this.contractDigest &&
         cached.policyDigest === this.policyDigest && verifyEnvelope(cached, this.evidenceKey) &&
@@ -468,7 +466,7 @@ class ProductionRelease {
     let results;
     try {
       const runtime = await this.startCandidate({ artifactDigest }, lease);
-      results = await this.stagedProbe(runtime, this.contract.cases, { allowRework: true });
+      results = await this.stagedProbe(runtime, this.contract.cases, { allowRework: true, signal });
     } finally {
       await this.removeCandidate(lease);
       if (!results) await this.docker(['image', 'rm', artifactDigest]);
@@ -550,11 +548,12 @@ class ProductionRelease {
     if (!live?.State?.Running || live.Image !== release.artifactDigest ||
         live.Id !== release.containerId) throw new Error('Active container does not match the approved artifact.');
     const results = [];
+    const deadline = Date.now() + 45000;
     for (const item of cases) {
       let response;
-      for (let attempt = 0; !response && attempt < 10; attempt++) {
+      for (let attempt = 0; !response && attempt < 10 && Date.now() < deadline; attempt++) {
         try {
-          response = await HealthChecker.requestOnce(this.url + item.path, { method: item.method, body: item.body, timeoutMs: 1800 });
+          response = await HealthChecker.requestOnce(this.url + item.path, { method: item.method, body: item.body, timeoutMs: Math.min(1800, deadline - Date.now()) });
         } catch {
           await wait(150);
         }
@@ -692,8 +691,10 @@ class ProductionRelease {
     });
   }
 
-  async release() {
+  async release({ signal, guard } = {}) {
     return this.locked(async () => {
+      guard?.();
+      signal?.throwIfAborted();
       this.verifyRequirementSet();
       this.verifyWorkspaceProvenance();
       const state = this.readState();
@@ -709,11 +710,13 @@ class ProductionRelease {
 
       let candidate;
       try {
-        candidate = await this.qualify(state, sourceHash);
+        candidate = await this.qualify(state, sourceHash, signal);
       } catch (error) {
         this.audit('QUALIFICATION_FAILED', { sourceHash, reason: error.message.split('\n')[0] });
         throw error;
       }
+      guard?.();
+      signal?.throwIfAborted();
       const scopeKey = `production:${this.contract.environment}:${candidate.artifactDigest}:${candidate.authorityHmac}`;
       const approval = await this.approvals.checkOrRequestApproval(OPERATION, {
         scopeKey, summary: { artifactDigest: candidate.artifactDigest, environment: this.contract.environment,
@@ -733,7 +736,7 @@ class ProductionRelease {
       let release;
       try {
         const runtime = await this.startCandidate(candidate, lease);
-        await this.stagedProbe(runtime, this.contract.cases);
+        await this.stagedProbe(runtime, this.contract.cases, { signal });
         await this.ensureGateway();
         await this.docker(['network', 'connect', runtime.network, this.gateway]);
         if (computeSourceTreeHash(this.projectDir) !== candidate.sourceHash) throw new Error('Source changed after qualification.');
@@ -744,6 +747,9 @@ class ProductionRelease {
         const operatorApproval = this.operatorAttestation(grant, candidate);
         const approvalVerifiedAtMs = Date.now();
         this.verifyAttestation(operatorApproval, candidate, grant.id, approvalVerifiedAtMs);
+        guard?.();
+        signal?.throwIfAborted();
+        // Once traffic switches, finish verification or restore the previous route before yielding.
         this.switchRoute({ ...runtime, artifactDigest: candidate.artifactDigest });
         const results = await this.probeRoute({ ...runtime, artifactDigest: candidate.artifactDigest }, this.contract.cases);
         release = this.envelope({

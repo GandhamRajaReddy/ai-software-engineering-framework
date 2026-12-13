@@ -184,8 +184,7 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal(controller.readState().active, null);
 });
 
-test('the production orchestrator carries an approved problem contract through generation and promotion', { timeout: 120000 }, async t => {
-  const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
+test('the installed CLI carries a problem contract through generation and promotion with a provider fixture', { timeout: 120000 }, async t => {
   const { DeploymentManager } = require('../engine/deployment/deployment-manager');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-factory-work-'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-factory-control-'));
@@ -193,14 +192,16 @@ test('the production orchestrator carries an approved problem contract through g
   const keys = crypto.generateKeyPairSync('ed25519');
   const privateKeyPath = path.join(operatorDir, 'alice.pem');
   fs.writeFileSync(privateKeyPath, keys.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
-  const previousDirectory = process.env.ASEF_RELEASE_DIR;
-  process.env.ASEF_RELEASE_DIR = root;
   const port = await DeploymentManager.findFreePort();
   const projectId = path.basename(work);
   const cases = [
     { id: 'AC-HEALTH', requirementId: 'REQ-001', path: '/healthz', method: 'GET', status: 200, expectedBody: '{"status":"ok"}' },
     { id: 'AC-READY', requirementId: 'REQ-001', path: '/readyz', method: 'GET', status: 200, expectedBody: '{"ready":true}' },
-    { id: 'AC-GREET', requirementId: 'REQ-002', path: '/', method: 'GET', status: 200, expectedBody: 'hello' }
+    { id: 'AC-GREET', requirementId: 'REQ-002', path: '/', method: 'GET', status: 200, expectedBody: 'hello' },
+    { id: 'AC-ECHO-TEXT', requirementId: 'REQ-003', path: '/echo', method: 'POST', status: 200,
+      body: 'bonjour café', expectedBody: 'bonjour café' },
+    { id: 'AC-ECHO-JSON', requirementId: 'REQ-003', path: '/echo', method: 'POST', status: 200,
+      body: { greeting: 'hola' }, expectedBody: '{"greeting":"hola"}' }
   ];
   fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify({
     profile: 'node-http-single-host-v1', workspace: work, projectId, environment: 'test-factory',
@@ -208,7 +209,8 @@ test('the production orchestrator carries an approved problem contract through g
     operators: { alice: { role: 'release-director', publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }) } },
     requirements: [
       { id: 'REQ-001', description: 'The service reports liveness and readiness.' },
-      { id: 'REQ-002', description: 'The root endpoint returns a greeting.' }
+      { id: 'REQ-002', description: 'The root endpoint returns a greeting.' },
+      { id: 'REQ-003', description: 'POST /echo returns the exact request body.' }
     ],
     cases
   }));
@@ -217,8 +219,6 @@ test('the production orchestrator carries an approved problem contract through g
   }
   const controller = new ProductionRelease(work, root);
   t.after(async () => {
-    if (previousDirectory === undefined) delete process.env.ASEF_RELEASE_DIR;
-    else process.env.ASEF_RELEASE_DIR = previousDirectory;
     await controller.stop();
     for (const dir of [work, root, operatorDir]) fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -230,6 +230,12 @@ test('the production orchestrator carries an approved problem contract through g
       const createServer = () => http.createServer((req, res) => {
         if (req.url === '/healthz') return res.end('{"status":"ok"}');
         if (req.url === '/readyz') return res.end('{"ready":true}');
+        if (req.url === '/echo' && req.method === 'POST') return req.pipe(res);
+        if (req.url === '/slow') {
+          const heartbeat = setInterval(() => res.write('waiting'), 50);
+          res.on('close', () => clearInterval(heartbeat));
+          return;
+        }
         return res.end('hello');
       });
       if (require.main === module) createServer().listen(+process.env.PORT, '0.0.0.0');
@@ -250,27 +256,83 @@ test('the production orchestrator carries an approved problem contract through g
       });
     `
   };
-  const execute = async ({ stage, prompt }) => {
-    assert.match(prompt, /REQ-002/);
-    const content = {
-      2: '# Architecture\nUse the built-in Node HTTP server.',
-      3: '- [ ] **[TASK-01] Implement greeting**\n  - Prerequisites: None\n  - Files: package.json, server.js, tests/hello.test.js\n  - Acceptance Cases: AC-HEALTH, AC-READY, AC-GREET',
-      4: Object.entries(sources).map(([file, source]) => ['```filepath:' + file, source, '```'].join('\n')).join('\n'),
-      6: 'FROM node:22-bookworm-slim\nUSER node\nEXPOSE 3000\n'
-    }[stage.index];
-    assert.ok(content, `Unexpected provider dispatch at stage ${stage.index}`);
-    return { content, actualBackend: 'direct-llm', usage: { totalTokens: 80 } };
+  const responses = {
+    2: '# Architecture\nUse the built-in Node HTTP server.',
+    3: '- [ ] **[TASK-01] Implement greeting**\n  - Prerequisites: None\n' +
+      '  - Files: package.json, server.js, tests/hello.test.js\n' +
+      '  - Acceptance Cases: AC-HEALTH, AC-READY, AC-GREET, AC-ECHO-TEXT, AC-ECHO-JSON',
+    4: Object.entries(sources).map(([file, source]) => ['```filepath:' + file, source, '```'].join('\n')).join('\n')
   };
-  const options = { backend: 'direct-llm', trustedFixture: false, executorFn: execute, deploymentTarget: 'production' };
-  const orchestrator = new AutonomousOrchestrator(work, options);
-  const first = await orchestrator.run({ projectId, problemStatement: 'Build a Node.js greeting API without a database.' });
-  assert.equal(first.awaitingApproval, true, first.error || JSON.stringify(first.state?.stageOutputs));
-  assert.equal(controller.readState().active, null);
-  const token = controller.issueToken(first.approvalId, 'alice', privateKeyPath);
-  orchestrator.approve(first.approvalId, true, 'alice', '', { token });
-  const resumed = await new AutonomousOrchestrator(work, options).resume({ deploymentTarget: 'production' });
-  assert.equal(resumed.success, true, resumed.error);
-  assert.equal(resumed.releaseStatus, 'APPROVED');
+  const providerFixture = path.join(operatorDir, 'provider.cjs');
+  fs.writeFileSync(providerFixture, `
+    const assert = require('node:assert/strict');
+    const responses = ${JSON.stringify(responses)};
+    global.fetch = async (url, options) => {
+      assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+      const request = JSON.parse(options.body);
+      const prompt = request.messages.at(-1).content;
+      assert.match(prompt, /REQ-003/);
+      assert.match(prompt, /bonjour café/);
+      assert.match(prompt, /Bundled persona guidance/);
+      assert.match(prompt, /Stage template reference/);
+      const stage = prompt.match(/Lifecycle Stage: Stage (\\d+)/)[1];
+      assert.ok(responses[stage], 'Unexpected provider stage ' + stage);
+      return new Response(JSON.stringify({
+        model: request.model, id: 'fixture-' + stage, choices: [{ finish_reason: 'stop', message: { content: responses[stage] } }],
+        usage: { prompt_tokens: 60, completion_tokens: 20, total_tokens: 80 }
+      }), { headers: { 'x-request-id': 'fixture-request-' + stage } });
+    };
+  `);
+  const cli = process.env.ASEF_INSTALLED_CLI || path.resolve(__dirname, '../bin/asef.js');
+  const command = (args, withFixture = false) => run(process.execPath,
+    [...(withFixture ? ['--require', providerFixture] : []), cli, ...args, '--dir', work], {
+      env: { ...process.env, ASEF_RELEASE_DIR: root, OPENAI_API_KEY: 'fixture-only',
+        ASEF_LLM_PROVIDER: 'openai', ASEF_LLM_MODEL: 'fixture-model',
+        ASEF_LLM_PRICING: JSON.stringify({ version: 'fixture-v1', provider: 'openai', model: 'fixture-model',
+          inputUsdPerMillion: 1, outputUsdPerMillion: 2 }) }, timeout: 110000
+    });
+  const first = await command(['create', '--target', 'production', '--problem',
+    'Build a stateless Node.js greeting API without a database. Echo the exact POST body on /echo.'], true);
+  assert.match(first.stdout, /APPROVAL_REQUIRED/);
+  const state = controller.readState();
+  assert.equal(state.active, null);
+  const acceptance = state.pending;
+  assert.ok(acceptance?.results.every(result => result.passed));
+  const entry = controller.approvals.listPending().find(item => item.operation === 'DEPLOY_PRODUCTION');
+  assert.ok(entry);
+  const token = controller.issueToken(entry.id, 'alice', privateKeyPath);
+  const tokenFile = path.join(operatorDir, 'approval.txt');
+  fs.writeFileSync(tokenFile, token, { mode: 0o600 });
+  await command(['deploy', 'approve', '--approval-id', entry.id, '--approver', 'alice', '--token-file', tokenFile]);
+  // Resume uses the durable policy and the approved image without contacting the model.
+  const resumed = await command(['pipeline', 'resume'], true);
+  assert.match(resumed.stdout, /RELEASE STATUS: APPROVED/);
+  const repeated = await command(['pipeline', 'resume'], true);
+  assert.match(repeated.stdout, /RELEASE STATUS: COMPLETED/);
   assert.equal(await (await fetch(controller.url)).text(), 'hello');
-  assert.equal(resumed.deployment.artifactDigest, controller.readState().active.artifactDigest);
+  assert.equal(await (await fetch(controller.url + '/echo', { method: 'POST', body: 'bonjour café' })).text(), 'bonjour café');
+  const active = controller.readState().active;
+  assert.equal(acceptance.artifactDigest, active.artifactDigest);
+
+  const abort = new AbortController();
+  const probe = assert.rejects(controller.stagedProbe(active, [
+    { id: 'AC-SLOW', requirementId: 'REQ-001', method: 'GET', path: '/slow', status: 200, expectedBody: '' }
+  ], { signal: abort.signal }), { code: 'ABORT_ERR' });
+  const probeName = active.container + '-probe';
+  try {
+    const deadline = Date.now() + 5000;
+    while (!(await controller.inspect(probeName))?.State?.Running) {
+      assert.ok(Date.now() < deadline, 'The named Docker probe did not start.');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } finally {
+    abort.abort();
+    await probe;
+  }
+  assert.equal(await controller.inspect(probeName), null);
+
+  const metrics = JSON.parse(fs.readFileSync(path.join(work, '.asef', 'metrics.json'), 'utf8'));
+  const attempts = Object.values(metrics.invocations);
+  assert.ok(attempts.length > 0);
+  assert.ok(attempts.every(item => item.status === 'SETTLED' && item.outcome.requestId && item.invocation.context.templateDigest));
 });

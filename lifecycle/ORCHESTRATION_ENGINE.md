@@ -141,7 +141,13 @@ node bin/asef.js pipeline resume
 
 Production approval uses `deploy approval-request`, offline `deploy sign-approval --request ... --private-key ... --approver ...`, and `deploy approve --token-file ...`, followed by `pipeline resume`. The programmatic `orchestrator.approve()` routes production requests to the same independent authority check. The general lifecycle approval manager retains scoped HMAC receipts for other configured gates; those receipts alone cannot authorize the production profile.
 
-Pipeline state checkpoints at `PAUSED` or `BLOCKED` and reconciles its local event journal on resume. Deployment recovery is separate: `deploy recover` reconciles the authenticated controller state, rebuilds missing runtime/gateway connections, restores the committed approved route after an interrupted switch, and completes interrupted shutdown. ASEF does not install a controller daemon automatically.
+An admitted run records the full problem statement, execution policy and production contract digest in its versioned journal manifest. Resume verifies the journal hash chain and any configured HMAC before restoring the snapshot, typed plan, and pending rework. Set `ASEF_EVENT_HMAC_KEY` consistently for a new signed journal, and keep that key available to every authorized controller invocation for that run. Legacy runs can resume from intact snapshots. A legacy journal without its original snapshot cannot recover the missing run intent.
+
+`asef pipeline pause --dir <workspace>` submits a durable request to the active controller. The next status is acknowledged only after in-flight work settles. A pause stops new provider dispatches and cancels supported transport and test work. A promotion that has already switched traffic completes its verification or rollback before acknowledging the request. `asef pipeline status` shows pending requests, and `asef pipeline resume --dir <workspace>` uses the saved configuration and rechecks prerequisites.
+
+The invocation ledger in `.asef/metrics.json` keeps reserved, dispatched, settled, and uncertain attempts with their original prompt digest and provider evidence. A restart releases reservations for work that never reached dispatch. An unconfirmed dispatch retains its reservation across resumes. After checking provider records, reconcile it with `asef pipeline reconcile-usage <id> --dir <workspace> --tokens <confirmed-count> --estimated-usd <estimate>`. The controller records the reconciliation once.
+
+The release controller has its own recovery command. `asef deploy recover` reconciles authenticated controller state, restores the committed route after an interrupted switch, and completes interrupted shutdown. Schedule that command with your supervisor for host restart recovery.
 
 ---
 
