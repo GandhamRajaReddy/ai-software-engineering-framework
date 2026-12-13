@@ -207,7 +207,9 @@ class IdeAgentBridge {
   }
 
   finishRun(result) {
-    this.run.status = result?.success === true ? 'COMPLETED' : 'FAILED';
+    this.run.status = result?.success === true
+      ? (result.lifecycleState === 'BLOCKED' ? 'BLOCKED' : 'COMPLETED')
+      : 'FAILED';
     this.run.result = result || null;
     this.run.error = result?.error || null;
     this.run.finishedAt = new Date().toISOString();
