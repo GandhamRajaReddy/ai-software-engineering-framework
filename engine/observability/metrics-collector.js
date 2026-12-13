@@ -263,6 +263,9 @@ class MetricsCollector {
     }
     this.data.byProvider[provider].calls += 1;
     this.data.byProvider[provider].totalTokens += total;
+    if (provider === 'ide-host') {
+      this.data.byProvider[provider].costAccounting = 'UNAVAILABLE_HOST_MANAGED_BILLING';
+    }
     this.data.byProvider[provider].costUsd = Number((this.data.byProvider[provider].costUsd + costUsd).toFixed(6));
     this.data.byProvider[provider].totalDurationMs += durationMs;
 
