@@ -21,6 +21,21 @@ const { ProductionRelease } = require('../engine/deployment/production-release')
 const { signOperatorApproval } = require('../engine/governance/operator-identity');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
+const { connectProject } = require('./host-integration');
+
+function handleConnect(args = []) {
+  const target = args.find(value => value && !value.startsWith('--')) || _getFlag(args, '--dir', '.');
+  const result = connectProject(path.resolve(process.cwd(), target));
+  console.log(JSON.stringify(result, null, 2));
+  console.log('\nRestart or reload the IDE, approve the local ASEF MCP server, then describe the product problem in normal language.');
+  return result;
+}
+
+function handleMcpServer(args = []) {
+  const target = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
+  const { runStdioServer } = require('./ide-host-mcp-server');
+  return runStdioServer({ projectDir: target, host: process.env.ASEF_AGENT_HOST || 'ide-host' });
+}
 
 function printHelp() {
   console.log(`
@@ -32,6 +47,8 @@ function printHelp() {
 Usage: asef <command> [options]
 
 Core Autonomous Factory Command:
+  connect [dir]                         Install local Antigravity, Codex and Claude MCP integration
+  mcp [--dir <path>]                    Start the local stdio MCP server for the current workspace
   create --problem "..." --dir <path> Build and verify a product in an isolated workspace
     [--mode autonomous|supervised|assisted]
     [--target production|none]
@@ -796,6 +813,8 @@ async function handleDeploy(args = []) {
 
 module.exports = {
   printHelp,
+  handleConnect,
+  handleMcpServer,
   handleInit,
   handleDoctor,
   handleEvaluateStack,
