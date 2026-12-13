@@ -18,6 +18,7 @@ if "$asef" doctor; then
   printf 'Runner prerequisites are available.\n'
 else
   test "$?" -eq 1
+  test "${1:-}" != "--production"
 fi
 "$asef" init ./project
 test -s project/AI_ENTRYPOINT.md
@@ -25,3 +26,8 @@ test -s project/contracts/task_definition_schema.json
 test -s project/skills/backend-testing/SKILL.md
 "$asef" init ./project
 sha256sum "$archive"
+
+if [[ "${1:-}" == "--production" ]]; then
+  cd "$repo_dir"
+  ASEF_INSTALLED_CLI="$asef" node --test tests/production-release.integration.js
+fi

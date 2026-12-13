@@ -42,13 +42,11 @@ class IndependentVerifier {
     this.projectDir = path.resolve(projectDir);
     this.verifierAgentId = options.verifierAgentId || 'test_lead';
     this.agentRegistry = options.agentRegistry || null;
-    this.requireIsolation = Boolean(options.requireIsolation);
+    this.requireIsolation = options.requireIsolation !== false;
     const runnerImg = options.runnerImage || process.env.ASEF_RUNNER_IMAGE || null;
     this.runnerIdentity = options.runnerIdentity || (runnerImg ? `isolated-docker-runner@${runnerImg}` : (this.requireIsolation ? null : 'host-sandbox'));
     this.executeCommand = options.executeCommand || (runnerImg ? createIsolatedTestRunner(runnerImg) : (this.requireIsolation ? null : executeInSandbox));
-    if (this.requireIsolation && !this.executeCommand) {
-      throw new Error('IndependentVerifier requireIsolation=true demands ASEF_RUNNER_IMAGE or an injected isolated executeCommand.');
-    }
+
   }
 
   _hasPytestInstalled(pyBin) {
@@ -235,6 +233,7 @@ class IndependentVerifier {
     let requirementCoverage = [];
 
     if (cmd && cmd !== 'none') {
+      if (!this.executeCommand) throw new Error('Isolated verification requires ASEF_RUNNER_IMAGE or an isolated executor.');
       testExec = await this.executeCommand(cmd, {
         projectDir: this.projectDir,
         cwd: this.projectDir,
@@ -246,29 +245,8 @@ class IndependentVerifier {
       const sourceUnchanged = diagnostics.sourceTreeHash === computeSourceTreeHash(this.projectDir);
       const passed = testExec.passed && Boolean(summary) && sourceUnchanged;
 
-      // Collect executed requirement traceability from passing test output & test suite files
-      if (declaredReqIds.length > 0) {
-        const coveredSet = new Set();
-        const combinedOut = `${testExec.stdout || ''}\n${testExec.stderr || ''}`;
-        for (const reqId of declaredReqIds) {
-          if (new RegExp(`\\b${reqId}\\b`, 'i').test(combinedOut)) coveredSet.add(reqId);
-        }
-        const testsDir = path.join(this.projectDir, 'tests');
-        if (fs.existsSync(testsDir)) {
-          for (const entry of fs.readdirSync(testsDir)) {
-            if (!/\.(js|ts|py|go|java)$/i.test(entry)) continue;
-            const testBody = fs.readFileSync(path.join(testsDir, entry), 'utf8');
-            for (const reqId of declaredReqIds) {
-              if (new RegExp(`\\b${reqId}\\b`, 'i').test(testBody)) coveredSet.add(reqId);
-            }
-          }
-        }
-        requirementCoverage = declaredReqIds.map(reqId => ({
-          reqId,
-          suiteId: cmd,
-          passed: passed && coveredSet.has(reqId)
-        }));
-      }
+      // Builder-authored output cannot establish independent acceptance.
+      requirementCoverage = declaredReqIds.map(reqId => ({ reqId, passed: false }));
 
       const rawReport = `${testExec.stdout || ''}\n${testExec.stderr || ''}`;
       evidenceRecord = recordEvidence(this.projectDir, {
@@ -332,31 +310,6 @@ class IndependentVerifier {
 
     diagnostics.evidenceRecord = evidenceRecord;
     diagnostics.passed = diagnostics.reworkReasons.length === 0;
-    if (diagnostics.passed && evidenceRecord && this.agentRegistry?.verifyDualControl !== undefined) {
-      const dualOk = authorAgents.every(a => !a || this.agentRegistry.verifyDualControl(a, this.verifierAgentId));
-      if (dualOk && this.verifierAgentId) {
-        diagnostics.reviewRecord = recordEvidence(this.projectDir, {
-          type: 'INDEPENDENT_REVIEW',
-          command: `independent-review:${cmd || 'none'}`,
-          exitCode: 0,
-          passed: true,
-          isMock: Boolean(isMock),
-          reviewer: this.verifierAgentId,
-          rawReport: evidenceRecord.details?.rawReportDigest || '',
-          runnerIdentity: this.runnerIdentity || 'asef-independent-verifier',
-          artifactDigest: evidenceRecord.artifactDigest,
-          requirementCoverage,
-          summary: `Authenticated independent review approved ${declaredReqIds.length} requirements cleanly.`,
-          details: {
-            runnerIdentity: this.runnerIdentity || 'asef-independent-verifier',
-            testEvidenceId: evidenceRecord.id,
-            rawReportDigest: evidenceRecord.details?.rawReportDigest,
-            authorAgents: Array.from(authorAgents),
-            requirementCoverage
-          }
-        });
-      }
-    }
 
     return diagnostics;
   }
@@ -396,6 +349,7 @@ class IndependentVerifier {
 
     // If task declares an explicit verification command, run it in sandbox
     if (task.verification_command) {
+      if (!this.executeCommand) return { passed: false, error: 'An isolated executor is required for task verification.' };
       const testRes = await this.executeCommand(task.verification_command, {
         projectDir: this.projectDir,
         cwd: this.projectDir,

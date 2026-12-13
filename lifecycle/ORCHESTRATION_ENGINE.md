@@ -74,7 +74,7 @@ flowchart TD
 | **04** | `03_implementation_plan.md` | `Senior Builder` | `surgical-implementation-tdd` | Red-Green-Refactor TDD cycle & zero ellipses | `04_patch_contract.md` + Code |
 | **05** | Source Code & Patches | `Test Lead` & `Security Auditor` | `verification-before-completion` | `cli/verification-engine.js` + `cli/skillspector-scanner.js` | `05_verification_report.md` |
 | **06** | `05_verification_report.md` | `DevOps Engineer` | `production-deployment-gate` | Multi-stage Docker build, non-root user, `/healthz` | `Dockerfile`, `docker-compose.yml` |
-| **07** | All Prior Artifacts | `Release Manager` | `production-deployment-gate` | `cli/release-policy-engine.js` (100/100 required, zero overrides) | `07_release_manifest.md` |
+| **07** | All Prior Artifacts | `Release Manager` | `production-deployment-gate` | Operator acceptance and digest-bound approval | `07_release_manifest.md` |
 
 ---
 

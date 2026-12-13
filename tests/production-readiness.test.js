@@ -52,7 +52,7 @@ test('build input changes invalidate evidence and prose cannot approve release',
   const write = (name, data) => fs.writeFileSync(path.join(dir, name), data);
   write('package.json', JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }));
   write('05_verification_report.md', 'Status: APPROVED\nExit Code 0');
-  const report = await new IndependentVerifier(dir).verifyProject();
+  const report = await new IndependentVerifier(dir, { requireIsolation: false }).verifyProject();
   assert.equal(report.passed, false);
   assert.equal(getValidEvidence(dir, 'TEST_EXECUTION').valid, false);
   const result = evaluateReleasePolicy(dir);
@@ -253,7 +253,7 @@ test('requirements constraints, stack fidelity, context truncation protection, s
   assert.match(badStackRes.error, /Unsupported isolated stack/i);
 });
 
-test('tampered evidence rejects release while authenticated non-mock evidence passes all 7 gates (100/100)', t => {
+test('authenticated project-local evidence cannot authorize production, and tampering invalidates it', t => {
   const dir = workspace(t);
   fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'real-app', version: '1.0.0', scripts: { test: 'node --test tests/app.test.js' } }));
@@ -311,8 +311,9 @@ test('tampered evidence rejects release while authenticated non-mock evidence pa
   fs.writeFileSync(path.join(dir, '07_release_manifest.md'), `${body}\n${ManifestSigner.formatSignatureBlock(signed, publicKey)}`);
 
   const fullPass = evaluateReleasePolicy(dir);
-  assert.equal(fullPass.isProductionReady, true, JSON.stringify(fullPass.gateResults));
-  assert.equal(fullPass.totalScore, 100);
+  assert.equal(fullPass.isProductionReady, false);
+  assert.equal(fullPass.gateResults.find(gate => gate.id === 'GATE_5').passed, false);
+  assert.equal(fullPass.gateResults.find(gate => gate.id === 'GATE_6').passed, false);
 
   // Tamper evidence-registry.json directly -> controller HMAC invalidates GATE_2 & GATE_5
   const regPath = path.join(dir, '.asef', 'evidence-registry.json');
@@ -404,4 +405,85 @@ test('webhook acceptance rejects linear backoff and bad auth; readiness 503 bloc
   assert.equal(metrics.reserveBudget({ estimatedTokens: 40, estimatedCostUsd: 0.1, taskId: 'T2' }).allowed, false);
   metrics.releaseReservation(res1.reservationId, { usage: { promptTokens: 50, completionTokens: 20 }, costUsd: 0.4 });
   assert.equal(metrics.reserveBudget({ estimatedTokens: 30, estimatedCostUsd: 0.5, taskId: 'T3' }).allowed, true);
+});
+
+test('production boundaries require an isolated verifier and block legacy deployment', async t => {
+  const dir = workspace(t);
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"scripts":{"test":"node --test"}}');
+  const verifier = new IndependentVerifier(dir);
+  if (!process.env.ASEF_RUNNER_IMAGE) await assert.rejects(verifier.verifyProject(), /Isolated verification/);
+  assert.equal((await new DeploymentManager(dir, { localOnly: true }).deployAndVerify({
+    target: 'production', persistent: true
+  })).success, false);
+});
+
+test('direct provider dispatch reserves durable budget before sending and settlement is idempotent', async t => {
+  const { ExecutionCoordinator } = require('../engine/orchestrator/execution-coordinator');
+  const { LifecycleController } = require('../engine/orchestrator/lifecycle-controller');
+  const { MetricsCollector } = require('../engine/observability/metrics-collector');
+  const dir = workspace(t);
+  const coordinator = new ExecutionCoordinator(dir, new LifecycleController(dir), {
+    backend: 'direct-llm', tokenBudget: 10000, costBudgetUsd: 10
+  });
+  let dispatched = 0;
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  coordinator.providerManager.execute = async () => {
+    dispatched++;
+    const persisted = new MetricsCollector(dir);
+    assert.equal(Object.keys(persisted.data.reservations).length, 1);
+    await hold;
+    return { content: 'completed', actualBackend: 'direct-llm', usage: { totalTokens: 100 } };
+  };
+  const call = () => coordinator._dispatchAgentCall({ stage: { index: 4 }, agentId: 'senior_builder', prompt: 'Implement the task.' });
+  const first = call();
+  try {
+    await assert.rejects(call(), /BUDGET_EXCEEDED/);
+    assert.equal(dispatched, 1);
+  } finally {
+    release();
+    await first;
+  }
+  assert.equal(new MetricsCollector(dir).data.tokens.totalTokens, 100);
+  const a = new MetricsCollector(dir);
+  const b = new MetricsCollector(dir);
+  const reservation = a.reserveBudget({ estimatedTokens: 500 });
+  assert.ok(reservation.allowed);
+  const actual = { provider: 'direct-llm', usage: { totalTokens: 200 } };
+  assert.equal(b.releaseReservation(reservation.reservationId, actual), true);
+  assert.equal(a.releaseReservation(reservation.reservationId, actual), false);
+  assert.equal(a.data.tokens.totalTokens, 300);
+});
+
+test('normal prompt assembly refuses missing mandatory skills and oversized approved requirements', t => {
+  const { ContextBuilder } = require('../engine/planning/context-builder');
+  const dir = workspace(t);
+  const builder = new ContextBuilder(dir, { skillRegistry: new EngineSkillRegistry() });
+  assert.throws(() => builder.buildPrompt({
+    task: { id: 'TASK-1', name: 'Test', required_skills: ['absent-test-skill'] }
+  }), /Mandatory Skill Blocked/);
+  fs.writeFileSync(path.join(dir, '01_requirements_spec.md'), 'long requirement '.repeat(500));
+  assert.throws(() => builder.buildPrompt({ tokenBudget: 1000 }), /requirements exceed/);
+});
+
+test('legacy shutdown leaves tracking intact until a stubborn owned fixture stops', async t => {
+  if (process.platform !== 'linux') return;
+  const dir = workspace(t);
+  fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:22-alpine\nUSER node\nHEALTHCHECK CMD exit 0\n');
+  fs.writeFileSync(path.join(dir, 'server.js'), `
+    process.on('SIGTERM', () => {});
+    require('node:http').createServer((req, res) => {
+      res.end(req.url === '/readyz' ? '{"ready":true}' : '{"status":"ok"}');
+    }).listen(+process.env.PORT, '127.0.0.1');
+  `);
+  const manager = new DeploymentManager(dir, { localOnly: true });
+  const result = await manager.deployAndVerify({ target: 'local', persistent: true });
+  assert.equal(result.success, true, result.reason);
+  try {
+    const stopped = await manager.stopPersistentDeployment('local');
+    assert.equal(stopped.stopped.length, 1);
+    await assert.rejects(fetch(result.record.url));
+  } finally {
+    await manager.stopPersistentDeployment('local');
+  }
 });

@@ -30,7 +30,7 @@ const SECURITY_RULES = [
     severity: 'HIGH',
     name: 'Unsafe Subprocess / Shell Execution',
     description: 'Direct invocation of unvalidated shell execution or arbitrary code evaluation.',
-    pattern: /(?<!\.)\b(eval|exec|os\.system)\s*\(|child_process\.exec\s*\(|subprocess\.Popen\([^)]*shell\s*=\s*True/i
+    pattern: /\bshell\s*:\s*true\b|(?<!\.)\b(eval|exec|os\.system)\s*\(|child_process\.exec\s*\(|subprocess\.Popen\([^)]*shell\s*=\s*True/i
   },
   {
     id: 'SEC-004',
@@ -66,32 +66,17 @@ const SECURITY_RULES = [
   }
 ];
 
-function _extractExecFileAliases(content) {
-  const aliases = new Set();
-  const aliasRegex = /\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:util\.)?promisify\s*\(\s*(?:child_process\.)?execFile\s*\)/g;
-  let m;
-  while ((m = aliasRegex.exec(content)) !== null) {
-    aliases.add(m[1]);
-  }
-  return aliases;
-}
-
 function scanContent(content, filename = 'inline') {
   const findings = [];
   const lines = content.split('\n');
-  const execFileAliases = _extractExecFileAliases(content);
+  const continuedShellOptions = new Set(Array.from(content.matchAll(/\bshell[^\S\n]*:[^\S\n]*\n\s*true\b/gi),
+    match => content.slice(0, match.index).split('\n').length - 1
+  ));
 
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     for (const rule of SECURITY_RULES) {
-      if (rule.pattern.test(line)) {
-        if (rule.id === 'SEC-003') {
-          const callMatch = line.match(/(?<!\.)\b([a-zA-Z_$][\w$]*)\s*\(/);
-          const fnName = callMatch ? callMatch[1] : null;
-          if (fnName && execFileAliases.has(fnName) && !/shell\s*:\s*true/i.test(line) && !/child_process\.exec\s*\(/i.test(line)) {
-            continue;
-          }
-        }
+      if (rule.pattern.test(line) || (rule.id === 'SEC-003' && continuedShellOptions.has(lineNum))) {
         findings.push({
           ruleId: rule.id,
           category: rule.category,

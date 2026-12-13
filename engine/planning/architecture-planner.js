@@ -18,10 +18,10 @@ class ArchitecturePlanner {
     const text = (problemStatement || '').toLowerCase();
     const langConstraint = profile.hardConstraints && profile.hardConstraints.languageConstraint;
 
-    const explicitlyJava = langConstraint === 'java' || /\b(java|spring|springboot|jvm)\b/.test(text) || (proposedStack && proposedStack.includes('spring'));
-    const explicitlyGo = langConstraint === 'go' || /\b(golang|\bgo\b|gin|fiber)\b/.test(text) || (proposedStack && proposedStack.includes('go'));
-    const explicitlyRust = langConstraint === 'rust' || /\b(rust|actix|axum)\b/.test(text) || (proposedStack && proposedStack.includes('rust'));
-    const explicitlyPython = langConstraint === 'python' || /\b(python|fastapi|django)\b/.test(text) || profile.aiIntegration || (proposedStack && (proposedStack.includes('fastapi') || proposedStack.includes('django')));
+    const explicitlyJava = langConstraint ? langConstraint === 'java' : /\b(java|spring|springboot|jvm)\b/.test(text) || (proposedStack && proposedStack.includes('spring'));
+    const explicitlyGo = langConstraint ? langConstraint === 'go' : /\b(golang|\bgo\b|gin|fiber)\b/.test(text) || (proposedStack && /^go(?:-|$)/.test(proposedStack));
+    const explicitlyRust = langConstraint ? langConstraint === 'rust' : /\b(rust|actix|axum)\b/.test(text) || (proposedStack && proposedStack.includes('rust'));
+    const explicitlyPython = langConstraint ? langConstraint === 'python' : /\b(python|fastapi|django)\b/.test(text) || profile.aiIntegration || (proposedStack && (proposedStack.includes('fastapi') || proposedStack.includes('django')));
 
     const defaultProposal = proposedStack || (explicitlyRust ? 'rust-service' : (explicitlyGo ? 'go-microservice' : (explicitlyJava ? 'springboot-enterprise' : (explicitlyPython ? 'fastapi-postgres' : 'modern-ts-fullstack'))));
     const evaluation = evaluateStack(profile, defaultProposal);

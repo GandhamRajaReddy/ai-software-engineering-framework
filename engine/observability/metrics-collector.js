@@ -6,6 +6,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('node:crypto');
+const { FileLock, atomicWriteFileSync } = require('../persistence/persistence-adapter');
 
 class MetricsCollector {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -13,16 +15,17 @@ class MetricsCollector {
     this.metricsFile = path.join(this.projectDir, '.asef', 'metrics.json');
     this.tokenBudget = options.tokenBudget || 500000;
     this.costBudgetUsd = options.costBudgetUsd !== undefined ? options.costBudgetUsd : 10.0;
+    this.lock = new FileLock(this.metricsFile + '.lock');
     this.data = this._loadOrInit();
   }
 
   _loadOrInit() {
     if (fs.existsSync(this.metricsFile)) {
-      try {
-        return JSON.parse(fs.readFileSync(this.metricsFile, 'utf8'));
-      } catch (e) {
-        // Re-initialize on corrupt metrics
+      const data = JSON.parse(fs.readFileSync(this.metricsFile, 'utf8'));
+      if (!Number.isFinite(data?.tokens?.totalTokens) || !Number.isFinite(data.estimatedCostUsd)) {
+        throw new Error('Persisted budget counters are invalid.');
       }
+      return data;
     }
     return {
       startedAt: new Date().toISOString(),
@@ -47,62 +50,69 @@ class MetricsCollector {
     };
   }
 
-  save() {
-    fs.mkdirSync(path.dirname(this.metricsFile), { recursive: true });
-    const tmp = `${this.metricsFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-    fs.renameSync(tmp, this.metricsFile);
+  _update(change) {
+    return this.lock.withLock(() => {
+      if (fs.existsSync(this.metricsFile)) this.data = this._loadOrInit();
+      const result = change();
+      atomicWriteFileSync(this.metricsFile, JSON.stringify(this.data, null, 2));
+      return result;
+    });
   }
 
   reserveBudget({ estimatedTokens = 0, estimatedCostUsd = 0, taskId = null } = {}) {
-    const curReservedTokens = this.data.reservedTokens || 0;
-    const curReservedCost = this.data.reservedCostUsd || 0;
-    const projectedTokens = this.data.tokens.totalTokens + curReservedTokens + estimatedTokens;
-    const projectedCost = Number((this.data.estimatedCostUsd + curReservedCost + estimatedCostUsd).toFixed(6));
+    if (!Number.isSafeInteger(estimatedTokens) || estimatedTokens < 0 ||
+        !Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) throw new Error('Invalid budget reservation.');
+    return this._update(() => {
+      const curReservedTokens = this.data.reservedTokens || 0;
+      const curReservedCost = this.data.reservedCostUsd || 0;
+      const projectedTokens = this.data.tokens.totalTokens + curReservedTokens + estimatedTokens;
+      const projectedCost = Number((this.data.estimatedCostUsd + curReservedCost + estimatedCostUsd).toFixed(6));
 
-    if (this.tokenBudget > 0 && projectedTokens > this.tokenBudget) {
-      return {
-        allowed: false,
-        reason: `BUDGET_EXCEEDED: Projected tokens (${projectedTokens}) exceed tokenBudget (${this.tokenBudget}).`
-      };
-    }
-    if (this.costBudgetUsd > 0 && projectedCost > this.costBudgetUsd) {
-      return {
-        allowed: false,
-        reason: `BUDGET_EXCEEDED: Projected cost ($${projectedCost}) exceeds costBudgetUsd ($${this.costBudgetUsd}).`
-      };
-    }
+      if (this.tokenBudget > 0 && projectedTokens > this.tokenBudget) {
+        return {
+          allowed: false,
+          reason: `BUDGET_EXCEEDED: Projected tokens (${projectedTokens}) exceed tokenBudget (${this.tokenBudget}).`
+        };
+      }
+      if (this.costBudgetUsd > 0 && projectedCost > this.costBudgetUsd) {
+        return {
+          allowed: false,
+          reason: `BUDGET_EXCEEDED: Projected cost ($${projectedCost}) exceeds costBudgetUsd ($${this.costBudgetUsd}).`
+        };
+      }
 
-    const reservationId = `res-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    if (!this.data.reservations) this.data.reservations = {};
-    this.data.reservations[reservationId] = {
-      taskId,
-      estimatedTokens,
-      estimatedCostUsd,
-      createdAt: new Date().toISOString()
-    };
-    this.data.reservedTokens = curReservedTokens + estimatedTokens;
-    this.data.reservedCostUsd = Number((curReservedCost + estimatedCostUsd).toFixed(6));
-    this.save();
-    return { allowed: true, reservationId };
+      const reservationId = randomUUID();
+      if (!this.data.reservations) this.data.reservations = {};
+      this.data.reservations[reservationId] = {
+        taskId,
+        estimatedTokens,
+        estimatedCostUsd,
+        createdAt: new Date().toISOString()
+      };
+      this.data.reservedTokens = curReservedTokens + estimatedTokens;
+      this.data.reservedCostUsd = Number((curReservedCost + estimatedCostUsd).toFixed(6));
+      return { allowed: true, reservationId };
+    });
   }
 
   releaseReservation(reservationId, actual = null) {
-    const map = this.data.reservations || {};
-    const entry = map[reservationId];
-    if (entry) {
-      this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - (entry.estimatedTokens || 0));
-      this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - (entry.estimatedCostUsd || 0)).toFixed(6)));
-      delete map[reservationId];
-    }
-    if (actual) {
-      this.recordUsage(actual);
-    } else if (entry) {
-      this.save();
-    }
+    return this._update(() => {
+      const reservations = this.data.reservations || {};
+      const entry = reservations[reservationId];
+      if (!entry) return false;
+      this.data.reservedTokens = Math.max(0, (this.data.reservedTokens || 0) - entry.estimatedTokens);
+      this.data.reservedCostUsd = Math.max(0, Number(((this.data.reservedCostUsd || 0) - entry.estimatedCostUsd).toFixed(6)));
+      delete reservations[reservationId];
+      if (actual) this._recordUsage(actual);
+      return true;
+    });
   }
 
-  recordUsage({ stageIndex = null, provider = 'direct-llm', usage = {}, costUsd = 0, durationMs = 0 }) {
+  recordUsage(usage) {
+    return this._update(() => this._recordUsage(usage));
+  }
+
+  _recordUsage({ stageIndex = null, provider = 'direct-llm', usage = {}, costUsd = 0, durationMs = 0 }) {
     const prompt = usage.promptTokens || 0;
     const completion = usage.completionTokens || 0;
     const total = usage.totalTokens || (prompt + completion);
@@ -130,27 +140,26 @@ class MetricsCollector {
       this.data.byStage[k].durationMs += durationMs;
     }
 
-    this.save();
   }
 
   recordTaskOutcome({ success, retries = 0 }) {
-    if (success) this.data.tasksSucceeded += 1;
-    else this.data.tasksFailed += 1;
-    this.data.totalRetries += retries;
-    this.save();
+    this._update(() => {
+      if (success) this.data.tasksSucceeded += 1;
+      else this.data.tasksFailed += 1;
+      this.data.totalRetries += retries;
+    });
   }
 
   recordReworkCycle() {
-    this.data.reworkCycles += 1;
-    this.save();
+    this._update(() => { this.data.reworkCycles += 1; });
   }
 
   recordHumanIntervention() {
-    this.data.humanInterventions += 1;
-    this.save();
+    this._update(() => { this.data.humanInterventions += 1; });
   }
 
   checkBudget() {
+    if (fs.existsSync(this.metricsFile)) this.data = this._loadOrInit();
     const effectiveTokens = this.data.tokens.totalTokens + (this.data.reservedTokens || 0);
     const effectiveCost = Number((this.data.estimatedCostUsd + (this.data.reservedCostUsd || 0)).toFixed(6));
     const tokenExceeded = effectiveTokens > this.tokenBudget;
@@ -169,10 +178,11 @@ class MetricsCollector {
   }
 
   finalize() {
-    this.data.completedAt = new Date().toISOString();
-    this.data.totalDurationMs = Math.max(0, Date.now() - Date.parse(this.data.startedAt));
-    this.save();
-    return this.data;
+    return this._update(() => {
+      this.data.completedAt = new Date().toISOString();
+      this.data.totalDurationMs = Math.max(0, Date.now() - Date.parse(this.data.startedAt));
+      return this.data;
+    });
   }
 }
 

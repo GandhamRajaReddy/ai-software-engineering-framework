@@ -98,7 +98,7 @@ class LinkStore {
       `);
 
       // Warm up memory cache from PostgreSQL
-      const res = await client.query('SELECT slug, destination_url, tenant_id, created_by, created_at, clicks_count FROM links');
+      const res = await client.query('SELECT slug, destination_url, tenant_id, created_by, created_at, clicks_count FROM links ORDER BY created_at DESC LIMIT $1', [this.maxCacheSize]);
       for (const row of res.rows) {
         const record = {
           slug: row.slug,
@@ -108,7 +108,7 @@ class LinkStore {
           createdAt: row.created_at ? (row.created_at.toISOString ? row.created_at.toISOString() : String(row.created_at)) : new Date().toISOString(),
           clicksCount: parseInt(row.clicks_count || '0', 10)
         };
-        if (this.links.size >= this.maxCacheSize) {
+        if (this.pgPool && this.links.size >= this.maxCacheSize) {
           const oldestLink = this.links.keys().next().value;
           this.links.delete(oldestLink);
         }
@@ -207,7 +207,7 @@ class LinkStore {
       );
     }
 
-    if (this.links.size >= this.maxCacheSize) {
+    if (this.pgPool && this.links.size >= this.maxCacheSize) {
       const oldestLink = this.links.keys().next().value;
       this.links.delete(oldestLink);
     }
@@ -304,10 +304,7 @@ class LinkStore {
       clickRecord.tenantId = tenantId || 'default-tenant';
     }
 
-    if (this.clicks.length >= this.maxCacheSize) {
-      this.clicks.shift();
-    }
-    this.clicks.push(clickRecord);
+    if (!this.pgPool) this.clicks.push(clickRecord);
 
     this.persist();
     return true;
@@ -326,19 +323,20 @@ class LinkStore {
         return null;
       }
 
-      const clicksRes = await this.pgPool.query(
-        'SELECT visitor_id, referer, user_agent, timestamp FROM clicks WHERE slug = $1 ORDER BY timestamp DESC',
-        [slug]
-      );
-
-      const uniqueVisitors = new Set(clicksRes.rows.map(r => r.visitor_id)).size;
-      const referrers = {};
-      for (const c of clicksRes.rows) {
-        const ref = c.referer || 'direct';
-        referrers[ref] = (referrers[ref] || 0) + 1;
-      }
-
-      const recentClicks = clicksRes.rows.slice(0, 20).map(r => ({
+      const [count, sources, recent] = await Promise.all([
+        this.pgPool.query('SELECT COUNT(DISTINCT visitor_id)::integer AS unique_visitors FROM clicks WHERE slug = $1', [slug]),
+        this.pgPool.query(
+          `SELECT COALESCE(NULLIF(referer, ''), 'direct') AS referrer, COUNT(*)::integer AS clicks
+           FROM clicks WHERE slug = $1 GROUP BY 1 ORDER BY clicks DESC, referrer LIMIT 100`, [slug]
+        ),
+        this.pgPool.query(
+          'SELECT visitor_id, referer, user_agent, timestamp FROM clicks WHERE slug = $1 ORDER BY timestamp DESC LIMIT 20',
+          [slug]
+        )
+      ]);
+      const uniqueVisitors = count.rows[0].unique_visitors;
+      const referrers = Object.fromEntries(sources.rows.map(row => [row.referrer, row.clicks]));
+      const recentClicks = recent.rows.map(r => ({
         slug,
         tenantId: linkRow.tenant_id,
         timestamp: r.timestamp.toISOString ? r.timestamp.toISOString() : String(r.timestamp),
@@ -421,17 +419,15 @@ class LinkStore {
    */
   persist() {
     if (!this.dataFile) return;
+    const dir = path.dirname(this.dataFile);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `.swiftlink-${crypto.randomUUID()}.tmp`);
     try {
-      const dir = path.dirname(this.dataFile);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-      const payload = {
-        links: Array.from(this.links.values()),
-        clicks: this.clicks
-      };
-      fs.writeFileSync(this.dataFile, JSON.stringify(payload, null, 2), 'utf8');
-    } catch (e) {
-      // Disk sync error handling
+      const payload = { links: Array.from(this.links.values()), clicks: this.clicks };
+      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600, flush: true });
+      fs.renameSync(tmp, this.dataFile);
+    } finally {
+      fs.rmSync(tmp, { force: true });
     }
   }
 
@@ -439,21 +435,15 @@ class LinkStore {
    * Loads database from disk
    */
   loadFromFile() {
-    try {
-      const raw = fs.readFileSync(this.dataFile, 'utf8');
-      const data = JSON.parse(raw);
-      if (Array.isArray(data.links)) {
-        for (const l of data.links) {
-          this.links.set(l.slug, l);
-          this.cache.set(l.slug, l.destinationUrl);
-        }
-      }
-      if (Array.isArray(data.clicks)) {
-        this.clicks = data.clicks;
-      }
-    } catch (e) {
-      // Fresh store on load error
+    const data = JSON.parse(fs.readFileSync(this.dataFile, 'utf8'));
+    if (!data || !Array.isArray(data.links) || !Array.isArray(data.clicks)) {
+      throw new Error('SwiftLink store file does not contain a valid link and click history.');
     }
+    for (const link of data.links) {
+      this.links.set(link.slug, link);
+      this.updateCache(link.slug, link.destinationUrl);
+    }
+    this.clicks = data.clicks;
   }
 
   async close() {

@@ -35,27 +35,23 @@ function _loadControllerKey(projectDir = process.cwd()) {
   return val || null;
 }
 
-function _computeEvidenceHmac(record, key) {
-  const canonicalPayload = {
-    id: record.id,
-    type: record.type,
-    timestamp: record.timestamp,
-    sourceHash: record.sourceHash,
-    artifactDigest: record.artifactDigest || record.sourceHash,
-    isMock: Boolean(record.isMock),
-    command: record.command,
-    exitCode: record.exitCode,
-    passed: Boolean(record.passed),
-    reviewer: record.reviewer || null,
-    runnerIdentity: (record.details && record.details.runnerIdentity) || null,
-    rawReportDigest: (record.details && record.details.rawReportDigest) || null,
-    attemptId: (record.details && record.details.attemptId) || null,
-    testSummary: (record.details && record.details.testSummary) || null,
-    requirementCoverage: (record.details && record.details.requirementCoverage) || [],
-    testEvidenceId: (record.details && record.details.testEvidenceId) || null,
-    authorAgents: (record.details && record.details.authorAgents) || []
-  };
-  return crypto.createHmac('sha256', key).update(JSON.stringify(canonicalPayload)).digest('hex');
+function canonicalJson(value) {
+  return JSON.stringify(value, (_key, item) => {
+    if (!item || Array.isArray(item) || typeof item !== 'object') return item;
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+  });
+}
+
+function authenticateEnvelope(record, key) {
+  const { authorityHmac, ...envelope } = record;
+  return crypto.createHmac('sha256', key).update(canonicalJson(envelope)).digest('hex');
+}
+
+function verifyEnvelope(record, key) {
+  if (!key || record?.authorityVersion !== 2 || !/^[a-f0-9]{64}$/.test(record.authorityHmac || '')) return false;
+  return crypto.timingSafeEqual(
+    Buffer.from(record.authorityHmac, 'hex'), Buffer.from(authenticateEnvelope(record, key), 'hex')
+  );
 }
 
 // Controller-generated reports are views; release input evidence must not depend on them.
@@ -227,7 +223,8 @@ function recordEvidence(projectDir, evidenceInput) {
   };
 
   const controllerKey = _ensureControllerKey(projectDir);
-  evidenceRecord.authorityHmac = _computeEvidenceHmac(evidenceRecord, controllerKey);
+  evidenceRecord.authorityVersion = 2;
+  evidenceRecord.authorityHmac = authenticateEnvelope(evidenceRecord, controllerKey);
 
   registry.records.push(evidenceRecord);
   saveRegistry(registry, projectDir);
@@ -258,19 +255,7 @@ function getValidEvidence(projectDir, evidenceType, options = {}) {
 
   // 1. Controller Cryptographic Signature Invariant (Zero Unauthenticated Forgeries)
   const key = options.hmacKey || _loadControllerKey(projectDir);
-  if (!key || !latest.authorityHmac || typeof latest.authorityHmac !== 'string') {
-    return {
-      hasEvidence: true,
-      valid: false,
-      tampered: true,
-      record: latest,
-      reason: 'Evidence Authentication Violation: missing controller authority HMAC signature'
-    };
-  }
-  const expectedMac = _computeEvidenceHmac(latest, key);
-  const sigBuf = Buffer.from(latest.authorityHmac, 'utf8');
-  const expBuf = Buffer.from(expectedMac, 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  if (!verifyEnvelope(latest, key)) {
     return {
       hasEvidence: true,
       valid: false,
@@ -322,6 +307,9 @@ function getValidEvidence(projectDir, evidenceType, options = {}) {
 
 module.exports = {
   EVIDENCE_FILE,
+  canonicalJson,
+  authenticateEnvelope,
+  verifyEnvelope,
   computeSourceTreeHash,
   getBuildInputManifest,
   getGitCommitHash,

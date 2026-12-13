@@ -24,7 +24,12 @@ class HealthChecker {
 
       const req = client.request(parsed, { method, headers: reqHeaders, timeout: timeoutMs }, (resp) => {
         let respBody = '';
-        resp.on('data', d => { respBody += d.toString(); });
+        resp.setEncoding('utf8');
+        resp.on('data', chunk => {
+          respBody += chunk;
+          if (respBody.length > 65536) req.destroy(new Error('HTTP probe response exceeded 64 KiB.'));
+        });
+        resp.on('error', reject);
         resp.on('end', () => {
           resolve({ statusCode: resp.statusCode, body: respBody, headers: resp.headers });
         });
@@ -66,7 +71,7 @@ class HealthChecker {
         lastStatus = res.statusCode;
         lastBody = res.body;
 
-        if (res.statusCode === expectedStatus || (res.statusCode >= 200 && res.statusCode < 300)) {
+        if (res.statusCode === expectedStatus) {
           return {
             url,
             passed: true,
@@ -191,11 +196,11 @@ class HealthChecker {
     const identity = { checked: Boolean(expectedService || expectedVersion), passed: true, mismatch: null };
     if (identity.checked) {
       const payload = this._tryParseJson(readiness?.bodySnippet) || this._tryParseJson(liveness?.bodySnippet) || {};
-      if (expectedService && payload.service && payload.service !== expectedService) {
+      if (expectedService && payload.service !== expectedService) {
         identity.passed = false;
         identity.mismatch = `Expected service "${expectedService}", got "${payload.service}"`;
       }
-      if (expectedVersion && payload.version && payload.version !== expectedVersion) {
+      if (expectedVersion && payload.version !== expectedVersion) {
         identity.passed = false;
         identity.mismatch = `Expected version "${expectedVersion}", got "${payload.version}"`;
       }

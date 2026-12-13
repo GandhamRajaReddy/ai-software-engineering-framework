@@ -158,89 +158,16 @@ function evaluateReleasePolicy(projectDir = process.cwd()) {
   // -------------------------------------------------------------
   // GATE 5: Independent Acceptance & Authenticated Review Authority (10%)
   // -------------------------------------------------------------
-  const NON_VERIFIER_AUTHOR_ROLES = new Set(['senior_builder', 'design_critic', 'devops_engineer', 'requirements_analyst', 'system_architect', 'task_planner']);
-  const reviewEvidence = getValidEvidence(resolvedDir, 'INDEPENDENT_REVIEW');
-  let gate5Passed = false;
-  let gate5Evidence = 'An authenticated, digest-bound independent review covering all mandatory requirements is required.';
-
-  if (!testPassed) {
-    gate5Evidence = 'BLOCKED: Gate 5 requires valid authenticated TEST_EXECUTION evidence (Gate 2) first.';
-  } else if (!reviewEvidence.valid) {
-    gate5Evidence = `BLOCKED: ${reviewEvidence.reason}`;
-  } else {
-    const rev = reviewEvidence.record;
-    const revDetails = rev.details || {};
-    const testRec = testEvidence.record;
-    const revAuthors = Array.isArray(revDetails.authorAgents) ? revDetails.authorAgents.map(a => String(a).toLowerCase()) : [];
-    const reviewerNorm = String(rev.reviewer || '').trim().toLowerCase();
-
-    const reviewerAuthorized = Boolean(reviewerNorm) &&
-      !NON_VERIFIER_AUTHOR_ROLES.has(reviewerNorm) &&
-      !revAuthors.includes(reviewerNorm);
-    const linkedToTest = revDetails.testEvidenceId === testRec.id &&
-      revDetails.rawReportDigest === testRec.details?.rawReportDigest &&
-      rev.sourceHash === testRec.sourceHash &&
-      rev.artifactDigest === testRec.artifactDigest;
-
-    const covList = Array.isArray(testRec.details?.requirementCoverage) ? testRec.details.requirementCoverage : [];
-    const coveredPassedSet = new Set(covList.filter(c => c && c.passed).map(c => String(c.reqId).toUpperCase()));
-    const uncoveredReqs = declaredReqIds.filter(r => !coveredPassedSet.has(r));
-
-    if (!reviewerAuthorized) {
-      gate5Evidence = `BLOCKED: Separation-of-duties violation for independent reviewer "${rev.reviewer || 'unknown'}".`;
-    } else if (!linkedToTest) {
-      gate5Evidence = 'BLOCKED: Independent review evidence does not match active TEST_EXECUTION digest/report/artifact.';
-    } else if (declaredReqIds.length === 0) {
-      gate5Evidence = 'BLOCKED: No structured REQ-XXX identifiers declared for requirement coverage.';
-    } else if (uncoveredReqs.length > 0) {
-      gate5Evidence = `BLOCKED: Missing executed passing acceptance coverage for requirements: ${uncoveredReqs.join(', ')}.`;
-    } else {
-      gate5Passed = true;
-      gate5Evidence = `Independent review verified by "${rev.reviewer}" over ${declaredReqIds.length}/${declaredReqIds.length} requirements and ${counts.total}/${counts.total} tests (Digest: ${rev.artifactDigest.slice(0, 8)}).`;
-    }
-  }
-
   gateResults.push({
     ...GATES[4],
-    passed: gate5Passed,
-    evidence: gate5Evidence
+    passed: false,
+    evidence: 'Independent acceptance is evaluated against the operator-owned contract by the production release controller.'
   });
-
-  // -------------------------------------------------------------
-  // GATE 6: Deployment Verification (10%)
-  // Checks Dockerfile for non-root USER and health check
-  // -------------------------------------------------------------
-  let deployPassed = false;
-  let deployEvidence = 'Missing deployment artifacts (Dockerfile or docker-compose.yml).';
-
-  const dockerfilePath = path.join(resolvedDir, 'Dockerfile');
-  const composePath = path.join(resolvedDir, 'docker-compose.yml');
-
-  if (fs.existsSync(dockerfilePath)) {
-    const dockerContent = fs.readFileSync(dockerfilePath, 'utf8');
-    const hasFrom = /^FROM\s+/im.test(dockerContent);
-    const hasNonRoot = /^USER\s+(?!root\b)[a-zA-Z0-9_-]+/im.test(dockerContent);
-    const hasHealth = /HEALTHCHECK/i.test(dockerContent) || fs.existsSync(composePath);
-
-    if (hasFrom && hasNonRoot && hasHealth) {
-      deployPassed = true;
-      deployEvidence = `Production Dockerfile verified (Multi-stage build, Non-root USER configured${hasHealth ? ', health probe present' : ''}).`;
-    } else if (hasFrom && hasNonRoot) {
-      deployEvidence = 'Dockerfile lacks a health check.';
-    } else if (hasFrom && !hasNonRoot) {
-      deployEvidence = `Dockerfile found, but runs as ROOT user. Non-root user required for production release.`;
-    } else {
-      deployEvidence = `Dockerfile present but missing valid FROM instruction.`;
-    }
-  } else if (fs.existsSync(composePath)) {
-    deployPassed = true;
-    deployEvidence = `docker-compose.yml configuration present.`;
-  }
 
   gateResults.push({
     ...GATES[5],
-    passed: deployPassed,
-    evidence: deployEvidence
+    passed: false,
+    evidence: 'A project-local assessment cannot attest the running artifact. The production release controller verifies runtime evidence.'
   });
 
   // -------------------------------------------------------------

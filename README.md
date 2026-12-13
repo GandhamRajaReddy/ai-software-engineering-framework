@@ -135,12 +135,13 @@ node bin/asef.js create --dir ./simulation-workspace --backend mock --target non
 
 For model-backed generation, configure a supported provider and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
 
-`--target none` produces a workspace for inspection and verification. With a configured non-mock provider and signed release evidence (`--ephemeral-key` or `ASEF_SIGNING_KEY`), `--target staging` and `--target production` promote persistently on the single-host runtime behind `GATE_1..GATE_7` (100/100 score required, with `--backend mock` blocked from non-dry promotion). Multi-host distributed orchestration across shared PostgreSQL task queues remains guarded behind authoritative SQL coordination. The built-in benchmark uses trusted fixtures and reports simulation results unless run against live model APIs.
+`--target none` produces a workspace for inspection and verification. The `node-http-single-host-v1` production profile uses an operator-owned [release contract](lifecycle/06_DEPLOYMENT.md#single-host-production-release), an immutable Docker image, independent HTTP acceptance, and an approval scoped to the image and environment. The benchmark runs trusted fixtures. Distributed PostgreSQL task coordination and other production profiles remain outside this release boundary.
 
 ```bash
 node bin/asef.js benchmark --backend mock --suite all
 npm run test:package
 npm run test:isolation
+npm run test:production
 ```
 
 See the [orchestration engine documentation](lifecycle/ORCHESTRATION_ENGINE.md) for the controller and task model.

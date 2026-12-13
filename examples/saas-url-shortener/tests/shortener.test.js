@@ -318,8 +318,10 @@ test('Link Store Hardening: Bounded Cache Eviction and Cross-Replica PostgreSQL 
   await bounded.createLink({ url: 'https://b.example.com', customSlug: 'slug-two', tenantId: 'tenant-2' });
   await bounded.createLink({ url: 'https://c.example.com', customSlug: 'slug-three', tenantId: 'tenant-3' });
   assert.strictEqual(bounded.cache.size, 2);
-  assert.strictEqual(bounded.links.size, 2);
+  assert.strictEqual(bounded.links.size, 3);
   assert.strictEqual(bounded.cache.has('slug-one'), false);
+
+  assert.strictEqual(new URL(await bounded.getDestination('slug-one')).hostname, 'a.example.com');
 
   // Replica B simulation with empty in-memory cache must resolve tenantId from PostgreSQL UPDATE ... RETURNING tenant_id
   const executedSql = [];
@@ -342,4 +344,27 @@ test('Link Store Hardening: Bounded Cache Eviction and Cross-Replica PostgreSQL 
   const insertCall = executedSql.find(q => /INSERT INTO clicks/i.test(q.sql));
   assert.ok(insertCall, 'Expected PostgreSQL INSERT INTO clicks');
   assert.strictEqual(insertCall.params[1], 'tenant-remote');
+});
+
+
+test('file-backed links and unique visitors survive cache pressure and reload', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swiftlink-file-store-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const options = { dataFile: path.join(dir, 'store.json'), maxCacheSize: 2 };
+  const store = new LinkStore(options);
+  await store.init();
+  for (const suffix of ['one', 'two', 'three']) {
+    await store.createLink({ url: `https://example.com/${suffix}`, customSlug: `saved-${suffix}`, tenantId: 'fixture' });
+  }
+  for (const ip of ['192.0.2.1', '192.0.2.2', '192.0.2.3']) {
+    await store.recordClick('saved-one', { ip });
+  }
+  const restarted = new LinkStore(options);
+  await restarted.init();
+  assert.strictEqual(restarted.cache.size, 2);
+  assert.strictEqual(await restarted.getDestination('saved-one'), 'https://example.com/one');
+  assert.strictEqual((await restarted.getAnalytics('saved-one', 'fixture')).uniqueVisitors, 3);
 });

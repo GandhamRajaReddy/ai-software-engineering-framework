@@ -8,6 +8,38 @@
 
 ---
 
+## Single-host production release
+
+The `node-http-single-host-v1` profile runs stateless applications that use Node built-in modules. It requires Linux, a local Docker daemon, `flock`, and a trusted Node image installed by digest. The product listens on port 3000 with `NODE_ENV=production` and serves `/healthz` and `/readyz`. Docker runs the product without outbound network access, with a non-root identity and a read-only filesystem. Put any external ingress and TLS in front of the loopback gateway. Database-backed products and runtime secret injection require a separate release profile.
+
+Set `ASEF_RELEASE_DIR` to a controller-owned directory outside the product workspace with permissions `0700`. Create distinct `approval.key` and `evidence.key` files containing at least 32 random bytes encoded as hex, and set both files to `0600`. Use a distinct directory for each project and production environment. The operator owns this directory and approves the requirement meanings, cases, source-file allowlist, and approver identities in `contract.json`.
+
+```json
+{
+  "profile": "node-http-single-host-v1",
+  "workspace": "/srv/products/hello-api",
+  "projectId": "hello-api",
+  "environment": "production",
+  "port": 3100,
+  "baseImage": "node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
+  "files": ["server.js"],
+  "operators": { "release-operator": "release-director" },
+  "requirements": [
+    { "id": "REQ-001", "description": "Report liveness and readiness." },
+    { "id": "REQ-002", "description": "Return a greeting at the API root." }
+  ],
+  "cases": [
+    { "id": "AC-HEALTH", "requirementId": "REQ-001", "method": "GET", "path": "/healthz", "status": 200, "expectedBody": "{\"status\":\"ok\"}" },
+    { "id": "AC-READY", "requirementId": "REQ-001", "method": "GET", "path": "/readyz", "status": 200, "expectedBody": "{\"ready\":true}" },
+    { "id": "AC-GREET", "requirementId": "REQ-002", "method": "GET", "path": "/", "status": 200, "expectedBody": "hello" }
+  ]
+}
+```
+
+With a configured model provider and `ASEF_RUNNER_IMAGE`, run `asef create --dir /srv/products/hello-api --target production --problem "Build a Node HTTP greeting API"`. For an existing source workspace with the same requirement IDs, run `asef deploy promote --dir /srv/products/hello-api`. Qualification packages only the declared files and runs every mandatory case against the image on a private Docker network. The returned approval request includes the candidate's image ID. Authorized local operators can issue a scoped token with `asef deploy sign-approval --dir … --approval-id … --approver …` and submit it with `ASEF_APPROVAL_TOKEN` and `asef deploy approve`.
+
+Resume the pipeline or run `asef deploy promote` again after approval. ASEF starts and checks the same image before switching the loopback gateway, checks each acceptance case again through that gateway, and restores the previous approved route if those checks fail. Use `deploy status`, `deploy rollback`, or `deploy stop` with the same release directory and workspace. Keep `releases.json`, the authenticated release event journal, and its evidence key together for audit.
+
 ## 1. Production Deployment Philosophy
 
 A piece of software is not complete when it runs on the developer's laptop—it is complete when it can be reliably, reproducibly, and securely deployed into production with zero manual friction.

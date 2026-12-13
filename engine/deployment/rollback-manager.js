@@ -239,9 +239,9 @@ class RollbackManager {
     }
   }
 
-  getLastHealthyDeployment() {
-    const records = this.loadRecords();
-    return records.filter(r => r.status === 'HEALTHY').pop() || null;
+  getLastHealthyDeployment({ target, projectId } = {}) {
+    return this.loadRecords().findLast(record => record.status === 'HEALTHY' &&
+      (!target || record.target === target) && (!projectId || record.project_id === projectId)) || null;
   }
 }
 

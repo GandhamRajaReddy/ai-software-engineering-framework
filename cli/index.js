@@ -17,6 +17,7 @@ const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
 const { validatePathContainment } = require('./artifact-integrity-manager');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
+const { ProductionRelease } = require('../engine/deployment/production-release');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
@@ -32,14 +33,18 @@ Usage: asef <command> [options]
 Core Autonomous Factory Command:
   create --problem "..." --dir <path> Build and verify a product in an isolated workspace
     [--mode autonomous|supervised|assisted]
-    [--target staging|production|local|none]
+    [--target production|none]
     [--backend direct-llm|mock]
     [--stack <name>] [--dir <targetDir>] [--persistent] [--dry-run] [--ephemeral-key]
   benchmark [--suite <name>|all]    Run clean-room benchmark suite(s) with external evaluation
 
 Deployment Operations:
   deploy status [--dir <path>]      Inspect active persistent single-host deployments
-  deploy stop [--dir <path>]        Gracefully terminate persistent deployed process/container
+  deploy stop [--dir <path>]        Stop the configured production deployment
+  deploy promote --dir <path>      Qualify and promote the approved immutable candidate
+  deploy sign-approval             Issue a scoped token for a configured operator
+  deploy approve                   Submit a scoped operator token
+  deploy rollback                  Restore the prior approved release
 
 Core Workflow Commands (Orchestration Engine):
   pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
@@ -605,6 +610,51 @@ async function handleDeploy(args = []) {
   const sub = (args[0] || 'status').toLowerCase();
   const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
   const target = _getFlag(args, '--target', null);
+  if (['promote', 'approve', 'sign-approval', 'rollback'].includes(sub) && target && target !== 'production') {
+    throw new Error('This operation requires the production target.');
+  }
+  if (['promote', 'approve', 'sign-approval'].includes(sub) ||
+      (process.env.ASEF_RELEASE_DIR && (!target || target === 'production'))) {
+    const production = new ProductionRelease(targetDir);
+    if (sub === 'promote') {
+      const result = await production.release();
+      if (result.success) console.log(`ACTIVE [production] ${result.release.artifactDigest} ${result.release.url}`);
+      else if (result.awaitingApproval) {
+        console.log(`APPROVAL REQUIRED ${result.approvalId} ${result.artifactDigest}`);
+      } else throw new Error(result.reason || 'Production release is blocked.');
+      return result;
+    }
+    const id = _getFlag(args, '--approval-id', null);
+    const approver = _getFlag(args, '--approver', null);
+    if (sub === 'sign-approval') {
+      if (!id || !approver) throw new Error('Specify --approval-id and --approver.');
+      console.log(production.issueToken(id, approver));
+      return { issued: true };
+    }
+    if (sub === 'approve') {
+      if (!id || !approver || !process.env.ASEF_APPROVAL_TOKEN) {
+        throw new Error('Specify --approval-id and --approver and supply ASEF_APPROVAL_TOKEN.');
+      }
+      production.approve(id, approver, process.env.ASEF_APPROVAL_TOKEN);
+      console.log(`Approved production request ${id}.`);
+      return { approved: true };
+    }
+    if (sub === 'rollback') {
+      const release = await production.rollback();
+      console.log(`RESTORED [production] ${release.artifactDigest} ${release.url}`);
+      return { release };
+    }
+    if (sub === 'stop') {
+      const stopped = await production.stop();
+      console.log(stopped ? 'Production route and application containers stopped.' : 'No active production release.');
+      return { stopped };
+    }
+    if (sub !== 'status') throw new Error(`Unknown deployment command "${sub}".`);
+    const active = await production.status();
+    console.log(active ? `ACTIVE [production] ${active.artifactDigest} ${active.url}` : 'ACTIVE DEPLOYMENTS: NONE');
+    return { active };
+  }
+
   const dm = new DeploymentManager(targetDir);
 
   if (sub === 'stop') {

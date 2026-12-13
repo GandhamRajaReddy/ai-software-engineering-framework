@@ -428,7 +428,7 @@ test('IndependentVerifier: Rejects zero-test empty runner output and enforces du
       scripts: { test: 'node -e "console.log(\'tests 0\\npass 0\')"' }
     }), 'utf8');
 
-    const verifier = new IndependentVerifier(dir, { agentRegistry: new AgentRegistry() });
+    const verifier = new IndependentVerifier(dir, { agentRegistry: new AgentRegistry(), requireIsolation: false });
     await assert.rejects(
       () => verifier.verifyProject({ authorAgents: ['test_lead'], selectedStack: 'modern-ts-fullstack' }),
       /Dual Control Violation/

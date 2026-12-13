@@ -40,3 +40,8 @@ and a matching `DATABASE_URL` pointing at the Compose service `db` on port
 Run `docker compose -f 06_deployment_config/docker-compose.yml up -d --build`
 from this example directory. The Compose configuration binds the dashboard
 to loopback. For external access, terminate TLS at your deployment's ingress.
+
+The local file-backed profile retains link and click records independently of
+the destination cache. It is intended for single-process development.
+PostgreSQL analytics returns the 100 most frequent referrers and 20 most recent
+clicks, with the unique-visitor count calculated across the available history.

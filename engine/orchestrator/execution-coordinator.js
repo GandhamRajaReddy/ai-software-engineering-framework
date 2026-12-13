@@ -37,6 +37,7 @@ const { createIsolatedTestRunner } = require('../runtime/isolated-test-runner');
 const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { TaskRunner } = require('../runtime/task-runner');
 const { IndependentVerifier } = require('../verification/independent-verifier');
+const { ProductionRelease } = require('../deployment/production-release');
 const { DeploymentManager } = require('../deployment/deployment-manager');
 const { ExecutionLogger, redactSensitive } = require('../observability/execution-logger');
 const { MetricsCollector } = require('../observability/metrics-collector');
@@ -104,7 +105,6 @@ class ExecutionCoordinator {
 
     this.llmTraceFile = path.join(this.projectDir, '.asef', 'llm-trace.jsonl');
     this.providerActiveCounts = new Map();
-    this.reservedTokens = 0;
     this.providerQueues = new Map();
     this.maxConcurrentPerProvider = options.maxConcurrentPerProvider || 2;
   }
@@ -119,6 +119,12 @@ class ExecutionCoordinator {
       throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
     }
     this.executeCommand = createIsolatedTestRunner();
+    if (backend !== 'mock' && this.options.deploymentTarget === 'production') {
+      this.productionRelease = new ProductionRelease(this.projectDir);
+      if (this.productionRelease.contract.projectId !== this.options.projectId) {
+        throw new Error('The production contract belongs to a different project.');
+      }
+    }
   }
 
   async _acquireProviderSlot(providerId) {
@@ -189,18 +195,21 @@ class ExecutionCoordinator {
 
     let response;
     await this._acquireProviderSlot(backend);
-    let reservation = 0;
+    let reservation = null;
+    let estimatedUsage = null;
+    let estimatedCostUsd = 0;
     try {
       this._guardPreFlight(abortController);
       const completionLimit = Math.min(task?.token_budget || 8192, 16000);
       if (!this.isFixture && backend === 'direct-llm') {
-        reservation = Buffer.byteLength(prompt || '') + completionLimit + 256;
-        const {tokensUsed, tokenBudget} = this.metrics.checkBudget();
-        if (tokensUsed + this.reservedTokens + reservation > tokenBudget) {
-          reservation = 0;
-          throw new Error('BUDGET_EXCEEDED: insufficient tokens to reserve this dispatch.');
-        }
-        this.reservedTokens += reservation;
+        const promptTokens = Buffer.byteLength(prompt || '') + 256;
+        estimatedUsage = { promptTokens, completionTokens: completionLimit, totalTokens: promptTokens + completionLimit };
+        estimatedCostUsd = this.providerRegistry.estimateCostCeilingUsd(estimatedUsage);
+        const budget = this.metrics.reserveBudget({
+          estimatedTokens: estimatedUsage.totalTokens, estimatedCostUsd, taskId: task?.id
+        });
+        if (!budget.allowed) throw new Error(budget.reason);
+        reservation = budget.reservationId;
       }
       if (typeof this.options.faultInjection === 'function') {
         await this.options.faultInjection({ stage, task, agentId, projectDir: this.projectDir });
@@ -226,7 +235,9 @@ class ExecutionCoordinator {
       }
       this.providerRegistry.recordProviderSuccess(response.actualBackend || backend);
     } catch (err) {
-      if (reservation) this.metrics.recordUsage({ provider: backend, usage: { totalTokens: reservation } });
+      if (reservation) this.metrics.releaseReservation(reservation, {
+        provider: backend, usage: estimatedUsage, costUsd: estimatedCostUsd, stageIndex: stage?.index
+      });
       this.providerRegistry.recordProviderFailure(backend, /429|rate limit/i.test(err.message));
       this._recordLlmTrace({
         timestamp: new Date().toISOString(),
@@ -240,26 +251,23 @@ class ExecutionCoordinator {
       });
       throw err;
     } finally {
-      this.reservedTokens -= reservation;
       this._releaseProviderSlot(backend);
     }
 
     const durationMs = Date.now() - startTime;
-    const usage = response.usage?.totalTokens > 0 ? response.usage : {
+    const usage = response.usage?.totalTokens > 0 ? response.usage : estimatedUsage || {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
-      totalTokens: reservation || Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
+      totalTokens: Math.ceil(((prompt || '').length + (response.content || '').length) / 4)
     };
     const actualProvider = response.provider || response.actualBackend || backend;
     const costUsd = this.providerRegistry.estimateCostUsd(actualProvider, usage);
 
-    this.metrics.recordUsage({
-      stageIndex: stage ? stage.index : null,
-      provider: actualProvider,
-      usage,
-      costUsd,
-      durationMs
-    });
+    const settled = {
+      stageIndex: stage?.index ?? null, provider: actualProvider, usage, costUsd, durationMs
+    };
+    if (reservation) this.metrics.releaseReservation(reservation, settled);
+    else this.metrics.recordUsage(settled);
 
     this._recordLlmTrace({
       timestamp: new Date().toISOString(),
@@ -309,7 +317,18 @@ class ExecutionCoordinator {
 
     // Execute Stage 01 Requirements generation if not already present or generated by agent
     const reqPath = path.join(this.projectDir, '01_requirements_spec.md');
-    let reqContent = fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : '';
+    if (this.productionRelease && !fs.existsSync(reqPath)) {
+      const { requirements, cases } = this.productionRelease.contract;
+      const content = requirements.map(requirement => {
+        const ids = cases.filter(acceptance => acceptance.requirementId === requirement.id).map(acceptance => acceptance.id);
+        return `### [${requirement.id}]\n${requirement.description}\nAcceptance cases: ${ids.join(', ')}`;
+      }).join('\n\n');
+      this.toolRegistry.writeArtifact('requirements_analyst', '01_requirements_spec.md', `# Operator-approved requirements\n\n${content}\n`, {
+        pipelineState: PIPELINE_STATES.ANALYZING,
+        stageIndex: 1
+      });
+    }
+    const reqContent = fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : '';
 
     if (!reqContent || !/REQ-\d+/i.test(reqContent)) {
       const stage1 = STAGES[1];
@@ -556,8 +575,16 @@ class ExecutionCoordinator {
 
       for (const t of executableTasks) {
         const canonicalize = (files = []) => files.map(file => validatePathContainment(file, this.projectDir).relativePath);
+        const requiredSkills = this.isFixture ? (t.required_skills || []) : [...new Set([
+          'surgical-implementation-tdd', ...(t.required_skills || [])
+        ])];
+        const skillBundle = this.skillRegistry.resolveRequiredSkillBundle(
+          requiredSkills, t.skills || architecturePlan.recommendedSkills
+        );
         dag.addTask({
           ...t,
+          required_skills: requiredSkills,
+          skillBundleDigest: skillBundle.skillBundleDigest,
           stageIndex: 4,
           targetFiles: canonicalize(t.targetFiles),
           expected_artifacts: t.expected_artifacts ? canonicalize(t.expected_artifacts) : undefined
@@ -773,7 +800,7 @@ class ExecutionCoordinator {
         selectedStack: architecturePlan.selectedStack,
         testCommand: options.testCommand || null,
         strictMode: strictVerification,
-        requireRequirementCoverage: !this.isFixture || Boolean(options.requireRequirementCoverage),
+        requireRequirementCoverage: Boolean(options.requireRequirementCoverage),
         allowMock,
         isMock: this.isFixture || generatedAnyMock,
         loadedSkills: architecturePlan.recommendedSkills,
@@ -858,6 +885,39 @@ class ExecutionCoordinator {
       return { success: false, releaseStatus: 'BLOCKED', reason };
     }
 
+    if (!this.isFixture) {
+      if (target === 'none') {
+        this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+        this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Candidate source verified. Production qualification is pending.', 6);
+        return { success: true, releaseStatus: 'WORKSPACE VERIFIED' };
+      }
+      if (target !== 'production' || options.dryRunDeployment || options.ephemeralSigningKey) {
+        const reason = 'Persistent release requires the configured production profile and authenticated operator approval.';
+        this.lifecycle.transition(PIPELINE_STATES.BLOCKED, reason, 6);
+        return { success: false, releaseStatus: 'BLOCKED', reason };
+      }
+      let decision;
+      try {
+        const publisher = this.productionRelease || new ProductionRelease(this.projectDir);
+        if (publisher.contract.projectId !== state.projectId) throw new Error('The production contract belongs to a different project.');
+        decision = await publisher.release();
+      } catch (error) {
+        decision = { success: false, reason: error.message };
+      }
+      if (!decision.success) {
+        this.lifecycle.transition(PIPELINE_STATES.BLOCKED, decision.reason || 'Production promotion requires approval.', 6);
+        return { ...decision, releaseStatus: decision.awaitingApproval ? 'APPROVAL_REQUIRED' : 'BLOCKED' };
+      }
+      this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+      this.lifecycle.transition(PIPELINE_STATES.RELEASE_APPROVAL, 'Approved artifact and production acceptance verified', 7);
+      this.lifecycle.markStageCompleted(7, []);
+      this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Approved production release is active', 7);
+      return {
+        success: true, releaseStatus: 'APPROVED', deploymentStatus: `ACTIVE (${decision.release.url})`,
+        deploymentResult: { success: true, record: decision.release }
+      };
+    }
+
     let deploymentResult = { success: true, record: null };
 
     if (target !== 'none') {
@@ -886,7 +946,7 @@ class ExecutionCoordinator {
         target,
         dryRun: Boolean(options.dryRunDeployment),
         persistent,
-        releaseVersion: options.releaseVersion || '1.0.0',
+        releaseVersion: options.releaseVersion || null,
         expectedService: options.expectedService || null,
         businessProbe: options.businessProbe || null,
         artifactDigest: sourceTreeHashForScope,
@@ -956,7 +1016,7 @@ class ExecutionCoordinator {
       `- **Endpoint:** \`${deploymentResult.record?.url || 'none'}\`\n` +
       `- **Rollback Protocol:** Restore prior healthy deployment snapshot via \`RollbackManager\` or \`docker rollout undo\`.\n`;
 
-    let signingStatus = 'UNSIGNED_APPROVAL_REQUIRED';
+    let signingStatus = 'UNSIGNED_FIXTURE';
     if (process.env.ASEF_SIGNING_KEY || options.ephemeralSigningKey) {
       let priv = process.env.ASEF_SIGNING_KEY;
       let pub = process.env.ASEF_PUBLIC_KEY;
@@ -985,48 +1045,9 @@ class ExecutionCoordinator {
 
     const releaseGate = evaluateReleasePolicy(this.projectDir);
 
-    if (this.isFixture) {
-      this.lifecycle.markStageCompleted(7, ['07_release_manifest.md']);
-      this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Trusted fixture lifecycle completed', 7);
-      return {
-        success: true,
-        releaseStatus: 'FIXTURE PASSED',
-        signingStatus,
-        releaseGate,
-        deploymentResult
-      };
-    }
-
-    if (!releaseGate.isProductionReady) {
-      const failedGates = (releaseGate.gateResults || []).filter(g => !g.passed).map(g => `${g.id}: ${g.evidence}`);
-      const reason = `Release blocked by policy gates (${releaseGate.score}/100): ${failedGates.join('; ')}`;
-      if (target === 'production' && deploymentResult.record?.persistent) {
-        await this.deploymentManager.stopPersistentDeployment('production');
-      }
-      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, reason, 7);
-      return {
-        success: false,
-        releaseStatus: 'BLOCKED',
-        signingStatus,
-        releaseGate,
-        deploymentResult,
-        reason
-      };
-    }
-
     this.lifecycle.markStageCompleted(7, ['07_release_manifest.md']);
-    this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Autonomous software factory lifecycle completed with verified release', 7);
-    const deploymentStatus = deploymentResult.record?.status === 'HEALTHY' && deploymentResult.record?.persistent
-      ? `ACTIVE (${deploymentResult.record.url})`
-      : (deploymentResult.record ? 'VERIFIED' : 'NOT DEPLOYED');
-    return {
-      success: true,
-      releaseStatus: 'APPROVED',
-      signingStatus,
-      releaseGate,
-      deploymentResult,
-      deploymentStatus
-    };
+    this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Trusted fixture lifecycle completed', 7);
+    return { success: true, releaseStatus: 'FIXTURE PASSED', signingStatus, releaseGate, deploymentResult };
   }
 
   async _prepareDockerfile(problemStatement, architecturePlan, abortController) {

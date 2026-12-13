@@ -63,6 +63,10 @@ class TaskDagPlanner {
         ? explicitAgent
         : this._routeSpecialist(title, targetFiles, context);
 
+      const parseList = value => value ? value.split(',').map(item => item.replace(/[`*]/g, '').trim()).filter(Boolean) : [];
+      const requiredSkills = parseList(body.match(/Required Skills:\*{0,2}[^\S\r\n]*([^\r\n]+)/i)?.[1]);
+      const acceptanceIds = parseList(body.match(/Acceptance Cases:\*{0,2}[^\S\r\n]*([^\r\n]+)/i)?.[1]);
+
       const candidate = {
         task_id: taskId,
         stage: '04',
@@ -74,7 +78,9 @@ class TaskDagPlanner {
         required_inputs: ['01_requirements_spec.md', '02_tech_decision_record.md', '03_implementation_plan.md'],
         expected_artifacts: targetFiles.length > 0 ? targetFiles : ['04_patch_contract.md'],
         skills: this._selectSkillsForTask(assignedAgent, title, context),
-        verification_command: verificationCommand || undefined
+        verification_command: verificationCommand || undefined,
+        required_skills: requiredSkills,
+        acceptance_ids: acceptanceIds
       };
 
       const validation = this.schemaValidator.validate(candidate, 'task_definition_schema.json');

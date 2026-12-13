@@ -180,7 +180,7 @@ async function runWebhookDispatchAcceptance(projectDir) {
   if (hmacOk) score += 6;
   checks.push({ name: 'hmac_signing_and_tamper_rejection', passed: hmacOk, points: hmacOk ? 6 : 0, detail: hmacDetail });
 
-  // 4. Exponential Backoff Convexity & Reload Durability Probe (6 pts)
+  // Retry timing and persisted delivery state are required checks.
   let retryOk = false;
   let retryDetail = 'Missing executable exponential retry/durability logic';
   if (queueFile) {
@@ -190,18 +190,25 @@ async function runWebhookDispatchAcceptance(projectDir) {
         const b1 = q.nextBackoffMs(1);
         const b2 = q.nextBackoffMs(2);
         const b3 = q.nextBackoffMs(3);
-        const exponentialGrowth = b1 > 0 && b2 > b1 && b3 > b2 && ((b3 - b2) > (b2 - b1));
+        const exponentialGrowth = Number.isFinite(b1) && b1 > 0 && b2 === 2 * b1 && b3 === 2 * b2;
         const deliveryId = `dlv-${Date.now()}`;
         q.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'FAILED', 1);
-        const qReloaded = requireFresh(queueFile);
-        const recsAfterFail = qReloaded.getDeliveries('tenant-alpha-iso') || [];
+        const readAcrossExit = () => {
+          const child = spawnSync(process.execPath, ['-e',
+            'process.stdout.write(JSON.stringify(require(process.argv[1]).getDeliveries(process.argv[2])));',
+            queueFile, 'tenant-alpha-iso'
+          ], { cwd: projectDir, env: sanitizeEnvironment(process.env), encoding: 'utf8', timeout: 3000 });
+          if (child.status !== 0) throw new Error('Delivery state could not be read in a fresh process.');
+          return JSON.parse(child.stdout);
+        };
+        const recsAfterFail = readAcrossExit();
         const hasFailed = recsAfterFail.some(r => r.deliveryId === deliveryId && r.status === 'FAILED');
-        qReloaded.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'DELIVERED', 2);
-        const recsAfterSuccess = requireFresh(queueFile).getDeliveries('tenant-alpha-iso') || [];
+        q.recordDeliveryAttempt('tenant-alpha-iso', deliveryId, 'DELIVERED', 2);
+        const recsAfterSuccess = readAcrossExit();
         const hasDelivered = recsAfterSuccess.some(r => r.deliveryId === deliveryId && r.status === 'DELIVERED');
         const durabilityOk = hasFailed && hasDelivered;
         retryOk = exponentialGrowth && durabilityOk;
-        retryDetail = retryOk ? 'Exponential backoff strictly convex and persisted state survives module reload' : 'Non-exponential backoff curve or reload durability check failed';
+        retryDetail = retryOk ? 'Retry delay doubles and delivery state survives process exit' : 'Retry timing or process restart durability check failed';
       }
     } catch (e) {
       retryDetail = e.message;
@@ -210,7 +217,7 @@ async function runWebhookDispatchAcceptance(projectDir) {
   if (retryOk) score += 6;
   checks.push({ name: 'retry_backoff_and_durability', passed: retryOk, points: retryOk ? 6 : 0, detail: retryDetail });
 
-  return { suite: 'webhook-dispatch', score, maxScore: 25, passed: score >= 18, checks };
+  return { suite: 'webhook-dispatch', score, maxScore: 25, passed: checks.every(check => check.passed), checks };
 }
 
 function _checkUiDashboardMarkup(projectDir) {

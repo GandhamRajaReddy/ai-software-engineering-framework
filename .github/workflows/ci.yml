@@ -119,18 +119,8 @@ jobs:
         run: |
           docker build -t asef/backend-reference:test examples/backend-production-service/
 
-      - name: Container Smoke Test (/readyz)
-        run: |
-          docker run -d --name test-api -p 8000:8000 \
-            -e ENVIRONMENT=development \
-            -e DATABASE_URL="sqlite+aiosqlite:////tmp/test.db" \
-            -e JWT_SECRET="ci-development-secret-key-32-chars-minimum!" \
-            asef/backend-reference:test
-          sleep 6
-          docker logs test-api
-          curl -f http://localhost:8000/healthz || exit 1
-          curl -f http://localhost:8000/readyz || exit 1
-          docker stop test-api
+      - name: Production container smoke with PostgreSQL
+        run: bash scripts/smoke-fastapi-production.sh asef/backend-reference:test
 
   security-audit:
     name: SkillSpector & Release Policy Audit
@@ -178,6 +168,7 @@ jobs:
         run: |
           docker pull "$ASEF_RUNNER_IMAGE"
           npm run test:isolation
+          npm run test:production
 
   swiftlink-verification:
     name: SwiftLink SaaS Application Verification & Container Smoke

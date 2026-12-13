@@ -46,9 +46,9 @@ test('SkillSpector SEC-003 distinguishes safe promisify(execFile) alias from uns
   const safeExecFile = `
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const exec = promisify(execFile);
+const runFile = promisify(execFile);
 async function run() {
-  return exec('docker', ['run', '--rm', 'node:22']);
+  return runFile('docker', ['run', '--rm', 'node:22']);
 }
 `;
   const safeRes = scanContent(safeExecFile, 'safe-runner.js');
@@ -65,8 +65,11 @@ exec('docker run ' + userInput);
   const unsafeAliasWithShell = `
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const exec = promisify(execFile);
-exec('docker', ['info'], { shell: true });
+const runFile = promisify(execFile);
+runFile('docker', ['info'], {
+  shell:
+    true
+});
 `;
   const shellRes = scanContent(unsafeAliasWithShell, 'unsafe-alias.js');
   assert.equal(shellRes.passed, false);

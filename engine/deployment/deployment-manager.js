@@ -1,9 +1,6 @@
 /**
- * Container & Local Sandbox Deployment Adapter + Deployment Manager
- * Validates Dockerfile security, builds Docker images when daemon is available,
- * falls back transparently to sandboxed local process verification when Docker
- * daemon is absent, runs live HTTP /healthz & /readyz probes, and records
- * schema-validated deployment & rollback evidence.
+ * Trusted local deployment fixtures and inspection of legacy deployment records.
+ * Production image qualification and rollout are handled by ProductionRelease.
  */
 
 const fs = require('fs');
@@ -47,6 +44,49 @@ class DeploymentManager {
     }
   }
 
+  static processIdentity(pid) {
+    if (!DeploymentManager.isPidAlive(pid)) return null;
+    if (process.platform === 'linux') {
+      try {
+        const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
+        return fields[0] === 'Z' ? null : fields[19];
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+    }
+    const command = process.platform === 'win32'
+      ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${Number(pid)}).StartTime.ToUniversalTime().Ticks`]]
+      : ['ps', ['-p', String(pid), '-o', 'lstart=']];
+    return spawnSync(command[0], command[1], { encoding: 'utf8', timeout: 4000 }).stdout?.trim() || null;
+  }
+
+  static async stopOwnedProcess(entry) {
+    const current = DeploymentManager.processIdentity(entry.pid);
+    if (!current && (process.platform === 'linux' || !DeploymentManager.isPidAlive(entry.pid))) return;
+    if (!current || current !== entry.processIdentity) throw new Error('Cannot verify the recorded process identity. Tracking was retained.');
+    if (process.platform === 'win32') {
+      spawnSync('taskkill.exe', ['/PID', String(entry.pid), '/T', '/F'], { timeout: 7000 });
+    } else {
+      for (const signal of ['SIGTERM', 'SIGKILL']) {
+        if (DeploymentManager.processIdentity(entry.pid) !== current) return;
+        try {
+          process.kill(-entry.pid, signal);
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+        }
+        for (let n = 0; n < 10; n++) {
+          if (DeploymentManager.processIdentity(entry.pid) !== current) return;
+          await new Promise(resolve => setTimeout(resolve, 75));
+        }
+      }
+    }
+    if (DeploymentManager.processIdentity(entry.pid) === current) {
+      throw new Error('Process termination could not be confirmed. Tracking was retained.');
+    }
+  }
+
   _activeStatePath() {
     return path.join(this.projectDir, '.asef', 'active-deployment.json');
   }
@@ -86,7 +126,8 @@ class DeploymentManager {
     if (entry.containerName && !this.localOnly) {
       alive = await this._isContainerRunning(entry.containerName);
     } else if (entry.pid) {
-      alive = DeploymentManager.isPidAlive(entry.pid);
+      const identity = DeploymentManager.processIdentity(entry.pid);
+      alive = Boolean(identity && (!entry.processIdentity || identity === entry.processIdentity));
     }
 
     if (!alive) {
@@ -106,11 +147,9 @@ class DeploymentManager {
       if (!entry) continue;
       if (entry.containerName) {
         await this.rollbackManager.teardownContainer(entry.containerName);
+        if (await this._isContainerRunning(entry.containerName)) throw new Error('Container termination could not be confirmed.');
       }
-      if (entry.pid && DeploymentManager.isPidAlive(entry.pid)) {
-        killProcessTree({ pid: entry.pid, kill: () => {} });
-        await new Promise(r => setTimeout(r, 200));
-      }
+      if (entry.pid) await DeploymentManager.stopOwnedProcess(entry);
       this._setActiveDeployment(t, null);
       stopped.push({ target: t, deploymentId: entry.deploymentId, url: entry.url });
     }
@@ -183,21 +222,8 @@ class DeploymentManager {
   /**
    * Checks whether Docker daemon is alive on this host
    */
-  async isDockerDaemonAvailable() {
-    if (this.localOnly) return false;
-    const res = await executeInSandbox('docker info --format "{{.OSType}}"', { projectDir: this.projectDir, timeoutMs: 5000 });
-    if (!res.passed) return false;
-    const osType = String(res.stdout || '').trim().toLowerCase();
-    // On Windows hosts running Windows-container Docker daemons (such as windows-latest CI),
-    // Linux-based images (alpine/slim) cannot build natively; route to local-process-sandbox unless Linux containers are active.
-    if (process.platform === 'win32' && osType && osType !== 'linux') {
-      return false;
-    }
-    return true;
-  }
-
   /**
-   * Executes Packaging -> Staging Deployment -> Live HTTP Smoke Tests -> Teardown/Record
+   * Runs native deployment only in an explicitly trusted local fixture.
    */
   async deployAndVerify({
     projectId = 'asef-app',
@@ -221,8 +247,11 @@ class DeploymentManager {
       return { success: false, stage: 'PACKAGING', reason: targetCheck.reason };
     }
 
+    if (!dryRun && target !== 'none' && (target === 'production' || !this.localOnly)) {
+      return { success: false, stage: 'PACKAGING', reason: 'The legacy deployment manager is limited to explicitly trusted fixtures.' };
+    }
     const sourceTreeHash = computeSourceTreeHash(this.projectDir);
-    const previousHealthy = this.rollbackManager.getLastHealthyDeployment();
+    const previousHealthy = this.rollbackManager.getLastHealthyDeployment({ target, projectId });
     const deploymentId = `DEP-${Date.now()}`;
     const shouldKeepRunning = Boolean(keepRunning || persistent);
 
@@ -239,6 +268,7 @@ class DeploymentManager {
     if (dryRun || target === 'none') {
       const record = {
         deployment_id: deploymentId,
+        project_id: projectId,
         target,
         mode: 'dry-run',
         status: 'DEPLOYED',
@@ -262,153 +292,9 @@ class DeploymentManager {
       await this.stopPersistentDeployment(target);
     }
 
-    // 2. Try Docker build + run if Docker daemon is reachable
-    const dockerReady = await this.isDockerDaemonAvailable();
-    const slug = projectId.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-    const cleanTag = `asef/${slug}:staging`;
-    const immutableTag = `asef/${slug}:${deploymentId.toLowerCase()}`;
-    const containerName = `asef-${slug}-${Date.now()}`;
-
-    if (dockerReady && dockerValidation.valid) {
-      const buildRes = await executeInSandbox(`docker build -t ${immutableTag} -t ${cleanTag} .`, {
-        projectDir: this.projectDir,
-        cwd: this.projectDir,
-        timeoutMs: 180000
-      });
-
-      if (!buildRes.passed) {
-        const failedRecord = {
-          deployment_id: deploymentId,
-          target,
-          mode: 'docker-container',
-          status: 'FAILED',
-          persistent: Boolean(persistent),
-          source_tree_hash: sourceTreeHash,
-          image_digest: null,
-          container_id: null,
-          url: null,
-          health_check: { passed: false, endpoints: [] },
-          rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
-          timestamp: new Date().toISOString(),
-          error: buildRes.stderr || buildRes.error
-        };
-        this.rollbackManager.recordDeployment(failedRecord);
-        return { success: false, stage: 'PACKAGING', reason: failedRecord.error, record: failedRecord };
-      }
-
-      const hostPort = allocatedPort;
-      const containerPort = this.parseDockerfilePort();
-      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-ephemeral-verification-secret-32chars ${immutableTag}`;
-      const runRes = await executeInSandbox(runCmd, {
-        projectDir: this.projectDir,
-        timeoutMs: 30000
-      });
-
-      if (!runRes.passed) {
-        await this.rollbackManager.teardownContainer(containerName);
-        return {
-          success: false,
-          stage: 'STAGING_DEPLOYMENT',
-          reason: `Docker container failed to start: ${runRes.stderr || runRes.error}`
-        };
-      }
-
-      const { passed: allProbesPassed, endpoints, exitedEarly, reason: probeReason } = await this._probeContainerHealth(
-        containerName,
-        hostPort,
-        healthPaths,
-        { timeoutMs: 6000, requireReady, expectedService, expectedVersion: releaseVersion, businessProbe }
-      );
-
-      let imageDigest = immutableTag;
-      try {
-        const digestRes = await executeInSandbox(`docker images --no-trunc --quiet ${immutableTag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
-        if (digestRes.passed && digestRes.stdout && digestRes.stdout.trim()) {
-          imageDigest = digestRes.stdout.trim().split(/\r?\n/)[0];
-        }
-      } catch (e) { /* keep tag */ }
-
-      if (!shouldKeepRunning || !allProbesPassed) {
-        await this.rollbackManager.teardownContainer(containerName);
-      }
-
-      if (allProbesPassed) {
-        this.rollbackManager.saveHealthySnapshot(deploymentId, {
-          sourceTreeHash,
-          imageDigest,
-          imageTag: cleanTag,
-          immutableTag
-        });
-        if (persistent) {
-          this._setActiveDeployment(target, {
-            deploymentId,
-            target,
-            mode: 'docker-container',
-            url: `http://127.0.0.1:${hostPort}`,
-            port: hostPort,
-            pid: null,
-            containerName,
-            sourceTreeHash,
-            artifactDigest: artifactDigest || sourceTreeHash,
-            version: releaseVersion || null,
-            startedAt: new Date().toISOString()
-          });
-        }
-      }
-
-      let rollbackVerification = null;
-      if (!allProbesPassed && previousHealthy && autoRollback !== false) {
-        rollbackVerification = await this.rollbackToPreviousHealthy({
-          target,
-          port: hostPort,
-          healthPaths,
-          keepRunning: shouldKeepRunning,
-          persistent,
-          allowSchemaIncompatibleRollback,
-          schemaDowngradeVerified,
-          expectedService,
-          businessProbe,
-          requireReady
-        });
-      }
-
-      const depStatus = allProbesPassed
-        ? 'HEALTHY'
-        : (rollbackVerification && rollbackVerification.blockedBySchemaIncompatibility
-          ? 'BLOCKED'
-          : (rollbackVerification && rollbackVerification.restored ? 'ROLLED_BACK' : 'FAILED'));
-
-      const record = {
-        deployment_id: deploymentId,
-        target,
-        mode: 'docker-container',
-        status: depStatus,
-        persistent: Boolean(persistent && (allProbesPassed || rollbackVerification?.restored)),
-        source_tree_hash: sourceTreeHash,
-        image_digest: imageDigest,
-        image_tag: cleanTag,
-        immutable_tag: immutableTag,
-        container_id: runRes.stdout.trim().slice(0, 12),
-        url: `http://127.0.0.1:${hostPort}`,
-        health_check: { passed: allProbesPassed, endpoints, earlyExit: exitedEarly },
-        rollback_version: previousHealthy ? previousHealthy.deployment_id : null,
-        rollback_verification: rollbackVerification,
-        timestamp: new Date().toISOString()
-      };
-      this.rollbackManager.recordDeployment(record);
-
-      return {
-        success: allProbesPassed,
-        stage: 'SMOKE_TESTING',
-        reason: allProbesPassed ? null : (probeReason || 'Staging container failed mandatory HTTP health probes.'),
-        rollbackVerification,
-        record
-      };
-    }
-
-    // 3. Fallback when Docker daemon isn't running: Local Process Sandbox Verification
     return this._smokeTestLocalProcess({
       deploymentId,
+      projectId,
       target,
       port: allocatedPort,
       healthPaths,
@@ -435,35 +321,8 @@ class DeploymentManager {
     return res.passed && String(res.stdout).trim() === 'true';
   }
 
-  async _probeContainerHealth(containerName, hostPort, healthPaths, { timeoutMs = 6000, requireReady = true, expectedService = null, expectedVersion = null, businessProbe = null } = {}) {
-    await new Promise(r => setTimeout(r, 350));
-    if (!(await this._isContainerRunning(containerName))) {
-      return { passed: false, endpoints: [], exitedEarly: true, reason: 'Container exited prior to health probes.' };
-    }
-    const livenessPaths = (healthPaths || []).filter(p => !/ready/i.test(p));
-    const readinessPaths = (healthPaths || []).filter(p => /ready/i.test(p));
-    const mandatory = await HealthChecker.verifyMandatoryProbes(`http://127.0.0.1:${hostPort}`, {
-      livenessPaths: livenessPaths.length > 0 ? livenessPaths : ['/healthz', '/api/healthz'],
-      readinessPaths: readinessPaths.length > 0 ? readinessPaths : ['/readyz', '/api/readyz'],
-      requireReady,
-      expectedService,
-      expectedVersion,
-      businessProbe,
-      timeoutMs
-    });
-    const exitedEarly = !(await this._isContainerRunning(containerName));
-    return {
-      passed: mandatory.passed && !exitedEarly,
-      endpoints: mandatory.endpoints,
-      exitedEarly,
-      reason: exitedEarly ? 'Container exited during health verification.' : mandatory.reason
-    };
-  }
-
-  /**
-   * Restores the previous HEALTHY deployment snapshot/container and runs live HTTP probes to verify recovery
-   */
   async rollbackToPreviousHealthy({
+    projectId,
     target = 'staging',
     port = 0,
     healthPaths = ['/healthz', '/readyz', '/api/healthz', '/api/readyz'],
@@ -475,7 +334,10 @@ class DeploymentManager {
     businessProbe = null,
     requireReady = true
   } = {}) {
-    const prev = this.rollbackManager.getLastHealthyDeployment();
+    if (!this.localOnly || target === 'production') {
+      return { attempted: false, restored: false, reason: 'The legacy rollback manager is limited to trusted fixtures.' };
+    }
+    const prev = this.rollbackManager.getLastHealthyDeployment({ target, projectId });
     if (!prev) {
       return {
         attempted: false,
@@ -505,64 +367,6 @@ class DeploymentManager {
     const resolvedRollbackScope = (schemaDowngradeVerified || allowSchemaIncompatibleRollback)
       ? 'application-with-verified-schema-downgrade'
       : (compatibilityReport.rollbackScope || 'application-only-data-unverified');
-    const dockerReady = await this.isDockerDaemonAvailable();
-    if (dockerReady && prev.mode === 'docker-container' && (prev.immutable_tag || prev.image_digest)) {
-      const hostPort = port || await DeploymentManager.findFreePort();
-      const restoredUrl = `http://127.0.0.1:${hostPort}`;
-      const containerName = `asef-rollback-${Date.now()}`;
-      const containerPort = this.parseDockerfilePort();
-      const imageRef = prev.immutable_tag || prev.image_digest;
-      const runCmd = `docker run -d --name ${containerName} -p ${hostPort}:${containerPort} -e NODE_ENV=development -e PORT=${containerPort} -e JWT_SECRET=asef-staging-rollback-secret-32chars ${imageRef}`;
-      const runRes = await executeInSandbox(runCmd, { projectDir: this.projectDir, timeoutMs: 30000 });
-      let healthPassed = false;
-      let endpoints = [];
-      if (runRes.passed) {
-        const probeRes = await this._probeContainerHealth(containerName, hostPort, healthPaths, {
-          timeoutMs: 4000,
-          requireReady,
-          expectedService,
-          businessProbe
-        });
-        healthPassed = probeRes.passed;
-        endpoints = probeRes.endpoints;
-        if (!shouldKeepRunning || !healthPassed) {
-          await this.rollbackManager.teardownContainer(containerName);
-        }
-      }
-      let workspaceRestored = false;
-      if (healthPassed) {
-        workspaceRestored = this.rollbackManager.restoreHealthySnapshot(prev.deployment_id);
-        if (prev.image_tag) {
-          await executeInSandbox(`docker tag ${imageRef} ${prev.image_tag}`, { projectDir: this.projectDir, timeoutMs: 5000 });
-        }
-        if (persistent) {
-          this._setActiveDeployment(target, {
-            deploymentId: prev.deployment_id,
-            target,
-            mode: 'docker-container',
-            url: restoredUrl,
-            port: hostPort,
-            pid: null,
-            containerName,
-            sourceTreeHash: prev.source_tree_hash,
-            startedAt: new Date().toISOString()
-          });
-        }
-      }
-      return {
-        attempted: true,
-        restored: runRes.passed && healthPassed,
-        restoredDeploymentId: prev.deployment_id,
-        restoredUrl: (runRes.passed && healthPassed) ? restoredUrl : null,
-        workspaceRestored,
-        rollbackScope: resolvedRollbackScope,
-        compatibilityReport,
-        mode: 'docker-container',
-        healthPassed,
-        endpoints
-      };
-    }
-
     const snapshotDir = this.rollbackManager.getHealthySnapshotDir(prev.deployment_id);
     if (!snapshotDir) {
       return {
@@ -597,6 +401,7 @@ class DeploymentManager {
         url: restoredUrl,
         port: freePort,
         pid: smoke.pid,
+        processIdentity: DeploymentManager.processIdentity(smoke.pid),
         containerName: null,
         sourceTreeHash: prev.source_tree_hash,
         startedAt: new Date().toISOString()
@@ -758,6 +563,7 @@ class DeploymentManager {
 
   async _smokeTestLocalProcess({
     deploymentId,
+    projectId,
     target,
     port,
     healthPaths,
@@ -789,6 +595,7 @@ class DeploymentManager {
     if (runRes.staticOnly) {
       const record = {
         deployment_id: deploymentId,
+        project_id: projectId,
         target,
         mode: 'local-process-sandbox',
         status: 'DEPLOYED',
@@ -816,6 +623,7 @@ class DeploymentManager {
           url: endpointUrl,
           port,
           pid: runRes.pid,
+          processIdentity: DeploymentManager.processIdentity(runRes.pid),
           containerName: null,
           sourceTreeHash,
           artifactDigest: artifactDigest || sourceTreeHash,
@@ -828,6 +636,7 @@ class DeploymentManager {
     let rollbackVerification = null;
     if (!runRes.anyPassed && previousHealthy && autoRollback) {
       rollbackVerification = await this.rollbackToPreviousHealthy({
+        projectId,
         target,
         port,
         healthPaths,
@@ -849,6 +658,7 @@ class DeploymentManager {
 
     const record = {
       deployment_id: deploymentId,
+      project_id: projectId,
       target,
       mode: 'local-process-sandbox',
       status: depStatus,

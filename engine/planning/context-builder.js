@@ -57,13 +57,10 @@ class ContextBuilder {
     if (!reqPath) return '';
 
     const raw = fs.readFileSync(reqPath, 'utf8');
-    if (raw.length <= maxChars) return raw;
-
-    const lines = raw.split(/\r?\n/);
-    const prioritized = lines.filter(l =>
-      /(REQ-\d+|AC-\d+|Given |When |Then |^#|^- )/i.test(l)
-    );
-    return prioritized.join('\n').slice(0, maxChars);
+    if (raw.length > maxChars) {
+      throw new Error('Approved requirements exceed the prompt budget. Split the specification before dispatch.');
+    }
+    return raw;
   }
 
   extractArchitectureSummary(maxChars = 2500) {
@@ -123,6 +120,7 @@ class ContextBuilder {
     priorArtifactContent = '',
     selectedStack = null,
     skills = [],
+    requiredSkills = task?.required_skills || [],
     dependencyFiles = [],
     reworkDiagnostics = null,
     tokenBudget = 6000
@@ -162,7 +160,7 @@ class ContextBuilder {
       sections.push(`\n## 1. Problem Statement & Business Constraints\n${problemStatement.slice(0, 1500)}`);
     }
 
-    const reqSummary = this.extractRequirementsSummary(2000);
+    const reqSummary = this.extractRequirementsSummary(Math.floor(tokenBudget * 1.2));
     if (reqSummary) {
       sections.push(`\n## 2. Verified Requirements & Acceptance Criteria\n${reqSummary}`);
     }
@@ -196,14 +194,22 @@ class ContextBuilder {
         `${typeof reworkDiagnostics === 'string' ? reworkDiagnostics : JSON.stringify(reworkDiagnostics, null, 2).slice(0, 2500)}`);
     }
 
-    // Skill assembly
-    if (this.skillRegistry && skills.length > 0) {
-      const skillBudget = Math.min(3000, Math.floor(tokenBudget * 0.4));
-      const skillBundle = this.skillRegistry.assembleSkillContext(skills, skillBudget);
-      if (skillBundle.promptContext) {
-        sections.push(`\n${skillBundle.promptContext}`);
-      }
-      this.lastLoadedSkills = skillBundle.loadedSkills;
+    if (requiredSkills.length && !this.skillRegistry) throw new Error('A registry is required for mandatory skills.');
+    if (this.skillRegistry && (skills.length || requiredSkills.length)) {
+      const budget = Math.min(3000, Math.floor(tokenBudget * 0.4));
+      const mandatory = this.skillRegistry.resolveRequiredSkillBundle(requiredSkills).skills;
+      const requiredText = mandatory.map(skill => `### ${skill.dirName}\n${skill.rawContent}`).join('\n\n');
+      if (requiredText.length > budget * 4) throw new Error('Mandatory skill instructions exceed the prompt budget.');
+      if (requiredText) sections.push(`\n## Mandatory skill instructions\n${requiredText}`);
+      const selected = this.skillRegistry.resolveRequiredSkillBundle(requiredSkills, skills);
+      const mandatoryNames = new Set(mandatory.map(skill => skill.dirName));
+      const optional = selected.skills.map(skill => skill.dirName).filter(name => !mandatoryNames.has(name));
+      const remainingBudget = budget - Math.ceil(requiredText.length / 4);
+      const extras = remainingBudget >= 125
+        ? this.skillRegistry.assembleSkillContext(optional, remainingBudget)
+        : { promptContext: '', loadedSkills: [] };
+      if (extras.promptContext) sections.push(`\n${extras.promptContext}`);
+      this.lastLoadedSkills = [...new Set([...mandatoryNames, ...extras.loadedSkills])];
     } else {
       this.lastLoadedSkills = [];
     }

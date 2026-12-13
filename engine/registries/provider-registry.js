@@ -103,6 +103,10 @@ class ProviderRegistry {
     this.circuitBreakers.set(providerId, cb);
   }
 
+  estimateCostCeilingUsd(usage) {
+    return Math.max(...Object.keys(DEFAULT_PROVIDERS).map(id => this.estimateCostUsd(id, usage)));
+  }
+
   estimateCostUsd(providerId, usage = {}) {
     const meta = this.getProvider(providerId) || DEFAULT_PROVIDERS['direct-llm'];
     const promptTokens = usage.promptTokens || 0;
