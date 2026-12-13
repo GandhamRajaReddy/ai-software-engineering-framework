@@ -85,7 +85,7 @@ function mergeTomlServer(filePath, serverConfig) {
     section,
     `command = ${tomlString(serverConfig.command)}`,
     `args = [${serverConfig.args.map(tomlString).join(', ')}]`,
-    'cwd = "."',
+    `cwd = ${tomlString(serverConfig.cwd)}`,
     ''
   ].join('\n');
   let next;
@@ -118,7 +118,7 @@ function connectProject(projectDir = process.cwd(), options = {}) {
 
   const node = process.execPath;
   const asefBin = path.join(frameworkRoot, 'bin', 'asef.js');
-  const baseServer = { command: node, args: [asefBin, 'mcp', '--dir', '.'] };
+  const baseServer = { command: node, args: [asefBin, 'mcp', '--dir', root], cwd: root };
   const antigravityServer = { ...baseServer, env: { ASEF_AGENT_HOST: 'antigravity' } };
   const claudeServer = { type: 'stdio', ...baseServer, env: { ASEF_AGENT_HOST: 'claude-code' } };
   const codexServer = { ...baseServer, env: { ASEF_AGENT_HOST: 'codex' } };
