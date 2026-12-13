@@ -233,6 +233,7 @@ class AutonomousOrchestrator {
 
   _executionKind(coordinator, options) {
     if (coordinator.isFixture) return 'fixture';
+    if (options.backend === 'ide-host') return 'ide-host';
     if (typeof options.executorFn === 'function') return 'injected';
     return options.backend === 'mock' ? 'mock' : 'provider';
   }
@@ -242,6 +243,9 @@ class AutonomousOrchestrator {
     try {
       const target = DeploymentManager.validateTargetCapability(runOptions.deploymentTarget);
       if (!target.valid) throw new Error(target.reason);
+      if (runOptions.backend === 'ide-host' && target.target === 'production') {
+        throw new Error('IDE-hosted execution cannot authorize a production release. Use the separately qualified operator-controlled production workflow.');
+      }
       const isFixture = runOptions.trustedFixture ?? (typeof runOptions.executorFn === 'function');
       let productionRelease = null;
       if (!isFixture && runOptions.backend !== 'mock' && runOptions.deploymentTarget === 'production') {
