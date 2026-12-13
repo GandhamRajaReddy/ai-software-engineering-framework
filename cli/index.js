@@ -68,7 +68,7 @@ Core Workflow Commands (Orchestration Engine):
   pipeline auto-run                 Run the isolated create workflow
 
 Tool & Audit Commands:
-  init [targetDir] [--ide all|auto|antigravity|codex|claude]  Scaffold lifecycle and configure IDE-hosted MCP
+  init [targetDir] [--ide all|antigravity|codex|claude]  Scaffold lifecycle and configure IDE-hosted MCP
   evaluate-stack [options]          Evaluate user-proposed stack vs optimal architecture
   verify [testCommand]              Execute tests and collect audit-grade verification evidence
     [--traceability-contract <path>]  Require current isolated requirement-to-test acceptance
