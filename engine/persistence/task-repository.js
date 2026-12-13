@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { types } = require('node:util');
 const { validatePathContainment } = require('../../cli/artifact-integrity-manager');
 const { JsonFilePersistenceAdapter } = require('./persistence-adapter');
 
@@ -21,13 +22,22 @@ function _isPidAlive(pid) {
   }
 }
 
+function validateLeaseTtl(leaseTtlMs) {
+  if (!Number.isSafeInteger(leaseTtlMs) || leaseTtlMs < 1 || leaseTtlMs > 2147483647) {
+    throw new Error('Worker lease TTL must be a positive bounded integer in milliseconds.');
+  }
+}
+
+const EXECUTING_STATES = new Set(['RUNNING', 'OUTPUT_GENERATED', 'VERIFYING']);
+
 class TaskRepository {
   constructor(projectDir = process.cwd(), options = {}) {
     this.projectDir = path.resolve(projectDir);
     this.stateDir = path.join(this.projectDir, '.asef');
     this.tasksFilename = options.filename || 'tasks.json';
     this.tasksFile = path.join(this.stateDir, this.tasksFilename);
-    this.defaultLeaseTtlMs = options.defaultLeaseTtlMs || 300000; // 5 minutes
+    this.defaultLeaseTtlMs = options.defaultLeaseTtlMs ?? 300000; // 5 minutes
+    validateLeaseTtl(this.defaultLeaseTtlMs);
     this.adapter = options.adapter || new JsonFilePersistenceAdapter(this.projectDir, {
       tasksFilename: this.tasksFilename
     });
@@ -93,6 +103,12 @@ class TaskRepository {
         ...taskRecord,
         updatedAt: new Date().toISOString()
       };
+      // A task snapshot can predate a heartbeat. Only lease operations may
+      // change ownership metadata; task progress must retain the current fence.
+      if (existing?.lease) {
+        merged.lease = existing.lease;
+        merged.fenceToken = existing.fenceToken;
+      }
       delete merged.execute;
       delete merged.verify;
       store.tasks[taskRecord.id] = merged;
@@ -112,9 +128,14 @@ class TaskRepository {
     return Boolean(task && task.status === 'COMPLETED' && task.idempotencyKey === idempotencyKey);
   }
 
-  _checkLeaseObject(taskId, task, workerId, fenceToken) {
+  _checkLeaseObject(taskId, task, workerId, fenceToken, now = Date.now()) {
     if (!task || !task.lease) {
       return { valid: false, reason: `No active lease for task "${taskId}" (worker "${workerId}" rejected)` };
+    }
+    if (!Number.isSafeInteger(task.lease.expiresAtMs) ||
+        !Number.isSafeInteger(task.lease.fenceToken) || task.lease.fenceToken < 1 ||
+        task.lease.fenceToken !== task.fenceToken) {
+      return { valid: false, reason: `Task "${taskId}" has malformed lease ownership metadata` };
     }
     if (task.lease.owner !== workerId) {
       return {
@@ -128,7 +149,7 @@ class TaskRepository {
         reason: `Stale fenceToken ${fenceToken} for task "${taskId}" (current token is ${task.lease.fenceToken})`
       };
     }
-    if (task.lease.expiresAtMs <= Date.now()) {
+    if (task.lease.expiresAtMs <= now) {
       return {
         valid: false,
         reason: `Worker "${workerId}" lease on task "${taskId}" expired at ${new Date(task.lease.expiresAtMs).toISOString()}`
@@ -148,22 +169,61 @@ class TaskRepository {
   }
 
   /**
+   * Holds ownership across a bounded synchronous commit. Provider requests and
+   * verification commands must run outside this critical section.
+   */
+  withLease(taskId, workerId, fenceToken, syncFn) {
+    if (typeof syncFn !== 'function' || types.isAsyncFunction(syncFn)) {
+      throw new Error('A lease-held commit requires a synchronous callback.');
+    }
+    if (typeof workerId !== 'string' || !workerId.trim() || !Number.isSafeInteger(fenceToken) || fenceToken < 1) {
+      throw new Error('A lease-held commit requires a worker identity and positive fencing token.');
+    }
+    return this.adapter.withLock(() => {
+      const assertOwnership = () => {
+        const store = this.loadAll();
+        const check = this._checkLeaseObject(taskId, store.tasks[taskId], workerId, fenceToken);
+        if (!check.valid) {
+          const error = new Error(`[Fencing Violation] ${check.reason}`);
+          error.code = 'ASEF_TASK_LEASE_LOST';
+          throw error;
+        }
+      };
+      assertOwnership();
+      const value = syncFn(assertOwnership);
+      if (value && typeof value.then === 'function') {
+        throw new Error('A lease-held commit requires a synchronous result; promises are forbidden.');
+      }
+      return value;
+    });
+  }
+
+  /**
    * Atomically claims a task lease with a monotonically increasing fencing token
    */
   claimLease(taskId, workerId, leaseTtlMs = this.defaultLeaseTtlMs) {
+    validateLeaseTtl(leaseTtlMs);
+    if (typeof workerId !== 'string' || !workerId.trim()) throw new Error('A worker identity is required to claim a lease.');
     return this.adapter.withLock(() => {
       const store = this.loadAll();
       const task = store.tasks[taskId] || { id: taskId, status: 'READY', fenceToken: 0 };
       const now = Date.now();
 
-      if (task.lease && task.lease.owner !== workerId && task.lease.expiresAtMs > now) {
+      if (task.lease && !Number.isSafeInteger(task.lease.expiresAtMs)) {
+        throw new Error(`Task "${taskId}" has malformed lease expiry metadata.`);
+      }
+      if (task.lease && task.lease.expiresAtMs > now) {
         return {
           acquired: false,
           reason: `Task "${taskId}" currently leased by worker "${task.lease.owner}" until ${new Date(task.lease.expiresAtMs).toISOString()}`
         };
       }
 
-      const nextFenceToken = (typeof task.fenceToken === 'number' ? task.fenceToken : 0) + 1;
+      const previousFenceToken = task.fenceToken ?? 0;
+      if (!Number.isSafeInteger(previousFenceToken) || previousFenceToken < 0 || previousFenceToken === Number.MAX_SAFE_INTEGER) {
+        throw new Error(`Task "${taskId}" has invalid fencing history.`);
+      }
+      const nextFenceToken = previousFenceToken + 1;
       task.fenceToken = nextFenceToken;
       task.lease = {
         owner: workerId,
@@ -183,6 +243,30 @@ class TaskRepository {
   }
 
   /**
+   * Renews the exact live lease under the same lock as claims and fenced writes.
+   * Renewal never changes the fence and cannot revive an expired owner.
+   */
+  renewLease(taskId, workerId, fenceToken, leaseTtlMs = this.defaultLeaseTtlMs) {
+    validateLeaseTtl(leaseTtlMs);
+    if (typeof workerId !== 'string' || !workerId.trim() || !Number.isSafeInteger(fenceToken) || fenceToken < 1) {
+      throw new Error('Lease renewal requires a worker identity and positive fencing token.');
+    }
+    return this.adapter.withLock(() => {
+      const store = this.loadAll();
+      const task = store.tasks[taskId];
+      const now = Date.now();
+      const check = this._checkLeaseObject(taskId, task, workerId, fenceToken, now);
+      if (!check.valid) return { renewed: false, reason: check.reason };
+      const expiresAtMs = Math.max(task.lease.expiresAtMs, now + leaseTtlMs);
+      task.lease = { ...task.lease, renewedAt: new Date(now).toISOString(),
+        expiresAtMs, expiresAt: new Date(expiresAtMs).toISOString() };
+      task.updatedAt = new Date(now).toISOString();
+      this.saveAll(store);
+      return { renewed: true, lease: task.lease };
+    });
+  }
+
+  /**
    * Releases an active lease upon task settlement (enforces owner & fenceToken when provided)
    */
   releaseLease(taskId, workerId = null, fenceToken = null) {
@@ -197,6 +281,7 @@ class TaskRepository {
         return false;
       }
       task.lease = null;
+      if (EXECUTING_STATES.has(task.status)) task.status = 'READY';
       task.updatedAt = new Date().toISOString();
       store.tasks[taskId] = task;
       this.saveAll(store);
@@ -218,7 +303,7 @@ class TaskRepository {
           const formerOwner = task.lease.owner;
           const staleToken = task.lease.fenceToken;
           task.lease = null;
-          if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
+          if (EXECUTING_STATES.has(task.status)) {
             task.status = 'READY';
           }
           task.updatedAt = new Date(now).toISOString();
@@ -257,7 +342,7 @@ class TaskRepository {
           const formerOwner = task.lease.owner;
           const staleToken = task.lease.fenceToken;
           task.lease = null;
-          if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
+          if (EXECUTING_STATES.has(task.status)) {
             task.status = 'READY';
           }
           task.updatedAt = new Date(now).toISOString();

@@ -99,6 +99,14 @@ function validatePathContainment(relPath, projectDir) {
  * Safely writes a file to disk ensuring root containment and recording integrity metadata
  */
 function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metadata = {}) {
+  const commit = assertOwnership => writeArtifactUnderLease(relPath, content, projectDir, {
+    ...metadata,
+    leaseGuard: () => { assertOwnership?.(); metadata.leaseGuard?.(); }
+  });
+  return typeof metadata.commitWithLease === 'function' ? metadata.commitWithLease(commit) : commit();
+}
+
+function writeArtifactUnderLease(relPath, content, projectDir, metadata) {
   if (typeof metadata.leaseGuard === 'function') {
     metadata.leaseGuard();
   }
@@ -112,24 +120,45 @@ function writeArtifactSafely(relPath, content, projectDir = process.cwd(), metad
   }
 
   // Optimistic concurrency guard: if expectedBaseHashes is provided, verify disk state didn't diverge
-  if (metadata.expectedBaseHashes && Object.prototype.hasOwnProperty.call(metadata.expectedBaseHashes, relativePath)) {
-    const expectedHash = metadata.expectedBaseHashes[relativePath];
-    const currentExists = fs.existsSync(absolutePath) && fs.statSync(absolutePath).isFile();
-    const currentHash = currentExists ? computeSha256(fs.readFileSync(absolutePath)) : null;
-    if (currentHash !== expectedHash) {
-      throw new Error(
-        `Artifact Conflict Detected on "${relativePath}": file mutated externally ` +
-        `(expected ${expectedHash ? expectedHash.slice(0, 8) : 'null'}, found ${currentHash ? currentHash.slice(0, 8) : 'null'}).`
-      );
+  const assertBaseline = () => {
+    if (metadata.expectedBaseHashes && Object.prototype.hasOwnProperty.call(metadata.expectedBaseHashes, relativePath)) {
+      const expectedHash = metadata.expectedBaseHashes[relativePath];
+      const currentExists = fs.existsSync(absolutePath) && fs.statSync(absolutePath).isFile();
+      const currentHash = currentExists ? computeSha256(fs.readFileSync(absolutePath)) : null;
+      if (currentHash !== expectedHash) {
+        throw new Error(
+          `Artifact Conflict Detected on "${relativePath}": file mutated externally ` +
+          `(expected ${expectedHash ? expectedHash.slice(0, 8) : 'null'}, found ${currentHash ? currentHash.slice(0, 8) : 'null'}).`
+        );
+      }
     }
-  }
+  };
+  assertBaseline();
 
   const fileBuffer = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
   const sha256 = computeSha256(fileBuffer);
   const bytes = fileBuffer.length;
 
   fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-  fs.writeFileSync(absolutePath, fileBuffer);
+  const temporary = path.join(path.dirname(absolutePath), `.${path.basename(absolutePath)}.asef-${crypto.randomUUID()}.tmp`);
+  const mode = fs.existsSync(absolutePath) ? fs.statSync(absolutePath).mode & 0o777 : 0o644;
+  try {
+    const fd = fs.openSync(temporary, 'wx', mode);
+    try {
+      fs.writeFileSync(fd, fileBuffer);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // The task ownership lock encloses the baseline and publication. Recheck
+    // expiry/cancellation after disk I/O before replacing the visible artifact.
+    metadata.leaseGuard?.();
+    validatePathContainment(relativePath, projectDir);
+    assertBaseline();
+    fs.renameSync(temporary, absolutePath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 
   return {
     relativePath,
@@ -184,6 +213,7 @@ function collectArtifactsSafely(content, defaultTargetArtifact, projectDir = pro
         const record = writeArtifactSafely(relativePath, fileContent, projectDir, metadata);
         collected.push(record);
       } catch (err) {
+        if (err.code === 'ASEF_TASK_LEASE_LOST' || /Stale Worker Rejected|Fencing Violation/.test(err.message)) throw err;
         console.warn(`[Artifact Integrity Warning] Skipped unsafe artifact "${relPath}": ${err.message}`);
       }
     }
@@ -195,6 +225,7 @@ function collectArtifactsSafely(content, defaultTargetArtifact, projectDir = pro
       const record = writeArtifactSafely(defaultTargetArtifact, content, projectDir, metadata);
       collected.push(record);
     } catch (err) {
+      if (err.code === 'ASEF_TASK_LEASE_LOST' || /Stale Worker Rejected|Fencing Violation/.test(err.message)) throw err;
       console.warn(`[Artifact Integrity Warning] Failed to write default artifact "${defaultTargetArtifact}": ${err.message}`);
     }
   }

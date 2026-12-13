@@ -1,4 +1,28 @@
-# Durable execution and provider dispatch qualification
+# Renewable worker ownership qualification
+
+Date: 13 December 2026. Reliability PR B builds on PR #3, merged as `796019d0684a52e306e005e96528dc6d7398215e` after all 13 pull-request checks passed (200 tests on Linux/Windows and both Node versions).
+
+Worker heartbeats renew only the current unexpired fence. The normal coordinator carries cancellation and ownership through provider queues/transport, verification and artifact publication. Bounded synchronous commits hold the task ownership lock across final file publication and completed-task authority, so another process cannot acquire the task midway through a stale commit.
+
+## Fresh local verification
+
+| Check | Observed result |
+|---|---|
+| `npm test` | **211 passed**, 0 failed, 0 cancelled, 0 skipped; 80.4 seconds on Node v24.24.0. |
+| `npm run lint` | **92 JavaScript files, 13 JSON files**, zero configured critical/high findings. |
+| Lease suite | **11/11 passed**, including the normal coordinator cancellation-to-artifact path. |
+| Combined lease/budget/dispatch/hardening subset | **45/45 passed** before the additional coordinator integration case. |
+| `git diff --check` | Exit 0. |
+
+The first full run passed 209/211. Two existing HTTP fixtures failed their short startup probes under parallel load (one health endpoint was unavailable before readiness subsequently responded). The package test command now explicitly caps test-file concurrency at four. Every test and health/acceptance assertion remains enabled. The fresh complete run above passed with this bounded scheduling policy; no failure expectation was relaxed.
+
+The lease cases cover real child-process contention, multiple TTL renewals, stale renew/completion rejection, cancellation while waiting for a provider slot, protected atomic artifact replacement, publication failure, cancellation/expiry during temporary-file I/O, and heartbeat cleanup. The coordinator integration displaces the real task owner while its executor is waiting and checks that the combined signal aborts, the replacement owner remains intact and no stale artifact appears.
+
+See `contracts/renewable_worker_leases.md`. This remains local filesystem coordination; distributed SQL scheduling is not qualified. Full Windows/Node/Docker checks on the resulting PR must pass before merge. No live model or external production host was used.
+
+---
+
+## Prior durable execution and provider dispatch qualification
 
 Date: 13 December 2026. Based on merged PR #2 (`d52b8eed12720d67764a22b746d94333bb956af1`, tree equal to `e90c628`).
 

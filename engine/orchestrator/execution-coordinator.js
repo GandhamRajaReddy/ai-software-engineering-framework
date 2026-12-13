@@ -790,7 +790,8 @@ class ExecutionCoordinator {
               task: tk,
               agentId: tk.assignedAgent,
               promptContext,
-              abortController
+              abortController: runCtx.abortSignal ? { signal: runCtx.abortSignal } : abortController,
+              leaseGuard: runCtx.leaseGuard
             });
 
             const completeness = AntiHallucinationEnforcer.verifyOutputCompleteness(res.content || '');
@@ -806,7 +807,8 @@ class ExecutionCoordinator {
                 expectedBaseHashes: runCtx.expectedBaseHashes,
                 forbiddenPaths,
                 allowedPaths: this.isFixture ? null : new Set(tk.targetFiles?.length ? tk.targetFiles : tk.expected_artifacts),
-                leaseGuard: runCtx.leaseGuard
+                leaseGuard: runCtx.leaseGuard,
+                commitWithLease: runCtx.commitWithLease
               });
             }
 
@@ -819,7 +821,8 @@ class ExecutionCoordinator {
                   const written = this.toolRegistry.writeArtifact(tk.assignedAgent, rel, defaultStub, {
                     stageIndex: 4,
                     expectedBaseHashes: runCtx.expectedBaseHashes,
-                    leaseGuard: runCtx.leaseGuard
+                    leaseGuard: runCtx.leaseGuard,
+                    commitWithLease: runCtx.commitWithLease
                   });
                   collected.push(written);
                 } else {
@@ -835,7 +838,9 @@ class ExecutionCoordinator {
               isMock: Boolean(res.isMock)
             };
           }, {
-            abortSignal: abortController ? abortController.signal : null,
+            abortSignal: leaseCtx?.signal || abortController?.signal,
+            leaseGuard: leaseCtx?.assertLeaseOwned,
+            commitWithLease: leaseCtx?.withLease,
             executionEpoch: `${Math.max(this.lifecycle.getState().deploymentReworkCount || 0, this.metrics.reworkCount('deployment'))}:${attemptCycle}`,
             forceRecompute: Boolean(options.deploymentReworkDiagnostics) && !options.pendingCandidateRework,
             initialDiagnostics: reworkDiagnostics,
