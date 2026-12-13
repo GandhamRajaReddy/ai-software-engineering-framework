@@ -33,7 +33,7 @@ test('ASEF MCP exposes lifecycle tools and negotiates a supported protocol versi
 
   const start = listed.result.tools.find(tool => tool.name === 'asef_start_project');
   assert.ok(start.inputSchema.required.includes('problemStatement'));
-  assert.deepEqual(start.inputSchema.properties.deploymentTarget.enum, ['none', 'staging']);
+  assert.deepEqual(start.inputSchema.properties.deploymentTarget.enum, ['none']);
 });
 
 test('ASEF MCP rejects production and malformed starts without creating pipeline state', async t => {
