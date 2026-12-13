@@ -26,7 +26,7 @@ When the user gives a product request:
 
 ASEF remains the authority for lifecycle state, planning, task dependencies, skill/template selection, retry and rework limits, artifact collection, independent verification, evidence, and release policy. The IDE agent is a model worker; its response is not proof that a task passed.
 
-**Important boundaries:** Opening a workspace does not itself start a model turn; the user's first natural-language software request triggers the tools. IDE-host billing and provider token telemetry are not exposed to ASEF, so this mode cannot enforce an exact provider USD spend cap. It enforces local estimated token volume, retries, rework, and wall-clock limits. The current qualified production profile remains node-http-single-host-v1; general Next.js/PostgreSQL or other stack deployment is not implicitly production-qualified. This MCP path permits none or staging, not autonomous production release.
+**Important boundaries:** Opening a workspace does not itself start a model turn; the user's first natural-language software request triggers the tools. IDE-host billing and provider token telemetry are not exposed to ASEF, so this mode cannot enforce an exact provider USD spend cap. It enforces local estimated token volume, retries, rework, and wall-clock limits. The current qualified production profile remains node-http-single-host-v1; general Next.js/PostgreSQL or other stack deployment is not implicitly production-qualified. This MCP path verifies the workspace and creates deployment artifacts only; live staging/production promotion remains a separate operator-controlled path.
 
 If the ASEF MCP tools are unavailable, stop and initialize/reload the workspace. Reading this document alone does not start the engine.
 
