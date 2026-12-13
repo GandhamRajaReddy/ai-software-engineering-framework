@@ -198,6 +198,7 @@ function createMcpRuntime(options = {}) {
     try { state = orchestrator.lifecycle.getState(); } catch (error) {
       return { bridge: bridge.getStatus(), lifecycleState: 'NOT_INITIALIZED', stateError: error.message };
     }
+    if (!state) return { projectDir, lifecycleState: 'NOT_INITIALIZED', bridge: bridge.getStatus() };
     return {
       projectDir,
       lifecycleState: state.lifecycleState || state.status || 'UNKNOWN',
