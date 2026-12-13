@@ -342,6 +342,13 @@ class ExecutionCoordinator {
         dispatchLeaseGuard?.();
         abortController?.signal?.throwIfAborted();
         this.metrics.assertRunDeadline();
+        if (backend === 'ide-host') {
+          this.metrics.recordUnmeteredAttempt({
+            stageIndex: stage?.index ?? null,
+            provider: 'ide-host',
+            maxAttempts: this.options.hostAgentBridge?.maxInvocations ?? 100
+          });
+        }
       };
       guard();
       if (typeof this.options.executorFn === 'function') {
