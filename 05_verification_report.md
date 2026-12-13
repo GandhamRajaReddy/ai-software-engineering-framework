@@ -1,4 +1,35 @@
-# Live qualification and controller verification
+# Durable execution and provider dispatch qualification
+
+Date: 13 December 2026. Based on merged PR #2 (`d52b8eed12720d67764a22b746d94333bb956af1`, tree equal to `e90c628`).
+
+This change makes task/stage attempts, rework counts, token/cost reservations and the original wall-clock deadline survive controller crashes and projection loss. Provider dispatch is recorded at the transport boundary; known local rejections retain failure history without locking unsent usage. Qualification protocol v2 requires the new execution controls before providing credentials to an installed archive.
+
+## Fresh local verification for this change
+
+| Check | Observed result |
+|---|---|
+| `npm test` | **200 passed**, 0 failed, 0 cancelled, 0 skipped; 49.5 seconds on Node v24.24.0. |
+| `npm run lint` | **91 JavaScript files, 13 JSON files**, zero configured critical/high findings. |
+| `npm run test:package` | Exit 0; clean offline pack/install, public CLI smoke and repeated initialization. |
+| `git diff --check` | Exit 0. |
+
+The tests retain actual child-process crash cases before projection/anchor publication and during the final allowed attempt. Additional cases cover stage-level claims, snapshot loss, corrupted authority, pinned deadlines/epochs, tiny charges, local admission failures, stale dispatch fences, credential-bearing redirect rejection, and interrupted preflight.
+
+Independent review found that a caught projection or telemetry error after durable completion could regenerate the task. The added regression first failed, then passed after `TASK_COMMIT_RECOVERY_REQUIRED` made that boundary fatal to the current execution. Subsequent resume validates and reuses the authenticated completion. The full combined suite above includes this correction.
+
+The original short-deadline regression used 40 ms of real time for setup and expired under parallel test load. It now advances a controlled clock while exercising the same admission, restart and expiry checks. The provider admission fixture now calls the real transport-boundary hook before claiming a dispatched response; real HTTP-fixture coverage confirms dispatch ordering independently.
+
+## Operational limits
+
+Defaults are one task retry, one verification rework cycle and one deployment rework cycle, with a 30-minute absolute execution deadline. The deadline includes downtime and approval waits. An ambiguous interrupted execution consumes its attempt; dispatched unknown usage remains reserved. Existing workspaces without the authenticated budget authority require reviewed migration or their original framework version; the new version never resets their allowance silently.
+
+The journal and its authenticated anchor protect recorded history within this local controller. Restoring the entire authority and key from an older consistent backup requires an external monotonic checkpoint to detect. These tests establish process-crash behavior, not host-power-loss guarantees. Windows, Docker isolation and production integration must pass the pull request CI for this exact resulting revision before merge. No live provider or external deployment was run here.
+
+Patch contracts: `lifecycle/EXECUTION_BUDGET_QUALIFICATION.md` and `lifecycle/LIVE_MODEL_QUALIFICATION.md`. Renewable leases and unhealthy-release recovery are separate follow-up changes.
+
+---
+
+## Earlier live qualification and controller verification
 
 Date: 13 December 2026. Base revision: `034a6aa0d0a4711f2600c3e005eec68835ec083e`.
 

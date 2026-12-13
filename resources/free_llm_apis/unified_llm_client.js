@@ -137,8 +137,14 @@ class UnifiedLLMClient {
     const evidence = { provider, model, requestId: null, completionId: null, httpStatus: null,
       failureKind: 'network', usageSource: 'unavailable' };
     const signal = this._getSignal(options);
+    const serializedBody = JSON.stringify(body);
+    signal.throwIfAborted();
+    // The controller durably records dispatch only after all local admission and
+    // serialization checks have passed. A crash after this boundary is uncertain.
+    options.onDispatch?.({ provider, model });
     try {
-      const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+      signal.throwIfAborted();
+      const res = await fetch(url, { method: 'POST', headers, body: serializedBody, signal, redirect: 'error' });
       evidence.httpStatus = res.status;
       evidence.requestId = identifier(res.headers?.get('request-id')) || identifier(res.headers?.get('x-request-id'));
       if (!res.ok) {

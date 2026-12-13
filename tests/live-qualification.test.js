@@ -98,6 +98,9 @@ function runner(config, state, { fail = false } = {}) {
       assert.ok(args[0].endsWith(path.join('node_modules', '@gandhamrajareddy', 'ai-software-engineering-framework', 'bin', 'asef.js')));
       assert.equal(args[args.indexOf('--max-rework-cycles') + 1], '1');
       assert.equal(args[args.indexOf('--timeout-ms') + 1], '1000');
+      assert.equal(args[args.indexOf('--task-retries') + 1], '1');
+      const wallClock = Number(args[args.indexOf('--wall-clock-ms') + 1]);
+      assert.ok(wallClock > 0 && wallClock <= config.budgets.wallClockMs);
       assert.equal(settings.env.OPENAI_API_KEY, 'fixture-credential-value');
       assert.equal(settings.env.ANTHROPIC_API_KEY, undefined);
       writeInvocation(config);
@@ -120,6 +123,7 @@ test('qualification config rejects unbounded budgets and overlapping ownership p
   assert.equal(captureInvocations(reordered).valid, true, 'Equivalent policy key order preserves canonical provenance');
   assert.throws(() => validateConfiguration({ ...config, budgets: { ...config.budgets, costBudgetUsd: Infinity } }), /explicit finite/);
   assert.throws(() => validateConfiguration({ ...config, budgets: { ...config.budgets, maxReworkCycles: 100 } }), /explicit finite/);
+  assert.throws(() => validateConfiguration({ ...config, budgets: { ...config.budgets, taskRetries: -1 } }), /explicit finite/);
   assert.throws(() => validateConfiguration({ ...config, outputDir: path.join(config.workspace, 'reports') }), /non-overlapping/);
   assert.throws(() => validateConfiguration({ ...config, provider: { ...config.provider, model: 'unpinned-model' } }), /exact provider/);
 });
@@ -151,6 +155,39 @@ test('preflight makes no filesystem changes or model calls and rejects injected 
   await assert.rejects(qualifyLive({ ...config, packageSha256: '0'.repeat(64) }, options), /approved SHA-256/);
   await assert.rejects(qualifyLive(config, { ...options, platform: 'win32' }), /supported Linux/);
   await assert.rejects(qualifyLive(config, { ...options, environment: { OPENAI_API_KEY: 'fixture-key', ASEF_EVENT_HMAC_KEY: 'global-key' } }), /global ASEF_EVENT_HMAC_KEY/);
+});
+
+test('preflight honors operator cancellation before continuing to another prerequisite', async t => {
+  const { config } = setup(t);
+  let calls = 0;
+  await assert.rejects(qualifyLive(config, {
+    mode: 'preflight', platform: 'linux', environment: { OPENAI_API_KEY: 'fixture-only' },
+    command: async () => { calls++; process.emit('SIGTERM'); return { exitCode: 0 }; }
+  }), /interrupted by operator/);
+  assert.equal(calls, 1);
+  assert.equal(fs.existsSync(config.outputDir), false);
+});
+
+test('preflight shares one deadline across prerequisites and checks it before success', async t => {
+  const { config } = setup(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  config.budgets.wallClockMs = 1000;
+  let calls = 0;
+  const limits = [];
+  await assert.rejects(qualifyLive(config, {
+    mode: 'preflight', platform: 'linux', environment: { OPENAI_API_KEY: 'fixture-only' },
+    command: async (_executable, _args, settings) => {
+      calls++;
+      limits.push(settings.timeoutMs);
+      now += 600;
+      return { exitCode: 0 };
+    }
+  }), /wall-clock budget/);
+  assert.equal(calls, 2);
+  assert.ok(limits[0] <= 1000);
+  assert.ok(limits[1] < limits[0]);
+  assert.equal(fs.existsSync(config.outputDir), false);
 });
 
 test('live evidence requires a joined complete ledger and retains failed or uncertain attempts', t => {
@@ -261,7 +298,7 @@ test('an archive without the budget protocol is rejected before provider dispatc
   const report = await qualifyLive(config, { platform: 'linux', environment: { PATH: process.env.PATH, OPENAI_API_KEY: 'fixture-only' },
     command, runtimeFactory: () => fixtureRuntime(config, contract, {}) });
   assert.equal(report.status, 'FAILED');
-  assert.match(report.error, /qualification protocol v1/);
+  assert.match(report.error, /qualification protocol v2/);
   assert.equal(createCalls, 0);
 });
 
