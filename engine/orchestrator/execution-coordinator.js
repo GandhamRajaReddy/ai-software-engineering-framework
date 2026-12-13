@@ -111,6 +111,7 @@ class ExecutionCoordinator {
     this.providerManager = new ProviderExecutionManager({
       backend: options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm',
       projectDir: this.projectDir,
+      hostAgentBridge: options.hostAgentBridge || null,
       allowMockFallback: options.allowMockFallback !== undefined
         ? options.allowMockFallback
         : (options.backend === 'mock' || process.env.ASEF_ALLOW_MOCK === 'true')
@@ -135,8 +136,11 @@ class ExecutionCoordinator {
       throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
     }
     const backend = this.options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
-    if (!['direct-llm', 'mock'].includes(backend)) {
-      throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
+    if (!['direct-llm', 'mock', 'ide-host'].includes(backend)) {
+      throw new Error('Isolated orchestration supports direct-llm, ide-host, and mock backends.');
+    }
+    if (backend === 'ide-host' && !this.options.hostAgentBridge) {
+      throw new Error('IDE-hosted orchestration requires the local ASEF IDE work bridge.');
     }
     if (backend !== 'mock' && this.options.deploymentTarget === 'production') {
       const requested = RequirementsPlanner.productionProfileBlockers(problemStatement);
@@ -356,6 +360,7 @@ class ExecutionCoordinator {
           strictProvider: Boolean(policy),
           maxProviderAttempts: this.isFixture ? undefined : 1,
           timeoutMs: this.options.timeoutMs || 120000,
+          task: task || null,
           onDispatch,
           abortSignal: abortController ? abortController.signal : null
         });
@@ -386,28 +391,31 @@ class ExecutionCoordinator {
     }
 
     const durationMs = Date.now() - startTime;
+    const unmeteredHostSession = backend === 'ide-host' && response.usageSource === 'host-session-unavailable';
     const reported = Boolean(response.usage && ['promptTokens', 'completionTokens', 'totalTokens']
       .every(key => Number.isSafeInteger(response.usage[key]) && response.usage[key] >= 0) &&
       response.usage.totalTokens > 0 &&
       response.usage.totalTokens === response.usage.promptTokens + response.usage.completionTokens &&
       (!response.usageSource || response.usageSource === 'provider-reported'));
     const accountingSupported = response.accountingSupported !== false;
-    const usage = reported ? response.usage : estimatedUsage || {
+    const usage = unmeteredHostSession ? null : (reported ? response.usage : estimatedUsage || {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
       totalTokens: Math.ceil((prompt || '').length / 4) + Math.ceil((response.content || '').length / 4)
-    };
+    });
     const actualProvider = response.provider || response.actualBackend || backend;
-    const costUsd = policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage);
+    const costUsd = unmeteredHostSession ? null : (policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage));
     const finishOk = ['stop', 'STOP', 'end_turn', 'stop_sequence'].includes(response.finishReason);
-    const qualified = !policy || (actualProvider === policy.provider && response.model === policy.model &&
-      typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock &&
-      finishOk && !response.refused && reported && accountingSupported && Boolean(response.requestId || response.completionId));
+    const qualified = unmeteredHostSession
+      ? (typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock && !response.refused)
+      : (!policy || (actualProvider === policy.provider && response.model === policy.model &&
+        typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock &&
+        finishOk && !response.refused && reported && accountingSupported && Boolean(response.requestId || response.completionId)));
     const outcome = {
       status: qualified ? 'COMPLETED' : 'UNQUALIFIED_RESPONSE',
       requestId: response.requestId || null, completionId: response.completionId || null,
       finishReason: response.finishReason || null, refused: Boolean(response.refused),
-      usageSource: reported ? 'provider-reported' : 'unavailable',
+      usageSource: unmeteredHostSession ? 'host-session-unavailable' : (reported ? 'provider-reported' : 'unavailable'),
       accountingSupported,
       usageDetails: response.usageDetails || null,
       executionProvider: response.executionProvider || null,
@@ -420,6 +428,9 @@ class ExecutionCoordinator {
     };
     if (reservation && (!reported || !accountingSupported)) this.metrics.markUncertain(reservation, outcome);
     else if (reservation) this.metrics.releaseReservation(reservation, settled, outcome);
+    else if (unmeteredHostSession) this.metrics.recordUnmeteredExecution({
+      stageIndex: stage?.index ?? null, provider: actualProvider, durationMs, usageSource: 'host-session-unavailable'
+    });
     else this.metrics.recordUsage(settled);
 
     this._recordLlmTrace({
@@ -432,8 +443,8 @@ class ExecutionCoordinator {
       provider: actualProvider,
       model: response.model || null,
       isMock: Boolean(response.isMock),
-      usage: policy && !reported ? null : usage,
-      costUsd: policy && (!reported || !accountingSupported) ? null : costUsd,
+      usage: unmeteredHostSession || (policy && !reported) ? null : usage,
+      costUsd: unmeteredHostSession || (policy && (!reported || !accountingSupported)) ? null : costUsd,
       usageSource: outcome.usageSource,
       accountingSupported,
       durationMs,
