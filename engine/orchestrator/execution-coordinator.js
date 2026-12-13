@@ -135,8 +135,14 @@ class ExecutionCoordinator {
       throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
     }
     const backend = this.options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
-    if (!['direct-llm', 'mock'].includes(backend)) {
-      throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
+    if (!['direct-llm', 'mock', 'ide-host'].includes(backend)) {
+      throw new Error('Isolated orchestration supports only direct-llm, ide-host, and mock backends.');
+    }
+    if (backend === 'ide-host' && typeof this.options.executorFn !== 'function') {
+      throw new Error('The ide-host backend requires a connected IDE MCP execution bridge; it never falls back to a provider API or mock.');
+    }
+    if (backend === 'ide-host' && this.options.deploymentTarget === 'production') {
+      throw new Error('IDE-hosted execution cannot authorize a production release. Use the independently qualified production approval and billing-witness path.');
     }
     if (backend !== 'mock' && this.options.deploymentTarget === 'production') {
       const requested = RequirementsPlanner.productionProfileBlockers(problemStatement);
@@ -391,14 +397,17 @@ class ExecutionCoordinator {
       response.usage.totalTokens > 0 &&
       response.usage.totalTokens === response.usage.promptTokens + response.usage.completionTokens &&
       (!response.usageSource || response.usageSource === 'provider-reported'));
-    const accountingSupported = response.accountingSupported !== false;
+    const hostManaged = backend === 'ide-host';
+    const accountingSupported = !hostManaged && response.accountingSupported !== false;
     const usage = reported ? response.usage : estimatedUsage || {
       promptTokens: Math.ceil((prompt || '').length / 4),
       completionTokens: Math.ceil((response.content || '').length / 4),
       totalTokens: Math.ceil((prompt || '').length / 4) + Math.ceil((response.content || '').length / 4)
     };
     const actualProvider = response.provider || response.actualBackend || backend;
-    const costUsd = policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage);
+    // The IDE host owns the provider account. ASEF can estimate text-token volume,
+    // but must never manufacture a USD cost or represent an unreported bill as $0.
+    const costUsd = hostManaged ? 0 : (policy ? estimate(usage) : this.providerRegistry.estimateCostUsd(actualProvider, usage));
     const finishOk = ['stop', 'STOP', 'end_turn', 'stop_sequence'].includes(response.finishReason);
     const qualified = !policy || (actualProvider === policy.provider && response.model === policy.model &&
       typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock &&
@@ -407,8 +416,9 @@ class ExecutionCoordinator {
       status: qualified ? 'COMPLETED' : 'UNQUALIFIED_RESPONSE',
       requestId: response.requestId || null, completionId: response.completionId || null,
       finishReason: response.finishReason || null, refused: Boolean(response.refused),
-      usageSource: reported ? 'provider-reported' : 'unavailable',
+      usageSource: reported ? 'provider-reported' : (hostManaged ? 'host-estimated' : 'unavailable'),
       accountingSupported,
+      billingSource: hostManaged ? 'HOST_MANAGED_NOT_EXPOSED' : (reported ? 'provider-reported-or-estimated' : 'unavailable'),
       usageDetails: response.usageDetails || null,
       executionProvider: response.executionProvider || null,
       model: response.model || null,
@@ -433,9 +443,10 @@ class ExecutionCoordinator {
       model: response.model || null,
       isMock: Boolean(response.isMock),
       usage: policy && !reported ? null : usage,
-      costUsd: policy && (!reported || !accountingSupported) ? null : costUsd,
+      costUsd: hostManaged || (policy && (!reported || !accountingSupported)) ? null : costUsd,
       usageSource: outcome.usageSource,
       accountingSupported,
+      billingSource: outcome.billingSource,
       durationMs,
       promptHash,
       invocationId: reservation,
@@ -446,6 +457,12 @@ class ExecutionCoordinator {
     });
 
     if (!qualified) throw new Error('Provider response failed pinned model, completion, or usage evidence checks.');
+    if (hostManaged) {
+      const estimateBudget = this.metrics.checkBudget();
+      if (!estimateBudget.withinBudget) {
+        throw new Error('IDE-host estimated token budget exceeded; provider-reported usage and USD billing are unavailable.');
+      }
+    }
     guard();
     return response;
   }
