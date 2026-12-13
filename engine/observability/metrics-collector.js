@@ -68,7 +68,8 @@ class MetricsCollector {
       tasksSucceeded: 0, tasksFailed: 0, totalRetries: 0, reworkCycles: 0, humanInterventions: 0,
       tokens: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       estimatedCostUsd: 0, costUnits: '0', reservedTokens: 0, reservedCostUsd: 0, reservedCostUnits: '0',
-      reservations: {}, byStage: {}, byProvider: {}
+      reservations: {}, byStage: {}, byProvider: {},
+      unmeteredExecutions: { totalAttempts: 0, totalCalls: 0, byProvider: {}, byStage: {} }
     };
   }
 
@@ -247,6 +248,44 @@ class MetricsCollector {
   }
 
   /**
+   * Atomically reserve one unmetered IDE-host dispatch in the durable execution-budget journal.
+   * This counter survives MCP/controller restarts and must never be reset by resuming a run.
+   */
+  recordUnmeteredAttempt({ stageIndex = null, provider = 'ide-host', maxAttempts = null } = {}) {
+    if (typeof provider !== 'string' || !provider ||
+        (stageIndex !== null && !Number.isSafeInteger(stageIndex)) ||
+        (maxAttempts !== null && (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1))) {
+      throw new Error('Invalid unmetered execution attempt.');
+    }
+    return this._update(() => {
+      this.data.unmeteredExecutions ||= { totalAttempts: 0, totalCalls: 0, byProvider: {}, byStage: {} };
+      const stats = this.data.unmeteredExecutions;
+      stats.totalAttempts ||= 0;
+      if (!Number.isSafeInteger(stats.totalAttempts) || stats.totalAttempts < 0) {
+        throw new Error('Persisted unmetered execution attempt counter is invalid.');
+      }
+      if (maxAttempts !== null && stats.totalAttempts >= maxAttempts) {
+        throw new Error(`IDE host invocation limit exceeded (${maxAttempts}); durable run allowance is exhausted.`);
+      }
+      stats.totalAttempts += 1;
+      stats.byProvider[provider] ||= { attempts: 0, calls: 0, totalDurationMs: 0 };
+      stats.byProvider[provider].attempts = (stats.byProvider[provider].attempts || 0) + 1;
+      if (stageIndex !== null) {
+        const key = `stage_${stageIndex}`;
+        stats.byStage[key] ||= { attempts: 0, calls: 0, totalDurationMs: 0 };
+        stats.byStage[key].attempts = (stats.byStage[key].attempts || 0) + 1;
+      }
+      return stats.totalAttempts;
+    });
+  }
+
+  getUnmeteredAttemptCount() {
+    const total = this._loadOrInit().unmeteredExecutions?.totalAttempts || 0;
+    if (!Number.isSafeInteger(total) || total < 0) throw new Error('Persisted unmetered execution attempt counter is invalid.');
+    return total;
+  }
+
+  /**
    * Record an IDE-host invocation without fabricating provider token or cost data.
    * Host billing is outside ASEF unless the host supplies authenticated telemetry.
    */
@@ -256,15 +295,16 @@ class MetricsCollector {
       throw new Error('Invalid unmetered execution record.');
     }
     return this._update(() => {
-      this.data.unmeteredExecutions ||= { totalCalls: 0, byProvider: {}, byStage: {} };
+      this.data.unmeteredExecutions ||= { totalAttempts: 0, totalCalls: 0, byProvider: {}, byStage: {} };
       const stats = this.data.unmeteredExecutions;
+      stats.totalAttempts ||= 0;
       stats.totalCalls += 1;
-      stats.byProvider[provider] ||= { calls: 0, totalDurationMs: 0 };
+      stats.byProvider[provider] ||= { attempts: 0, calls: 0, totalDurationMs: 0 };
       stats.byProvider[provider].calls += 1;
       stats.byProvider[provider].totalDurationMs += durationMs;
       if (stageIndex !== null) {
         const key = `stage_${stageIndex}`;
-        stats.byStage[key] ||= { calls: 0, totalDurationMs: 0 };
+        stats.byStage[key] ||= { attempts: 0, calls: 0, totalDurationMs: 0 };
         stats.byStage[key].calls += 1;
         stats.byStage[key].totalDurationMs += durationMs;
       }
