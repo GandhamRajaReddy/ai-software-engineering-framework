@@ -30,6 +30,12 @@ The first full run passed 386/387: an existing HTTPS transport test reused its d
 
 Docker is unavailable locally. Fresh GitHub CI, Windows, both Node package jobs and the installed production qualification remain mandatory for the published revision before merge. No live Codex/Claude Code/Antigravity product-generation session, paid model call, external deployment or vendor-specific UI automation is claimed by these tests.
 
+### First published revision
+
+[PR #9](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/pull/9) revision `cfc0b57` passed Linux and both Node package suites (387/387), isolated Docker acceptance (5/5), installed production release/recovery (3/3), reference applications, dependency review and security checks. Its [Windows run](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/runs/49139770688) failed an existing multiprocess test during temporary-directory cleanup with `EBUSY`; the aggregate qualification correctly failed. Windows recorded 359 passing tests, one failure and 19 explicit platform skips; its new editor checks passed.
+
+The multiprocess fixture is corrected to join concurrent children before propagating failures, await bounded child shutdown before removing their working directory, and retain primary and cleanup errors. Lease ownership, expiry, stale-worker fencing and event-chain assertions are retained. The final revision must pass fresh Windows and aggregate CI; an earlier green subset does not qualify it.
+
 ### Boundaries
 
 Host checks use the native editor/caller permissions. Environment filtering does not restrict filesystem access or guarantee cleanup of deliberately detached descendants. Use a trusted development workspace separate from standalone controller authority. Source freshness excludes generated output, caches and private environment files; it is not an immutable deployed-artifact attestation. Ordinary editor state can be edited by the same user and is not a cryptographic release authority. A held-out campaign of actual editor-generated websites and independently checked deployments remains necessary before claiming reliable autonomous product generation.
