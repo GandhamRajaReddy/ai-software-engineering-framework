@@ -109,7 +109,7 @@ class ExecutionCoordinator {
     this.maxConcurrentPerProvider = options.maxConcurrentPerProvider || 2;
   }
 
-  prepareExecution() {
+  prepareExecution(architecturePlan = null, problemStatement = '') {
     if (this.isFixture) return;
     if (this.lifecycle.adapter.kind === 'postgresql') {
       throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
@@ -118,13 +118,18 @@ class ExecutionCoordinator {
     if (!['direct-llm', 'mock'].includes(backend)) {
       throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
     }
-    this.executeCommand = createIsolatedTestRunner();
     if (backend !== 'mock' && this.options.deploymentTarget === 'production') {
+      const requested = RequirementsPlanner.productionProfileBlockers(problemStatement);
+      if (requested.length) throw new Error(`node-http-single-host-v1 does not support: ${requested.join('; ')}. No provider request was sent.`);
       this.productionRelease = new ProductionRelease(this.projectDir);
       if (this.productionRelease.contract.projectId !== this.options.projectId) {
         throw new Error('The production contract belongs to a different project.');
       }
+      const unsupported = RequirementsPlanner.productionProfileBlockers('', this.productionRelease.contract.requirements);
+      if (unsupported.length) throw new Error(`The operator contract exceeds node-http-single-host-v1: ${unsupported.join('; ')}. No provider request was sent.`);
+      this.contextBuilder.productionContract = this.productionRelease.contract;
     }
+    this.executeCommand = createIsolatedTestRunner();
   }
 
   async _acquireProviderSlot(providerId) {
@@ -439,6 +444,7 @@ class ExecutionCoordinator {
             }
           }
         } catch (e) {
+          if (/PIPELINE_ABORTED|BUDGET_EXCEEDED|Mandatory Skill Blocked|prompt budget/i.test(e.message)) throw e;
           // Fall back to deterministic evaluated decision summary if architect LLM call fails softly
           this.logger.warn('ArchitecturePlanner', `Fallback to deterministic ADR: ${e.message}`);
         }
@@ -497,7 +503,8 @@ class ExecutionCoordinator {
       planMarkdown,
       profile: architecturePlan.profile,
       architecture: architecturePlan,
-      deploymentTarget: this.options.deploymentTarget || 'staging'
+      deploymentTarget: this.options.deploymentTarget || 'staging',
+      productionContract: this.productionRelease?.contract || null
     });
 
     if (!fs.existsSync(planPath) || this.dagPlanner.parsePlanMarkdown(planMarkdown).length === 0) {
@@ -509,6 +516,8 @@ class ExecutionCoordinator {
         synthesizedMd += `  - **Assigned Agent:** \`${t.assigned_agent}\`\n`;
         synthesizedMd += `  - **Prerequisites:** ${deps}\n`;
         synthesizedMd += `  - **Files:** ${t.target_files.map(f => `\`${f}\``).join(', ')}\n\n`;
+        if (t.acceptance_ids?.length) synthesizedMd += `  - **Acceptance Cases:** ${t.acceptance_ids.join(', ')}\n`;
+        if (t.required_skills?.length) synthesizedMd += `  - **Required Skills:** ${t.required_skills.join(', ')}\n`;
       }
       this.toolRegistry.writeArtifact('task_planner', '03_implementation_plan.md', synthesizedMd, {
         pipelineState: PIPELINE_STATES.ARCHITECTURE_READY,
@@ -701,13 +710,18 @@ class ExecutionCoordinator {
             };
           }, {
             abortSignal: abortController ? abortController.signal : null,
-            forceRecompute: attemptCycle > 0 || Boolean(options.deploymentReworkDiagnostics),
+            forceRecompute: Boolean(options.deploymentReworkDiagnostics) && !options.pendingCandidateRework,
             initialDiagnostics: reworkDiagnostics,
             inputFiles: Array.from(new Set([
               ...(task.required_inputs || []),
               ...executableTasks.filter(dep => task.dependsOn.includes(dep.id)).flatMap(dep => dep.targetFiles || [])
             ])),
-            verificationPolicy: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE,
+            verificationPolicy: JSON.stringify({
+              runner: this.isFixture ? 'fixture' : process.env.ASEF_RUNNER_IMAGE,
+              productionContract: this.productionRelease?.contractDigest || null,
+              deploymentReworkCycle: this.lifecycle.getState().deploymentReworkCount || 0,
+              verificationReworkCycle: attemptCycle
+            }),
             workerId,
             fenceToken: leaseCtx ? leaseCtx.fenceToken : null
           });
@@ -792,7 +806,7 @@ class ExecutionCoordinator {
       // -------------------------------------------------------------
       // Independent Dual-Control Verification (Stage 05)
       // -------------------------------------------------------------
-      await this._prepareDockerfile(problemStatement, architecturePlan, abortController);
+      if (!this.productionRelease) await this._prepareDockerfile(problemStatement, architecturePlan, abortController);
       const strictVerification = !this.isFixture || options.verification !== 'standard';
       const allowMock = this.isFixture || Boolean(options.allowMockVerification && this.options.backend === 'mock');
       const verifyResult = await this.independentVerifier.verifyProject({
@@ -827,6 +841,7 @@ class ExecutionCoordinator {
         const verifiedState = this.lifecycle.getState();
         verifiedState.verifiedSourceTreeHash = verifyResult.sourceTreeHash;
         this.lifecycle.saveState(verifiedState);
+        if (options.pendingCandidateRework) this.lifecycle.completeCandidateRework(options.pendingCandidateRework.cycle);
         this.lifecycle.markStageCompleted(4, Array.from(allCollectedFiles));
         this.lifecycle.markStageCompleted(5, ['05_verification_report.md']);
         this.lifecycle.transition(PIPELINE_STATES.VERIFIED, 'Independent verification passed with cryptographic evidence', 5);
@@ -876,7 +891,7 @@ class ExecutionCoordinator {
     const isSimulation = (this.options.backend || process.env.ASEF_AGENT_BACKEND) === 'mock';
     if (!this.isFixture && isSimulation) {
       if (target === 'none') {
-        this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+        this.lifecycle.markStageCompleted(6, ['05_verification_report.md']);
         this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Simulation checks completed with isolated execution', 6);
         return { success: true, releaseStatus: 'SIMULATION COMPLETE' };
       }
@@ -887,7 +902,7 @@ class ExecutionCoordinator {
 
     if (!this.isFixture) {
       if (target === 'none') {
-        this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+        this.lifecycle.markStageCompleted(6, ['05_verification_report.md']);
         this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Candidate source verified. Production qualification is pending.', 6);
         return { success: true, releaseStatus: 'WORKSPACE VERIFIED' };
       }
@@ -902,15 +917,26 @@ class ExecutionCoordinator {
         if (publisher.contract.projectId !== state.projectId) throw new Error('The production contract belongs to a different project.');
         decision = await publisher.release();
       } catch (error) {
-        decision = { success: false, reason: error.message };
+        decision = {
+          success: false, reason: error.message,
+          needsRework: error.code === 'CANDIDATE_ACCEPTANCE_FAILED',
+          acceptanceResults: error.code === 'CANDIDATE_ACCEPTANCE_FAILED' ? error.acceptanceResults : undefined
+        };
       }
       if (!decision.success) {
-        this.lifecycle.transition(PIPELINE_STATES.BLOCKED, decision.reason || 'Production promotion requires approval.', 6);
+        if (!decision.needsRework || !options.canReworkDeployment) {
+          this.lifecycle.transition(PIPELINE_STATES.BLOCKED, decision.reason || 'Production promotion requires approval.', 6);
+        }
         return { ...decision, releaseStatus: decision.awaitingApproval ? 'APPROVAL_REQUIRED' : 'BLOCKED' };
       }
-      this.lifecycle.markStageCompleted(6, ['Dockerfile']);
+      this.lifecycle.recordReleaseReference({
+        profile: 'node-http-single-host-v1', artifactDigest: decision.release.artifactDigest,
+        environment: decision.release.environment, approvalId: decision.release.approvalId,
+        evidenceHmac: decision.release.authorityHmac, url: decision.release.url
+      });
+      this.lifecycle.markStageCompleted(6, [`docker-image:${decision.release.artifactDigest}`]);
       this.lifecycle.transition(PIPELINE_STATES.RELEASE_APPROVAL, 'Approved artifact and production acceptance verified', 7);
-      this.lifecycle.markStageCompleted(7, []);
+      this.lifecycle.markStageCompleted(7, [`release-evidence:${decision.release.authorityHmac}`]);
       this.lifecycle.transition(PIPELINE_STATES.COMPLETED, 'Approved production release is active', 7);
       return {
         success: true, releaseStatus: 'APPROVED', deploymentStatus: `ACTIVE (${decision.release.url})`,

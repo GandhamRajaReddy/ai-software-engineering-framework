@@ -11,6 +11,9 @@ const {
   authenticateEnvelope, verifyEnvelope, canonicalJson, computeSourceTreeHash, getBuildInputManifest
 } = require('../../cli/evidence-registry');
 const { ApprovalManager } = require('../governance/approval-manager');
+const {
+  validateOperators, createApprovalRequest, signOperatorApproval, verifyOperatorApproval
+} = require('../governance/operator-identity');
 const { atomicWriteFileSync, appendLineDurableSync } = require('../persistence/persistence-adapter');
 const { HealthChecker } = require('./health-checker');
 
@@ -19,6 +22,7 @@ const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const IMAGE = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const PROFILE = 'node-http-single-host-v1';
 const OPERATION = 'DEPLOY_PRODUCTION';
+const MAX_ACCEPTANCE_AGE_MS = 60 * 60 * 1000;
 
 const containerLimits = [
   '--init', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
@@ -97,11 +101,7 @@ function validateContract(contract, projectDir) {
     });
     if (!valid) throw new Error(`The production contract needs a passing ${endpoint} case.`);
   }
-  const operators = contract.operators;
-  if (!operators || typeof operators !== 'object' || Array.isArray(operators) || !Object.keys(operators).length) {
-    throw new Error('The operator contract needs at least one production approver.');
-  }
-  for (const role of Object.values(operators)) ApprovalManager.assertRoleAuthorized(OPERATION, role);
+  validateOperators(contract.operators);
 }
 
 class ProductionRelease {
@@ -118,6 +118,9 @@ class ProductionRelease {
     this.contract = JSON.parse(fs.readFileSync(path.join(this.root, 'contract.json'), 'utf8'));
     validateContract(this.contract, this.projectDir);
     this.contractDigest = digest(canonicalJson(this.contract));
+    this.policyDigest = digest([__filename, require.resolve('./release-gateway'),
+      require.resolve('../governance/operator-identity'), require.resolve('../../cli/skillspector-scanner'),
+      require.resolve('../../cli/evidence-registry')].map(file => digest(fs.readFileSync(file))).join(':'));
     this.configDigest = digest(canonicalJson({
       profile: PROFILE, projectId: this.contract.projectId, workspace: this.projectDir,
       environment: this.contract.environment, runtime: this.contract.baseImage, port: this.contract.port
@@ -140,12 +143,20 @@ class ProductionRelease {
   }
 
   readState() {
-    if (!fs.existsSync(this.stateFile)) return { active: null, previous: null, pending: null, promotion: null };
-    return JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+    if (!fs.existsSync(this.stateFile)) return { active: null, previous: null, pending: null, promotion: null, cleanup: [] };
+    const state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+    if (!verifyEnvelope(state, this.evidenceKey) || state.stateVersion !== 1 ||
+        state.projectId !== this.contract.projectId || state.environment !== this.contract.environment ||
+        state.configDigest !== this.configDigest || !Array.isArray(state.cleanup)) {
+      throw new Error('Release state authentication failed. Legacy controllers must be decommissioned with their original version before migration.');
+    }
+    return state;
   }
 
   saveState(state) {
-    atomicWriteFileSync(this.stateFile, JSON.stringify(state, null, 2));
+    const record = this.envelope({ ...state, stateVersion: 1, cleanup: state.cleanup || [],
+      projectId: this.contract.projectId, environment: this.contract.environment, configDigest: this.configDigest });
+    atomicWriteFileSync(this.stateFile, JSON.stringify(record, null, 2));
   }
 
   envelope(fields) {
@@ -190,34 +201,82 @@ class ProductionRelease {
   }
 
   checkApprovalIdentity(actor, role) {
-    if (!Object.hasOwn(this.contract.operators, actor) || this.contract.operators[actor] !== role) {
+    const operators = validateOperators(this.contract.operators);
+    if (!Object.hasOwn(operators, actor) || operators[actor].role !== role) {
       throw new Error('The operator or role is absent from the production contract.');
     }
   }
 
-  issueToken(id, actor) {
-    const role = this.contract.operators[actor];
-    this.checkApprovalIdentity(actor, role);
+  approvalRequest(id) {
     const pending = this.approvals.listPending().find(item => item.id === id && item.operation === OPERATION);
-    if (!pending || pending.details?.contractDigest !== this.contractDigest) {
-      throw new Error('No pending approval for the current operator contract.');
-    }
-    return ApprovalManager.signApprovalToken(this.approvalKey, id, actor, true, {
-      projectId: pending.projectId, operation: pending.operation, scopeKey: pending.scopeKey, role
+    return createApprovalRequest(pending, {
+      contractDigest: this.contractDigest, environment: this.contract.environment,
+      operators: this.contract.operators, workspace: this.projectDir, controllerRoot: this.root
     });
   }
 
+  issueToken(id, actor, privateKeyPath) {
+    return signOperatorApproval(this.approvalRequest(id), actor, privateKeyPath);
+  }
+
+  attestationFile(id, jti) {
+    if (!/^APR-[\w-]{1,120}$/.test(id) || !/^[a-f0-9-]{36}$/.test(jti)) throw new Error('Invalid approval evidence identity.');
+    return path.join(this.root, 'operator-approvals', `${id}-${jti}.json`);
+  }
+
   approve(id, actor, token) {
-    const pending = this.approvals.listPending().find(item => item.id === id && item.operation === OPERATION);
-    if (!pending || pending.details?.contractDigest !== this.contractDigest) {
-      throw new Error('No pending approval for the current operator contract.');
-    }
-    const claims = ApprovalManager.verifyApprovalToken(this.approvalKey, token, {
-      approvalId: id, projectId: pending.projectId, operation: pending.operation, scopeKey: pending.scopeKey,
-      approver: actor, approved: true
-    });
+    const request = this.approvalRequest(id);
+    const claims = verifyOperatorApproval(token, request, this.contract.operators);
+    if (claims.sub !== actor) throw new Error('The signing operator does not match the supplied approver.');
     this.checkApprovalIdentity(actor, claims.role);
-    return this.approvals.resolveApproval(id, true, actor, '', { token });
+    const attestation = this.envelope({ type: 'OPERATOR_APPROVAL', request, token, validatedAtMs: Date.now() });
+    fs.mkdirSync(path.join(this.root, 'operator-approvals'), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(this.attestationFile(id, claims.jti), JSON.stringify(attestation, null, 2));
+    // The HMAC is an internal persistence receipt, never an operator credential.
+    const receipt = ApprovalManager.signApprovalToken(this.approvalKey, id, actor, true, {
+      projectId: request.projectId, operation: request.operation, scopeKey: request.scopeKey,
+      role: claims.role, jti: claims.jti, ttlMs: claims.exp - Date.now()
+    });
+    return this.approvals.resolveApproval(id, true, actor, '', { token: receipt });
+  }
+
+  verifyAttestation(attestation, candidate, approvalId, now = Date.now()) {
+    if (!verifyEnvelope(attestation, this.evidenceKey) || attestation.type !== 'OPERATOR_APPROVAL') {
+      throw new Error('Independent operator approval evidence is missing or invalid.');
+    }
+    const { request } = attestation;
+    if (request.approvalId !== approvalId || request.projectId !== this.contract.projectId ||
+        request.environment !== this.contract.environment || request.workspace !== this.projectDir ||
+        request.controllerRoot !== this.root || request.artifactDigest !== candidate.artifactDigest ||
+        request.contractDigest !== candidate.contractDigest || request.acceptanceHmac !== candidate.authorityHmac) {
+      throw new Error('Operator approval evidence does not match the qualified artifact and environment.');
+    }
+    return verifyOperatorApproval(attestation.token, request, this.contract.operators, { now });
+  }
+
+  operatorAttestation(grant, candidate) {
+    const filename = this.attestationFile(grant.id, grant.tokenJti);
+    if (!fs.existsSync(filename)) throw new Error('Independent operator approval evidence is required.');
+    const attestation = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    const claims = this.verifyAttestation(attestation, candidate, grant.id);
+    if (claims.sub !== grant.approver || claims.role !== grant.approverRole || claims.jti !== grant.tokenJti) {
+      throw new Error('Approval receipt does not match the independently signed operator decision.');
+    }
+    return attestation;
+  }
+
+  validateRelease(release) {
+    if (!verifyEnvelope(release, this.evidenceKey) || release.type !== 'DEPLOYMENT_CHECK' ||
+        release.target !== 'production' || release.configDigest !== this.configDigest || release.url !== this.url ||
+        release.projectId !== this.contract.projectId || release.environment !== this.contract.environment ||
+        !verifyEnvelope(release.acceptance, this.evidenceKey) ||
+        release.acceptance.artifactDigest !== release.artifactDigest ||
+        release.acceptance.contractDigest !== release.contractDigest ||
+        !Number.isSafeInteger(release.approvalVerifiedAtMs)) {
+      throw new Error('Release authority or runtime configuration is invalid for this production environment.');
+    }
+    this.verifyAttestation(release.operatorApproval, release.acceptance, release.approvalId, release.approvalVerifiedAtMs);
+    return release;
   }
 
   verifyRequirementSet() {
@@ -240,9 +299,12 @@ class ProductionRelease {
     }
   }
 
-  async packageImage(sourceHash) {
+  async packageImage(sourceHash, state) {
     const snapshot = fs.mkdtempSync(path.join(this.root, 'build-'));
-    const builder = 'asef-package-' + crypto.randomUUID();
+    const buildId = crypto.randomUUID();
+    const builder = 'asef-package-' + buildId;
+    state.build = { buildId, builder, snapshot };
+    this.saveState(state);
     try {
       fs.chmodSync(snapshot, 0o755);
       const manifest = getBuildInputManifest(this.projectDir);
@@ -263,10 +325,13 @@ class ProductionRelease {
         fs.chmodSync(output, 0o644);
       }
       if (computeSourceTreeHash(this.projectDir) !== sourceHash) throw new Error('Workspace changed during packaging.');
-      await this.docker(['create', '--pull=never', '--name', builder, '--network=none', this.contract.baseImage]);
+      await this.docker(['create', '--pull=never', '--name', builder, '--network=none',
+        '--label', 'asef.controller=' + digest(this.root), '--label', 'asef.build=' + buildId, this.contract.baseImage]);
       await this.docker(['cp', snapshot, builder + ':/app']);
       const artifactDigest = await this.docker(['commit', builder], 90000);
       if (!DIGEST.test(artifactDigest)) throw new Error('Docker did not return an immutable image ID.');
+      state.build.artifactDigest = artifactDigest;
+      this.saveState(state);
       return artifactDigest;
     } finally {
       await this.removeContainer(builder);
@@ -283,9 +348,10 @@ class ProductionRelease {
 
   async startCandidate(candidate, lease) {
     const { container, network } = lease;
-    await this.docker(['network', 'create', '--internal', network]);
+    await this.ensureNetwork(network);
     const containerId = await this.docker([
       'run', '-d', '--pull=never', '--restart=unless-stopped', '--name', container, '--network', network,
+      '--label', 'asef.controller=' + digest(this.root),
       ...containerLimits, '--env=NODE_ENV=production', '--env=PORT=3000', '--workdir=/app',
       '--entrypoint=node', candidate.artifactDigest, 'server.js'
     ]);
@@ -294,6 +360,19 @@ class ProductionRelease {
       throw new Error('The runtime did not start the qualified image.');
     }
     return { ...lease, containerId };
+  }
+
+  async ensureNetwork(network) {
+    if (!/^asef-release-[a-f0-9-]{36}$/.test(network)) throw new Error('Invalid candidate network identity.');
+    try {
+      const existing = JSON.parse(await this.docker(['network', 'inspect', '--format', '{{json .}}', network]));
+      if (!existing.Internal || existing.Labels?.['asef.controller'] !== digest(this.root)) {
+        throw new Error('Candidate network is not owned by this isolated release controller.');
+      }
+    } catch (error) {
+      if (!/no such network|network .* not found/i.test(error.stderr || '')) throw error;
+      await this.docker(['network', 'create', '--internal', '--label', 'asef.controller=' + digest(this.root), network]);
+    }
   }
 
   async removeCandidate(candidate) {
@@ -310,7 +389,7 @@ class ProductionRelease {
     }
   }
 
-  async stagedProbe(runtime, cases) {
+  async stagedProbe(runtime, cases, { allowRework = false } = {}) {
     // The probe runs in a separate trusted image on the private candidate network.
     const program = `
       const http = require('node:http');
@@ -352,7 +431,12 @@ class ProductionRelease {
       runtime.container, JSON.stringify(cases)], 60000);
     const results = JSON.parse(stdout);
     if (results.length !== cases.length || results.some((result, i) => result.id !== cases[i].id || !result.passed)) {
-      throw new Error('Independent stage acceptance failed: ' + results.filter(item => !item.passed).map(item => item.id).join(', '));
+      const error = new Error('Independent stage acceptance failed: ' + results.filter(item => !item.passed).map(item => item.id).join(', '));
+      if (allowRework) {
+        error.code = 'CANDIDATE_ACCEPTANCE_FAILED';
+        error.acceptanceResults = results.map(({ id, requirementId, status, passed }) => ({ id, requirementId, status, passed }));
+      }
+      throw error;
     }
     return results;
   }
@@ -365,15 +449,26 @@ class ProductionRelease {
   async qualify(state, sourceHash) {
     const cached = state.pending;
     if (cached?.sourceHash === sourceHash && cached.contractDigest === this.contractDigest &&
-        verifyEnvelope(cached, this.evidenceKey)) return cached;
-    const artifactDigest = await this.packageImage(sourceHash);
+        cached.policyDigest === this.policyDigest && verifyEnvelope(cached, this.evidenceKey) &&
+        Date.now() - Date.parse(cached.timestamp) >= 0 &&
+        Date.now() - Date.parse(cached.timestamp) < MAX_ACCEPTANCE_AGE_MS) {
+      try {
+        const actual = await this.docker(['image', 'inspect', '--format', '{{.Id}}', cached.artifactDigest]);
+        if (actual !== cached.artifactDigest) throw new Error('Cached candidate image identity changed.');
+        return cached;
+      } catch (error) {
+        if (!/no such image/i.test(error.stderr || '')) throw error;
+      }
+    }
+    const artifactDigest = await this.packageImage(sourceHash, state);
     const lease = this.candidateLease();
     state.qualification = { ...lease, artifactDigest };
+    state.build = null;
     this.saveState(state);
     let results;
     try {
       const runtime = await this.startCandidate({ artifactDigest }, lease);
-      results = await this.stagedProbe(runtime, this.contract.cases);
+      results = await this.stagedProbe(runtime, this.contract.cases, { allowRework: true });
     } finally {
       await this.removeCandidate(lease);
       if (!results) await this.docker(['image', 'rm', artifactDigest]);
@@ -383,9 +478,10 @@ class ProductionRelease {
     const record = this.envelope({
       type: 'CANDIDATE_ACCEPTANCE', profile: PROFILE, target: 'production',
       projectId: this.contract.projectId, environment: this.contract.environment, configDigest: this.configDigest,
-      sourceHash, artifactDigest, contractDigest: this.contractDigest, runnerIdentity: this.contract.baseImage,
+      sourceHash, artifactDigest, contractDigest: this.contractDigest, policyDigest: this.policyDigest, runnerIdentity: this.contract.baseImage,
       results, timestamp: new Date().toISOString()
     });
+    if (state.pending && state.pending.artifactDigest !== artifactDigest) this.queueCleanup(state, { artifactDigest: state.pending.artifactDigest });
     state.pending = record;
     this.saveState(state);
     this.audit('CANDIDATE_QUALIFIED', { artifactDigest, acceptanceHmac: record.authorityHmac });
@@ -412,6 +508,7 @@ class ProductionRelease {
     if (gateway) await this.removeContainer(this.gateway);
     await this.docker([
       'run', '-d', '--pull=never', '--restart=unless-stopped', '--name', this.gateway,
+      '--label', 'asef.controller=' + digest(this.root),
       '--publish', `127.0.0.1:${this.contract.port}:8080`,
       '--mount', `type=bind,source=${this.router},target=/router,readonly`,
       ...containerLimits, '--entrypoint=node', this.contract.baseImage, '/router/gateway.js'
@@ -441,6 +538,8 @@ class ProductionRelease {
       }), { mode: 0o644, flush: true });
       fs.chmodSync(temporary, 0o644);
       fs.renameSync(temporary, route);
+      const directory = fs.openSync(this.router, 'r');
+      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
     } finally {
       fs.rmSync(temporary, { force: true });
     }
@@ -469,25 +568,128 @@ class ProductionRelease {
     return results;
   }
 
-  async recoverPromotion(state) {
-    if (state.qualification) {
-      await this.removeCandidate(state.qualification);
-      try {
-        await this.docker(['image', 'rm', state.qualification.artifactDigest]);
-      } catch (error) {
-        if (!/no such image/i.test(error.stderr || '')) throw error;
+  queueCleanup(state, candidate) {
+    state.cleanup ||= [];
+    const item = { container: candidate.container, network: candidate.network, artifactDigest: candidate.artifactDigest };
+    if (!state.cleanup.some(existing => canonicalJson(existing) === canonicalJson(item))) state.cleanup.push(item);
+  }
+
+  async cleanupRetired(state) {
+    for (const item of [...(state.cleanup || [])]) {
+      const retained = [state.active, state.previous, state.pending, state.qualification, state.promotion].filter(Boolean);
+      if (item.container && retained.some(record => record.container === item.container)) continue;
+      if (item.container) await this.removeCandidate(item);
+      if (item.artifactDigest && !retained.some(record => record.artifactDigest === item.artifactDigest)) {
+        if (!DIGEST.test(item.artifactDigest)) throw new Error('Invalid retired artifact identity.');
+        try { await this.docker(['image', 'rm', item.artifactDigest]); } catch (error) {
+          if (!/no such image/i.test(error.stderr || '')) throw error;
+        }
       }
+      state.cleanup = state.cleanup.filter(record => record !== item);
+      this.saveState(state);
+    }
+  }
+
+  async recoverBuild(state) {
+    const build = state.build;
+    if (!build) return;
+    if (!/^[a-f0-9-]{36}$/.test(build.buildId) || build.builder !== 'asef-package-' + build.buildId ||
+        path.dirname(build.snapshot) !== this.root || !path.basename(build.snapshot).startsWith('build-')) {
+      throw new Error('Interrupted build identity is invalid.');
+    }
+    await this.removeContainer(build.builder);
+    const images = await this.docker(['image', 'ls', '--no-trunc', '--format', '{{.ID}}',
+      '--filter', 'label=asef.controller=' + digest(this.root), '--filter', 'label=asef.build=' + build.buildId]);
+    for (const artifactDigest of new Set(images.split('\n').filter(Boolean))) this.queueCleanup(state, { artifactDigest });
+    fs.rmSync(build.snapshot, { recursive: true, force: true });
+    state.build = null;
+    this.saveState(state);
+  }
+
+  async ensureReleaseRuntime(release) {
+    this.validateRelease(release);
+    const live = await this.inspect(release.container);
+    if (live && (live.Image !== release.artifactDigest || live.Id !== release.containerId)) {
+      throw new Error('Retained release container identity changed; refusing recovery.');
+    }
+    let restored = release;
+    if (!live) {
+      const runtime = await this.startCandidate(release, { container: release.container, network: release.network });
+      restored = this.envelope({ ...release, ...runtime, recoveredAt: new Date().toISOString() });
+    } else if (!live.State?.Running) {
+      await this.docker(['start', live.Id]);
+    }
+    await this.stagedProbe(restored, restored.cases);
+    return restored;
+  }
+
+  async connectGateway(release) {
+    const gateway = await this.inspect(this.gateway);
+    if (!gateway?.NetworkSettings?.Networks?.[release.network]) {
+      await this.docker(['network', 'connect', release.network, this.gateway]);
+    }
+  }
+
+  async restoreActive(state) {
+    if (!state.active) {
+      this.switchRoute(null);
+      return;
+    }
+    state.active = await this.ensureReleaseRuntime(state.active);
+    this.saveState(state);
+    await this.ensureGateway();
+    await this.connectGateway(state.active);
+    this.switchRoute(state.active);
+    await this.probeRoute(state.active, state.active.cases);
+  }
+
+  async finishStop(state) {
+    // The durable stop intent wins over automatic recovery after a controller crash.
+    await this.removeContainer(this.gateway);
+    for (const candidate of [state.qualification, state.promotion, state.active, state.previous, state.pending]) {
+      if (candidate) this.queueCleanup(state, candidate);
+    }
+    state.active = state.previous = state.pending = state.promotion = state.qualification = null;
+    this.saveState(state);
+    await this.recoverBuild(state);
+    await this.cleanupRetired(state);
+    state.stopping = null;
+    state.rollback = null;
+    this.saveState(state);
+    this.audit('PRODUCTION_STOPPED');
+  }
+
+  async recoverPromotion(state) {
+    if (state.stopping) {
+      await this.finishStop(state);
+      return;
+    }
+    await this.recoverBuild(state);
+    if (state.qualification) {
+      this.queueCleanup(state, state.qualification);
       state.qualification = null;
       this.saveState(state);
     }
     if (!state.promotion && !state.rollback) return;
-    this.switchRoute(state.active);
-    if (state.active) await this.probeRoute(state.active, state.active.cases);
-    await this.removeCandidate(state.promotion);
+    await this.restoreActive(state);
+    if (state.promotion) this.queueCleanup(state, state.promotion);
     state.promotion = null;
     state.rollback = null;
     this.saveState(state);
     this.audit('ROUTE_RECOVERED', { activeArtifact: state.active?.artifactDigest || null });
+    await this.cleanupRetired(state);
+  }
+
+  async recover() {
+    return this.locked(async () => {
+      const state = this.readState();
+      if (!state.stopping) for (const release of [state.active, state.previous].filter(Boolean)) this.validateRelease(release);
+      await this.recoverPromotion(state);
+      await this.restoreActive(state);
+      await this.cleanupRetired(state);
+      this.audit('CONTROLLER_RECOVERED', { activeArtifact: state.active?.artifactDigest || null });
+      return state.active;
+    });
   }
 
   async release() {
@@ -495,15 +697,10 @@ class ProductionRelease {
       this.verifyRequirementSet();
       this.verifyWorkspaceProvenance();
       const state = this.readState();
-      if (state.active && (!verifyEnvelope(state.active, this.evidenceKey) ||
-          state.active.configDigest !== this.configDigest || state.active.url !== this.url)) {
-        throw new Error('Active release authority or runtime configuration changed. Decommission the prior profile explicitly.');
-      }
-      if (state.previous && (!verifyEnvelope(state.previous, this.evidenceKey) ||
-          state.previous.configDigest !== this.configDigest || state.previous.target !== 'production')) {
-        throw new Error('Previous release evidence is invalid for this production environment.');
-      }
+      if (!state.stopping) for (const release of [state.active, state.previous].filter(Boolean)) this.validateRelease(release);
       await this.recoverPromotion(state);
+      if (state.active) await this.restoreActive(state);
+      await this.cleanupRetired(state);
       const sourceHash = computeSourceTreeHash(this.projectDir);
       if (state.active?.sourceHash === sourceHash && state.active.contractDigest === this.contractDigest) {
         await this.probeRoute(state.active, state.active.cases);
@@ -528,9 +725,10 @@ class ProductionRelease {
       }
       const grant = this.approvals.loadAll().approvals.find(item => item.id === approval.approvalId);
       this.checkApprovalIdentity(grant.approver, grant.approverRole);
+      this.operatorAttestation(grant, candidate);
 
       const lease = this.candidateLease();
-      state.promotion = lease;
+      state.promotion = { ...lease, artifactDigest: candidate.artifactDigest };
       this.saveState(state);
       let release;
       try {
@@ -543,13 +741,16 @@ class ProductionRelease {
         if (digest(canonicalJson(currentContract)) !== this.contractDigest) throw new Error('The operator contract changed after qualification.');
         const recheck = await this.approvals.checkOrRequestApproval(OPERATION, { scopeKey });
         if (!recheck.fromRecord || recheck.approvalId !== grant.id) throw new Error('The promotion approval expired.');
+        const operatorApproval = this.operatorAttestation(grant, candidate);
+        const approvalVerifiedAtMs = Date.now();
+        this.verifyAttestation(operatorApproval, candidate, grant.id, approvalVerifiedAtMs);
         this.switchRoute({ ...runtime, artifactDigest: candidate.artifactDigest });
         const results = await this.probeRoute({ ...runtime, artifactDigest: candidate.artifactDigest }, this.contract.cases);
         release = this.envelope({
           ...runtime, type: 'DEPLOYMENT_CHECK', target: 'production', projectId: this.contract.projectId,
           environment: this.contract.environment, configDigest: this.configDigest,
           contractDigest: this.contractDigest, sourceHash, artifactDigest: candidate.artifactDigest,
-          runnerIdentity: this.contract.baseImage, approvalId: grant.id, acceptance: candidate,
+          runnerIdentity: this.contract.baseImage, approvalId: grant.id, operatorApproval, approvalVerifiedAtMs, acceptance: candidate,
           cases: this.contract.cases, results, url: this.url, timestamp: new Date().toISOString()
         });
       } catch (error) {
@@ -558,23 +759,29 @@ class ProductionRelease {
         throw error;
       }
       const retired = state.previous;
-      this.saveState({ active: release, previous: state.active, pending: null, promotion: null });
+      state.previous = state.active;
+      state.active = release;
+      state.pending = state.promotion = null;
+      if (retired) this.queueCleanup(state, retired);
+      this.saveState(state);
       this.audit('RELEASE_ACTIVE', { artifactDigest: release.artifactDigest, evidenceHmac: release.authorityHmac });
-      if (retired) {
-        try {
-          await this.removeCandidate(retired);
-        } catch (error) {
-          return { success: true, release, cleanupWarning: error.message };
-        }
+      try {
+        await this.cleanupRetired(state);
+      } catch (error) {
+        return { success: true, release, cleanupWarning: error.message };
       }
       return { success: true, release };
     });
   }
 
   async status() {
-    const active = this.readState().active;
+    const state = this.readState();
+    if (state.promotion || state.rollback || state.stopping) {
+      throw new Error('A release transition is incomplete. Run asef deploy recover before reporting active status.');
+    }
+    const active = state.active;
     if (!active) return null;
-    if (!verifyEnvelope(active, this.evidenceKey)) throw new Error('Production release evidence is invalid.');
+    this.validateRelease(active);
     await this.probeRoute(active, active.cases.filter(item => item.method === 'GET' &&
       ['/healthz', '/readyz'].includes(item.path)));
     return active;
@@ -583,15 +790,16 @@ class ProductionRelease {
   async rollback() {
     return this.locked(async () => {
       const state = this.readState();
-      const { active, previous } = state;
-      if (!active || !previous || ![active, previous].every(release =>
-        verifyEnvelope(release, this.evidenceKey) && release.configDigest === this.configDigest &&
-        release.projectId === this.contract.projectId && release.environment === this.contract.environment)) {
+      if (!state.active || !state.previous || state.stopping) {
         throw new Error('No prior approved release is available for this production environment.');
       }
+      for (const release of [state.active, state.previous]) this.validateRelease(release);
       await this.recoverPromotion(state);
-      await this.stagedProbe(previous, previous.cases);
-      state.rollback = true;
+      await this.restoreActive(state);
+      state.previous = await this.ensureReleaseRuntime(state.previous);
+      const { active, previous } = state;
+      await this.connectGateway(previous);
+      state.rollback = { artifactDigest: previous.artifactDigest };
       this.saveState(state);
       this.switchRoute(previous);
       try {
@@ -609,11 +817,11 @@ class ProductionRelease {
   async stop() {
     return this.locked(async () => {
       const state = this.readState();
-      await this.removeContainer(this.gateway);
-      for (const release of [state.qualification, state.promotion, state.active, state.previous]) await this.removeCandidate(release);
-      this.saveState({ active: null, previous: null, pending: null, promotion: null });
-      this.audit('PRODUCTION_STOPPED', { artifactDigest: state.active?.artifactDigest || null });
-      return Boolean(state.active);
+      const hadRelease = Boolean(state.active);
+      state.stopping = { requestedAt: new Date().toISOString() };
+      this.saveState(state);
+      await this.finishStop(state);
+      return hadRelease;
     });
   }
 }

@@ -70,6 +70,73 @@ class LifecycleController {
     return this.pipelineRepo.save(state);
   }
 
+  recordCandidateRework(pending) {
+    return this.adapter.withLock(() => {
+      const state = this.getState();
+      this.eventStore.append({
+        type: 'CANDIDATE_REWORK_PENDING', pipelineState: state.lifecycleState, stageIndex: 6,
+        actor: 'orchestrator', payload: { pending }
+      });
+      state.pendingCandidateRework = pending;
+      return this.saveState(state);
+    });
+  }
+
+  completeCandidateRework(cycle) {
+    return this.adapter.withLock(() => {
+      const state = this.getState();
+      if (state.pendingCandidateRework?.cycle !== cycle) return false;
+      this.eventStore.append({
+        type: 'CANDIDATE_REWORK_VERIFIED', pipelineState: state.lifecycleState, stageIndex: 5,
+        actor: 'test_lead', payload: { cycle }
+      });
+      delete state.pendingCandidateRework;
+      this.saveState(state);
+      return true;
+    });
+  }
+
+  recordReleaseReference(reference) {
+    return this.adapter.withLock(() => {
+      const state = this.getState();
+      this.eventStore.append({
+        type: 'PRODUCTION_RELEASE_REFERENCE', pipelineState: state.lifecycleState, stageIndex: 6,
+        actor: 'orchestrator', payload: { reference }
+      });
+      state.releaseReference = reference;
+      return this.saveState(state);
+    });
+  }
+
+  _restoreWorkflowMetadata(events) {
+    let sawRework = false;
+    let pending = null;
+    let reference;
+    for (const event of events) {
+      if (event.type === 'CANDIDATE_REWORK_PENDING') {
+        pending = event.payload.pending;
+        sawRework = true;
+      } else if (event.type === 'CANDIDATE_REWORK_VERIFIED' && pending?.cycle === event.payload.cycle) {
+        pending = null;
+      } else if (event.type === 'PRODUCTION_RELEASE_REFERENCE') {
+        reference = event.payload.reference;
+      }
+    }
+    const state = this.getState();
+    let changed = false;
+    if (sawRework && JSON.stringify(state.pendingCandidateRework || null) !== JSON.stringify(pending)) {
+      if (pending) state.pendingCandidateRework = pending;
+      else delete state.pendingCandidateRework;
+      changed = true;
+    }
+    if (reference && JSON.stringify(reference) !== JSON.stringify(state.releaseReference)) {
+      state.releaseReference = reference;
+      changed = true;
+    }
+    if (changed) this.saveState(state);
+    return changed;
+  }
+
   /**
    * Event-First Authoritative Ordering:
    * Validates transition legality -> appends durable event to EventStore FIRST ->
@@ -208,12 +275,14 @@ class LifecycleController {
   }
 
   recoverIfInterrupted() {
-    const reconcile = this.pipelineRepo.reconcileFromEvents(this.eventStore.readAll());
+    const events = this.eventStore.readAll();
+    const reconcile = this.pipelineRepo.reconcileFromEvents(events);
+    const workflowMetadataRecovered = this._restoreWorkflowMetadata(events);
     const recovery = this.pipelineRepo.recoverInterrupted();
     const taskRepo = new TaskRepository(this.projectDir, { adapter: this.adapter });
     const reclaimedTasks = taskRepo.reclaimAbandonedLeases();
-    if (recovery.recovered || reconcile.reconciled || reclaimedTasks.length > 0) {
-      const recoveredState = recovery.state || reconcile.state || this.getState();
+    if (recovery.recovered || reconcile.reconciled || workflowMetadataRecovered || reclaimedTasks.length > 0) {
+      const recoveredState = this.getState();
       this.eventStore.append({
         type: 'CRASH_RECOVERY',
         pipelineState: recoveredState ? recoveredState.lifecycleState : PIPELINE_STATES.PAUSED,

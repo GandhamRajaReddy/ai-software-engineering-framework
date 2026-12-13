@@ -13,6 +13,7 @@ const path = require('path');
 const { LifecycleController, PIPELINE_STATES } = require('./lifecycle-controller');
 const { ExecutionCoordinator } = require('./execution-coordinator');
 const { DeploymentManager } = require('../deployment/deployment-manager');
+const { ProductionRelease } = require('../deployment/production-release');
 
 class AutonomousOrchestrator {
   constructor(projectDir = process.cwd(), options = {}) {
@@ -26,6 +27,21 @@ class AutonomousOrchestrator {
    * Executes the full autonomous software delivery lifecycle
    */
   async run(config = {}) {
+    return this._withExecution(() => this._run(config));
+  }
+
+  async _withExecution(operation) {
+    if (this.executionInProgress) throw new Error('A pipeline operation is already running. Wait for it to settle before run or resume.');
+    this.executionInProgress = true;
+    if (this.abortController.signal.aborted) this.abortController = new AbortController();
+    try {
+      return await operation();
+    } finally {
+      this.executionInProgress = false;
+    }
+  }
+
+  async _run(config = {}) {
     const runOptions = {
       ...this.options,
       ...config,
@@ -34,6 +50,7 @@ class AutonomousOrchestrator {
       verification: config.verification || this.options.verification || 'strict',
       deploymentTarget: config.deploymentTarget || this.options.deploymentTarget || 'staging'
     };
+    this.lastRunOptions = runOptions;
 
     await this.lifecycle.syncFromAdapter(runOptions.projectId);
 
@@ -56,12 +73,17 @@ class AutonomousOrchestrator {
    * Resumes a paused, crashed, or approval-blocked pipeline seamlessly
    */
   async resume(config = {}) {
+    return this._withExecution(() => this._resume(config));
+  }
+
+  async _resume(config = {}) {
     await this.lifecycle.syncFromAdapter(config.projectId || this.options.projectId);
     const recovery = this.lifecycle.recoverIfInterrupted();
     const state = recovery.state || this.lifecycle.getState();
 
     const runOptions = {
       ...this.options,
+      ...(this.lastRunOptions || {}),
       ...config,
       projectId: config.projectId || this.options.projectId || state.projectId,
       problemStatement: config.problemStatement || state.problemStatement,
@@ -70,6 +92,12 @@ class AutonomousOrchestrator {
       verification: config.verification || state.verificationMode || 'strict',
       deploymentTarget: config.deploymentTarget || state.deploymentTarget || 'staging'
     };
+    this.lastRunOptions = runOptions;
+
+    if (state.pendingCandidateRework) {
+      this._restoreCandidateRework(state.pendingCandidateRework, runOptions);
+      return this._executeFromState(this.lifecycle.getState(), runOptions);
+    }
 
     const isFixture = runOptions.trustedFixture ?? (typeof runOptions.executorFn === 'function');
     const allowMockVerification = isFixture || Boolean(runOptions.allowMockVerification && runOptions.backend === 'mock');
@@ -96,6 +124,31 @@ class AutonomousOrchestrator {
     return this._executeFromState(this.lifecycle.getState(), runOptions);
   }
 
+  _restoreCandidateRework(pending, runOptions) {
+    const limit = runOptions.maxReworkCycles !== undefined ? runOptions.maxReworkCycles : 1;
+    const current = this.lifecycle.getState();
+    const counted = current.deploymentReworkCount || 0;
+    if (pending.kind !== 'candidate-acceptance' || !Number.isSafeInteger(pending.cycle) ||
+        pending.cycle < 1 || pending.cycle > limit || pending.cycle < counted || pending.cycle > counted + 1 ||
+        typeof pending.diagnostics !== 'string') {
+      throw new Error('Pending candidate rework exceeds its durable cycle limit or has invalid state.');
+    }
+    if (counted < pending.cycle) {
+      if (current.lifecycleState !== PIPELINE_STATES.PACKAGING) {
+        this.lifecycle.transition(PIPELINE_STATES.PACKAGING, 'Recovering the durable candidate rework obligation', 6);
+      }
+      this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, pending.diagnostics, 6, { reworkKind: 'deployment' });
+    }
+    this.lifecycle.invalidateStaleVerification('Independent candidate acceptance requires a new implementation epoch.');
+    const state = this.lifecycle.getState();
+    if (state.lifecycleState === PIPELINE_STATES.PACKAGING) {
+      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, 'Resuming an already-counted candidate rework cycle', 6);
+    }
+    this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing the durable candidate acceptance failure', 4);
+    runOptions.pendingCandidateRework = pending;
+    runOptions.deploymentReworkDiagnostics = pending.diagnostics;
+  }
+
   async _executeFromState(state, runOptions) {
     const coordinator = new ExecutionCoordinator(this.projectDir, this.lifecycle, {
       ...runOptions,
@@ -120,7 +173,7 @@ class AutonomousOrchestrator {
         throw new Error(`Unsupported isolated stack "${preflightArch.selectedStack}". The current runtime supports Node.js.`);
       }
 
-      coordinator.prepareExecution();
+      coordinator.prepareExecution(preflightArch, problemStatement);
 
       // 1. Problem Ingestion & Requirements
       if (state.currentStageIndex <= 1) {
@@ -156,9 +209,11 @@ class AutonomousOrchestrator {
             planMarkdown,
             profile: architecturePlan.profile,
             architecture: architecturePlan,
-            deploymentTarget: runOptions.deploymentTarget
+            deploymentTarget: runOptions.deploymentTarget,
+            productionContract: coordinator.productionRelease?.contract || null
           });
         }
+        if (coordinator.productionRelease) coordinator.dagPlanner.validateProductionDag(executableTasks, coordinator.productionRelease.contract);
       }
 
       // 4 -> 7. Bounded Rework Controller spanning Verification AND Deployment Health
@@ -194,6 +249,11 @@ class AutonomousOrchestrator {
               state: this.lifecycle.getState()
             };
           }
+          if (runOptions.pendingCandidateRework) {
+            this.lifecycle.completeCandidateRework(runOptions.pendingCandidateRework.cycle);
+            delete runOptions.pendingCandidateRework;
+            delete runOptions.deploymentReworkDiagnostics;
+          }
         }
 
         // 6 & 7. Packaging, Staging Deployment, Health Checks & Release Approval
@@ -209,12 +269,27 @@ class AutonomousOrchestrator {
         if (!relRes.success && relRes.needsRework && canReworkDeployment) {
           const cycleNum = persistedDeploymentRework + 1;
           coordinator.metrics.recordReworkCycle();
+          if (Array.isArray(relRes.acceptanceResults)) {
+            const results = relRes.acceptanceResults.slice(0, 40).map(({ id, requirementId, status, passed }) => ({
+              id: String(id).slice(0, 80), requirementId: String(requirementId).slice(0, 32),
+              status: Number.isInteger(status) ? status : null, passed: passed === true
+            }));
+            const pending = {
+              kind: 'candidate-acceptance', cycle: cycleNum,
+              diagnostics: `Independent candidate acceptance failed. Case results: ${JSON.stringify(results)}`,
+              createdAt: new Date().toISOString()
+            };
+            this.lifecycle.recordCandidateRework(pending);
+            this._restoreCandidateRework(pending, runOptions);
+            continue;
+          }
           this.lifecycle.invalidateStaleVerification(`Deployment health check failed (${relRes.reason}); scheduling rework cycle #${cycleNum}`);
           this.lifecycle.transition(PIPELINE_STATES.REWORK_REQUIRED, `Deployment unhealthy: ${relRes.reason}`, 6, { reworkKind: 'deployment' });
           this.lifecycle.transition(PIPELINE_STATES.PLANNED, 'Re-queuing implementation after unhealthy deployment diagnostics', 4);
           runOptions = {
             ...runOptions,
-            deploymentReworkDiagnostics: `Stage 6 Deployment/Health Check Failed: ${relRes.reason}`
+            deploymentReworkDiagnostics: `Stage 6 Candidate Acceptance Failed: ${relRes.reason}` +
+              (Array.isArray(relRes.acceptanceResults) ? `\nIndependent case results: ${JSON.stringify(relRes.acceptanceResults)}` : '')
           };
           continue;
         }
@@ -286,7 +361,15 @@ class AutonomousOrchestrator {
 
   approve(approvalId, approved = true, approver = '', comment = '', authOptions = {}) {
     const state = this.lifecycle.getState();
-    const coord = new ExecutionCoordinator(this.projectDir, this.lifecycle, { ...this.options, projectId: state.projectId });
+    const options = this.lastRunOptions || this.options;
+    const fixture = options.trustedFixture ?? (typeof options.executorFn === 'function');
+    if (state.deploymentTarget === 'production' && !fixture && options.backend !== 'mock') {
+      if (!approved) throw new Error('Production approvals require an affirmative operator-signed attestation. An unapproved candidate remains blocked.');
+      const publisher = new ProductionRelease(this.projectDir);
+      if (publisher.contract.projectId !== state.projectId) throw new Error('The production contract belongs to a different project.');
+      return publisher.approve(approvalId, approver, authOptions.token);
+    }
+    const coord = new ExecutionCoordinator(this.projectDir, this.lifecycle, { ...options, projectId: state.projectId });
     return coord.approvalManager.resolveApproval(approvalId, approved, approver, comment, authOptions);
   }
 

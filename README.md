@@ -12,13 +12,14 @@
   AI SOFTWARE ENGINEERING FRAMEWORK
 ```
 
-**An evidence-based, anti-hallucination software engineering framework that turns problem statements into tested, secure, and production-ready deliverables.**
+**An orchestration framework that connects problem statements, specialist skills, executable verification, and explicitly supported production release profiles.**
 
 <br/>
 
 [![Version](https://img.shields.io/badge/version-1.0.0-blueviolet.svg?style=for-the-badge&logo=rocket)](.)
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=for-the-badge)](LICENSE)
-[![Build Status](https://img.shields.io/badge/tests-100%25%20passing-brightgreen.svg?style=for-the-badge)](.)
+[![CI](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml)
+[![Package qualification](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml)
 
 [![Agent Compatibility](https://img.shields.io/badge/compatible%20with-Claude%20Code%20%7C%20Cursor%20%7C%20Antigravity%20%7C%20Windsurf-blue.svg?style=for-the-badge)](.)
 [![Author](https://img.shields.io/badge/author-Gandham%20Raja%20Reddy-ff6b6b.svg?style=for-the-badge)](https://github.com/GandhamRajaReddy)
@@ -30,7 +31,7 @@
 ## 🎯 The Core Philosophy: Evidence Over Speculation
 
 > **The Fundamental Engineering Constraint:**  
-> *No framework can guarantee zero bugs or eliminate hallucinations entirely. What we can do—and what this framework enforces—is eliminate the conditions where hallucinations and defects survive.*  
+> *No framework can guarantee zero bugs or reliably implement every possible problem statement. Release claims require executable evidence for a declared supported profile, with failures blocked or returned for bounded rework.*
 >
 > We replace vibes with **evidence-based implementation**, **explicit assumptions**, **executable tests**, **independent security audits**, and **non-negotiable release gates**.  
 > **An unverified feature is NEVER reported as complete.**
@@ -88,9 +89,9 @@ flowchart TD
     
     S6 --> RG
     
-    subgraph RG ["Release Gate: Production-Ready Deliverable"]
-        G1["7 Iron-Clad Gates (100/100 Score Required)"]
-        G2["Documented, Tested, Reviewed, and Deployable"]
+    subgraph RG ["Production release authority"]
+        G1["Independent acceptance of the immutable image"]
+        G2["Operator signature, controlled cutover, and recovery"]
     end
     
     RG --> OUT(["🚀 Shipped to Production / Staging"])
@@ -98,14 +99,14 @@ flowchart TD
 
 ---
 
-## ⚡ Quick Start (10 Seconds)
+## ⚡ Quick Start
 
 ### 1. Install or Scaffold in Any Project
 ```bash
 # Clone or install the CLI tool
 git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.git
 cd ai-software-engineering-framework
-npm install
+npm ci
 npm test
 ```
 
@@ -136,6 +137,41 @@ node bin/asef.js create --dir ./simulation-workspace --backend mock --target non
 For model-backed generation, configure a supported provider and select `--backend direct-llm` with a different empty workspace. The current isolated profile supports Node applications and tests that can run using built-in dependencies, without network access. Generated work is tested in a non-root container using a read-only source copy, with disposable storage for runtime data. Keep runner images on a trusted, local Docker daemon.
 
 `--target none` produces a workspace for inspection and verification. The `node-http-single-host-v1` production profile uses an operator-owned [release contract](lifecycle/06_DEPLOYMENT.md#single-host-production-release), an immutable Docker image, independent HTTP acceptance, and an approval scoped to the image and environment. The benchmark runs trusted fixtures. Distributed PostgreSQL task coordination and other production profiles remain outside this release boundary.
+
+### Complete production workflow
+
+The supported production profile is stateless Node HTTP using built-in modules on one Linux Docker host. Database-backed generated products, package installation, runtime secret injection, external API calls, ingress/TLS, and distributed scheduling require additional profiles. Provider transport remains outside the isolated product runtime.
+
+Configure the controller, operator-owned acceptance contract, independent operator public key, pinned runner image, and provider credentials using the [production runbook](lifecycle/06_DEPLOYMENT.md#single-host-production-release). Then use the following workflow with a fresh product directory matching that contract:
+
+```bash
+asef create --dir /srv/products/hello-api --backend direct-llm --target production \
+  --problem "Build a stateless Node HTTP greeting API without a database"
+
+# Use the approval ID printed after immutable-image acceptance succeeds.
+export ASEF_APPROVAL_TRANSFER_DIR=/secure/approval-transfer
+mkdir -p -m 700 "$ASEF_APPROVAL_TRANSFER_DIR"
+asef deploy approval-request --dir /srv/products/hello-api \
+  --approval-id APR-... > "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json"
+
+# Run on the operator's machine, using their private credential outside controller/product directories.
+asef deploy sign-approval --request "$ASEF_APPROVAL_TRANSFER_DIR/approval-request.json" \
+  --private-key /secure/operator/alice.pem --approver alice > "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
+
+# Transfer only the signed token back to the controller.
+asef deploy approve --dir /srv/products/hello-api --approval-id APR-... \
+  --approver alice --token-file "$ASEF_APPROVAL_TRANSFER_DIR/approval-token.txt"
+asef pipeline resume --dir /srv/products/hello-api --backend direct-llm --target production
+asef deploy status --dir /srv/products/hello-api
+```
+
+Keep the transfer directory outside both the product workspace and controller directory. Creating request or token files inside the product changes the qualified source hash. Review the public request before signing and transfer only the request/token between the controller and operator machines.
+
+Generation receives the approved requirement meanings, runtime file allowlist, and exact acceptance cases. Required skills and their dependency digests are attached to task execution; provider calls reserve budget durably. Failed candidate cases feed a bounded, persisted rework loop. Approval, configuration, and recovery failures block promotion instead of becoming prompts to change the product. The production controller requires the operator's Ed25519 signature for the exact image, contract, and environment; a supplied operator name or controller HMAC alone cannot approve it.
+
+Use `asef deploy recover` after an interrupted release or Docker/controller restart, `deploy rollback` to restore the retained approved image, and `deploy stop` for confirmed cleanup. Recovery uses authenticated state and preserves a pending stop intent. See the runbook before migrating an older controller or changing operator trust configuration.
+
+CI exercises a deterministic provider fixture through generation and acceptance, plus the installed production CLI, independent operator credentials, controller interruption, Docker restart on a disposable CI host, rollback, and shutdown. Live-model reliability and an external production deployment are separate qualification results; passing fixtures do not establish them.
 
 ```bash
 node bin/asef.js benchmark --backend mock --suite all

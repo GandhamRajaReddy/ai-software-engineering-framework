@@ -2,9 +2,19 @@
 
 > **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
 > **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
-> **Support:** Isolated Node.js generation and verification, plus trusted fixture benchmarks
+> **Support:** Isolated Node.js generation and verification; `node-http-single-host-v1` production releases; trusted fixture benchmarks
 
 The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into a single development lifecycle.
+
+## Supported autonomous workflow
+
+`AutonomousOrchestrator` is the public run/resume controller. It selects a supported blueprint before provider spending, resolves mandatory skills, builds a typed task DAG, reserves provider budgets, writes contained artifacts, and runs independent verification. In production mode, the operator's requirement descriptions, runtime file allowlist, and exact HTTP acceptance cases are mandatory generation inputs. Task replay also binds the operator contract and skill bundle digests.
+
+The `node-http-single-host-v1` profile packages allowlisted files into one immutable image, checks every acceptance case against that image, pauses for an independently signed operator decision, then promotes the same image. The project-local seven-gate report is a diagnostic view; production authorization is enforced by `engine/deployment/production-release.js` using controller-owned state outside the generated workspace.
+
+Candidate acceptance failures can trigger bounded implementation rework with persisted case diagnostics. Changed code must receive fresh verification and image acceptance. Authority, configuration, and recovery failures remain blocked. Cancellation and restart preserve the rework obligation rather than replaying the same known-bad task completion.
+
+See [production setup, approval and migration](06_DEPLOYMENT.md#single-host-production-release) for the credential and runtime requirements. The profile is limited to stateless Node built-ins on Linux Docker; the presence of another stack's skill does not qualify its build/deployment adapter.
 
 ---
 
@@ -73,8 +83,8 @@ flowchart TD
 | **03** | `02_tech_decision_record.md` | `Task Planner` | `token-budget-optimization` | Task DAG dependency graph & lock scheduling | `03_implementation_plan.md` |
 | **04** | `03_implementation_plan.md` | `Senior Builder` | `surgical-implementation-tdd` | Red-Green-Refactor TDD cycle & zero ellipses | `04_patch_contract.md` + Code |
 | **05** | Source Code & Patches | `Test Lead` & `Security Auditor` | `verification-before-completion` | `cli/verification-engine.js` + `cli/skillspector-scanner.js` | `05_verification_report.md` |
-| **06** | `05_verification_report.md` | `DevOps Engineer` | `production-deployment-gate` | Multi-stage Docker build, non-root user, `/healthz` | `Dockerfile`, `docker-compose.yml` |
-| **07** | All Prior Artifacts | `Release Manager` | `production-deployment-gate` | Operator acceptance and digest-bound approval | `07_release_manifest.md` |
+| **06** | Verified source and operator contract | `DevOps Engineer` | `production-deployment-gate` | Immutable image packaging and independent HTTP acceptance | Candidate image ID and authenticated controller acceptance |
+| **07** | Qualified candidate and independent operator signature | `Release Manager` | `production-deployment-gate` | Exact-image approval, controlled cutover, runtime cases and rollback | Authenticated release record in `ASEF_RELEASE_DIR` |
 
 ---
 
@@ -119,17 +129,19 @@ node bin/asef.js create --dir ./product --problem "Build a minimal Node.js HTTP 
 node bin/asef.js benchmark --backend mock --suite all
 ```
 
-The controller snapshots the source for each isolated test command. Host state and credentials stay outside that snapshot. The runner uses an unprivileged container, a read-only source mount, a private network namespace with no external network, and disposable scratch storage. The verified workspace can be inspected locally. Staging and production remain blocked until a persistent deployment adapter and an independent acceptance authority can attest the same artifact.
+The controller snapshots the source for each isolated test command. Host state and credentials stay outside that snapshot. The runner uses an unprivileged container, a read-only source mount, a private network namespace with no external network, and disposable scratch storage. The verified workspace can be inspected locally. Production promotion uses the separately configured `node-http-single-host-v1` controller and its exact-image acceptance and operator-signature checks. Other production profiles and the legacy staging deployment path remain unsupported.
 
 The local JSON journal supports crash recovery. PostgreSQL preserves serialized event records for hash verification, but distributed scheduling remains unsupported until task leases and task state are authoritative in SQL. Historical SQL rows without serialized events require recovery from intact JSONL history.
 
 ### 6. Checkpoint Pause, Approval & Resume
 ```bash
 node bin/asef.js pipeline pause
-node bin/asef.js pipeline approve <approvalId> [--approver <operator>] [--token <hmac>]
 node bin/asef.js pipeline resume
 ```
-- Safely checkpoints in-flight state at `PAUSED` or `BLOCKED`, enforces separation-of-duties (`author !== verifier !== approver`) plus optional HMAC-SHA256 operator tokens (`ASEF_APPROVAL_SECRET`) with expiry scoping in `.asef/approvals.json`, and reconciles crashed snapshots directly from `.asef/events.jsonl` before resuming.
+
+Production approval uses `deploy approval-request`, offline `deploy sign-approval --request ... --private-key ... --approver ...`, and `deploy approve --token-file ...`, followed by `pipeline resume`. The programmatic `orchestrator.approve()` routes production requests to the same independent authority check. The general lifecycle approval manager retains scoped HMAC receipts for other configured gates; those receipts alone cannot authorize the production profile.
+
+Pipeline state checkpoints at `PAUSED` or `BLOCKED` and reconciles its local event journal on resume. Deployment recovery is separate: `deploy recover` reconciles the authenticated controller state, rebuilds missing runtime/gateway connections, restores the committed approved route after an interrupted switch, and completes interrupted shutdown. ASEF does not install a controller daemon automatically.
 
 ---
 
@@ -184,5 +196,5 @@ The Orchestration Engine enforces strict safety and provenance guarantees across
 2. **Subprocess Isolation:** Commands execute shell-free (`shell: false`) with strict binary allowlisting (`npm`, `git`, `python`, `node`, `pytest`, `go`, `docker`). Sensitive credentials in `process.env` are automatically scrubbed.
 3. **Cryptographic Source-Hash Binding:** Test execution evidence is bound to a deterministic SHA-256 tree hash of all project code files. If any file changes after tests run, evidence is immediately marked `stale: true`, halting the release gate.
 4. **Mock Quarantine:** Mock outputs (`isMock: true`) are explicitly isolated and cannot satisfy real production release gates.
-5. **Zero-Override Release Policy:** Gates cannot be bypassed by caller parameters. Every release requires physical, fresh, verified evidence.
+5. **Production Authority:** Project-local gate scores cannot authorize promotion. The production controller verifies independent acceptance, exact image/environment scope, an external operator signature, and authenticated runtime evidence before reporting an active release.
 6. **Task DAG Concurrency & File Ownership:** Tasks are modeled as a Directed Acyclic Graph (DAG) with Kahn's topological sort. Tasks touching shared files are scheduled sequentially to prevent concurrent write collisions.

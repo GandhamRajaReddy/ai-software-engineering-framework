@@ -18,6 +18,7 @@ const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-mana
 const { validatePathContainment } = require('./artifact-integrity-manager');
 const { ApprovalManager } = require('../engine/governance/approval-manager');
 const { ProductionRelease } = require('../engine/deployment/production-release');
+const { signOperatorApproval } = require('../engine/governance/operator-identity');
 const { DeploymentManager } = require('../engine/deployment/deployment-manager');
 const { runCleanRoomBenchmark, runRecoveryBenchmark, BENCHMARK_SUITES } = require('../benchmarks/clean-room-runner');
 
@@ -42,9 +43,11 @@ Deployment Operations:
   deploy status [--dir <path>]      Inspect active persistent single-host deployments
   deploy stop [--dir <path>]        Stop the configured production deployment
   deploy promote --dir <path>      Qualify and promote the approved immutable candidate
-  deploy sign-approval             Issue a scoped token for a configured operator
-  deploy approve                   Submit a scoped operator token
+  deploy approval-request         Export the public approval request for independent signing
+  deploy sign-approval             Sign --request <json> with --private-key <pem> --approver <id>
+  deploy approve                   Submit --token-file <path> or ASEF_APPROVAL_TOKEN
   deploy rollback                  Restore the prior approved release
+  deploy recover                   Reconcile interrupted production operations and restore the approved route
 
 Core Workflow Commands (Orchestration Engine):
   pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
@@ -610,10 +613,23 @@ async function handleDeploy(args = []) {
   const sub = (args[0] || 'status').toLowerCase();
   const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
   const target = _getFlag(args, '--target', null);
-  if (['promote', 'approve', 'sign-approval', 'rollback'].includes(sub) && target && target !== 'production') {
+  if (['promote', 'approve', 'approval-request', 'sign-approval', 'rollback', 'recover'].includes(sub) && target && target !== 'production') {
     throw new Error('This operation requires the production target.');
   }
-  if (['promote', 'approve', 'sign-approval'].includes(sub) ||
+  // Signing runs on the operator's machine: it must not load controller secrets or require Docker.
+  if (sub === 'sign-approval') {
+    const requestFile = _getFlag(args, '--request', null);
+    const privateKey = _getFlag(args, '--private-key', null);
+    const approver = _getFlag(args, '--approver', null);
+    if (!requestFile || !privateKey || !approver) {
+      throw new Error('Specify --request, --private-key and --approver. Export the request with deploy approval-request.');
+    }
+    if (fs.statSync(requestFile).size > 128 * 1024) throw new Error('Approval request file exceeds the size limit.');
+    const request = JSON.parse(fs.readFileSync(requestFile, 'utf8'));
+    console.log(signOperatorApproval(request, approver, privateKey));
+    return { issued: true };
+  }
+  if (['promote', 'approve', 'approval-request', 'rollback', 'recover'].includes(sub) ||
       (process.env.ASEF_RELEASE_DIR && (!target || target === 'production'))) {
     const production = new ProductionRelease(targetDir);
     if (sub === 'promote') {
@@ -626,18 +642,27 @@ async function handleDeploy(args = []) {
     }
     const id = _getFlag(args, '--approval-id', null);
     const approver = _getFlag(args, '--approver', null);
-    if (sub === 'sign-approval') {
-      if (!id || !approver) throw new Error('Specify --approval-id and --approver.');
-      console.log(production.issueToken(id, approver));
-      return { issued: true };
+    if (sub === 'approval-request') {
+      if (!id) throw new Error('Specify --approval-id.');
+      const request = production.approvalRequest(id);
+      console.log(JSON.stringify(request, null, 2));
+      return request;
     }
     if (sub === 'approve') {
-      if (!id || !approver || !process.env.ASEF_APPROVAL_TOKEN) {
-        throw new Error('Specify --approval-id and --approver and supply ASEF_APPROVAL_TOKEN.');
+      const tokenFile = _getFlag(args, '--token-file', null);
+      if (tokenFile && fs.statSync(tokenFile).size > 16384) throw new Error('Approval token file exceeds the size limit.');
+      const token = tokenFile ? fs.readFileSync(tokenFile, 'utf8').trim() : process.env.ASEF_APPROVAL_TOKEN;
+      if (!id || !approver || !token) {
+        throw new Error('Specify --approval-id and --approver, then --token-file or ASEF_APPROVAL_TOKEN.');
       }
-      production.approve(id, approver, process.env.ASEF_APPROVAL_TOKEN);
+      production.approve(id, approver, token);
       console.log(`Approved production request ${id}.`);
       return { approved: true };
+    }
+    if (sub === 'recover') {
+      const release = await production.recover();
+      console.log(release ? `RECOVERED [production] ${release.artifactDigest} ${release.url}` : 'No approved production release to recover.');
+      return { release };
     }
     if (sub === 'rollback') {
       const release = await production.rollback();

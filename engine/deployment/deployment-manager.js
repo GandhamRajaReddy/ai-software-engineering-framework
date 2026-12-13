@@ -35,7 +35,7 @@ class DeploymentManager {
 
   static isPidAlive(pid) {
     const num = Number(pid);
-    if (!Number.isInteger(num) || num <= 0) return false;
+    if (!Number.isSafeInteger(num) || num <= 0) return false;
     try {
       process.kill(num, 0);
       return true;
@@ -46,6 +46,7 @@ class DeploymentManager {
 
   static processIdentity(pid) {
     if (!DeploymentManager.isPidAlive(pid)) return null;
+    pid = Number(pid);
     if (process.platform === 'linux') {
       try {
         const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -56,18 +57,51 @@ class DeploymentManager {
         throw error;
       }
     }
-    const command = process.platform === 'win32'
-      ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${Number(pid)}).StartTime.ToUniversalTime().Ticks`]]
+    return DeploymentManager.queryProcessIdentity(pid);
+  }
+
+  static queryProcessIdentity(pid, platform = process.platform, invoke = spawnSync) {
+    if (!Number.isSafeInteger(Number(pid)) || Number(pid) <= 0) return null;
+    // PowerShell cold startup can exceed four seconds on a busy Windows runner.
+    // Write one invariant value directly, avoiding formatter/profile output.
+    const command = platform === 'win32'
+      ? ['powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        `$ErrorActionPreference = 'Stop'; $p = [System.Diagnostics.Process]::GetProcessById(${Number(pid)}); [Console]::Out.Write($p.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))`]]
       : ['ps', ['-p', String(pid), '-o', 'lstart=']];
-    return spawnSync(command[0], command[1], { encoding: 'utf8', timeout: 4000 }).stdout?.trim() || null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = invoke(command[0], command[1], {
+        encoding: 'utf8', timeout: 12000, maxBuffer: 8192, windowsHide: true, shell: false
+      });
+      const identity = result.stdout?.trim();
+      const valid = platform === 'win32' ? /^\d{15,20}$/.test(identity || '') : Boolean(identity);
+      if (!result.error && result.status === 0 && valid) return identity;
+      if (!DeploymentManager.isPidAlive(pid)) return null;
+      const transient = !identity || ['ETIMEDOUT', 'EAGAIN'].includes(result.error?.code);
+      if (attempt === 0 && transient) continue;
+      const detail = result.error?.code || `exit ${result.status ?? 'unknown'}`;
+      const error = new Error(`Cannot read the live process identity (${detail}). Tracking was retained.`);
+      error.code = 'ASEF_PROCESS_IDENTITY_UNAVAILABLE';
+      throw error;
+    }
   }
 
   static async stopOwnedProcess(entry) {
     const current = DeploymentManager.processIdentity(entry.pid);
-    if (!current && (process.platform === 'linux' || !DeploymentManager.isPidAlive(entry.pid))) return;
+    if (!current) return;
     if (!current || current !== entry.processIdentity) throw new Error('Cannot verify the recorded process identity. Tracking was retained.');
     if (process.platform === 'win32') {
-      spawnSync('taskkill.exe', ['/PID', String(entry.pid), '/T', '/F'], { timeout: 7000 });
+      const result = spawnSync('taskkill.exe', ['/PID', String(entry.pid), '/T', '/F'], {
+        timeout: 7000, windowsHide: true, encoding: 'utf8', shell: false
+      });
+      // taskkill can return before the final process handle has disappeared.
+      for (let n = 0; n < 20; n++) {
+        if (!DeploymentManager.isPidAlive(entry.pid)) return;
+        await new Promise(resolve => setTimeout(resolve, 75));
+      }
+      if (DeploymentManager.processIdentity(entry.pid) !== current) return;
+      if (result.error || result.status !== 0) {
+        throw new Error('Process tree termination failed. Tracking was retained.');
+      }
     } else {
       for (const signal of ['SIGTERM', 'SIGKILL']) {
         if (DeploymentManager.processIdentity(entry.pid) !== current) return;
@@ -127,7 +161,10 @@ class DeploymentManager {
       alive = await this._isContainerRunning(entry.containerName);
     } else if (entry.pid) {
       const identity = DeploymentManager.processIdentity(entry.pid);
-      alive = Boolean(identity && (!entry.processIdentity || identity === entry.processIdentity));
+      if (identity && !entry.processIdentity) {
+        throw new Error('The live deployment lacks a recorded process identity. Tracking was retained.');
+      }
+      alive = Boolean(identity && identity === entry.processIdentity);
     }
 
     if (!alive) {
@@ -401,7 +438,7 @@ class DeploymentManager {
         url: restoredUrl,
         port: freePort,
         pid: smoke.pid,
-        processIdentity: DeploymentManager.processIdentity(smoke.pid),
+        processIdentity: smoke.processIdentity,
         containerName: null,
         sourceTreeHash: prev.source_tree_hash,
         startedAt: new Date().toISOString()
@@ -517,7 +554,13 @@ class DeploymentManager {
     let processExitedEarly = false;
     let endpoints = [];
     let probeReason = null;
-    child.on('exit', () => { processExitedEarly = true; });
+    let processIdentity = null;
+    let terminating = false;
+    child.on('exit', () => { if (!terminating) processExitedEarly = true; });
+    child.on('error', error => {
+      processExitedEarly = true;
+      probeReason = `Process startup failed: ${error.message}`;
+    });
 
     try {
       await new Promise(r => setTimeout(r, 250));
@@ -536,15 +579,37 @@ class DeploymentManager {
         endpoints = mandatory.endpoints;
         anyPassed = mandatory.passed && !processExitedEarly;
         probeReason = mandatory.reason;
+        if (anyPassed && persistent) {
+          try {
+            processIdentity = DeploymentManager.processIdentity(child.pid);
+            if (!processIdentity) throw new Error('The persistent process exited before identity confirmation.');
+          } catch (error) {
+            anyPassed = false;
+            probeReason = error.message;
+          }
+        }
       }
     } finally {
-      if (!anyPassed || (!keepRunning && !persistent)) {
-        killProcessTree(child);
-      } else if (persistent) {
-        child.unref();
-      }
       if (logFd !== null) {
         try { fs.closeSync(logFd); } catch (e) { /* ignore */ }
+      }
+      if (!anyPassed || (!keepRunning && !persistent)) {
+        // Hold the controller until the owned child exits. In particular, the
+        // sandbox's delayed SIGKILL must not disappear when the CLI exits.
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          terminating = true;
+          await new Promise((resolve, reject) => {
+            const onExit = () => { clearTimeout(timer); resolve(); };
+            const timer = setTimeout(() => {
+              child.removeListener('exit', onExit);
+              reject(new Error('Local fixture termination could not be confirmed.'));
+            }, 3000);
+            child.once('exit', onExit);
+            killProcessTree(child);
+          });
+        }
+      } else if (persistent) {
+        child.unref();
       }
       if (!anyPassed && logPath && fs.existsSync(logPath)) {
         stderrOutput = fs.readFileSync(logPath, 'utf8').slice(-400);
@@ -556,6 +621,7 @@ class DeploymentManager {
       anyPassed,
       endpoints,
       pid: child.pid,
+      processIdentity,
       processExitedEarly,
       errorReason: anyPassed ? null : `Local process sandbox failed mandatory HTTP health probes on port ${port}: ${probeReason || (stderrOutput ? stderrOutput.slice(0, 300) : 'process exited early')}`
     };
@@ -623,7 +689,7 @@ class DeploymentManager {
           url: endpointUrl,
           port,
           pid: runRes.pid,
-          processIdentity: DeploymentManager.processIdentity(runRes.pid),
+          processIdentity: runRes.processIdentity,
           containerName: null,
           sourceTreeHash,
           artifactDigest: artifactDigest || sourceTreeHash,

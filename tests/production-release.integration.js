@@ -11,9 +11,13 @@ const run = promisify(execFile);
 const { ProductionRelease } = require('../engine/deployment/production-release');
 const { verifyEnvelope } = require('../cli/evidence-registry');
 
-test('public production flow stages an image, awaits approval, and preserves the prior release on failed acceptance', { timeout: 150000 }, async t => {
+test('installed production CLI authenticates operators and recovers immutable releases across interrupted transitions', { timeout: 300000 }, async t => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-work-'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-control-'));
+  const operatorDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-operator-'));
+  const keys = crypto.generateKeyPairSync('ed25519');
+  const privateKeyPath = path.join(operatorDir, 'alice.pem');
+  fs.writeFileSync(privateKeyPath, keys.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
   const image = process.env.ASEF_RUNNER_IMAGE;
   assert.ok(image, 'Set ASEF_RUNNER_IMAGE to a locally installed, digest-pinned Node image.');
 
@@ -37,7 +41,8 @@ test('public production flow stages an image, awaits approval, and preserves the
   ];
   fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify({
     profile: 'node-http-single-host-v1', workspace: work, projectId: 'fixture', environment: 'test-production',
-    port, baseImage: image, files: ['server.js', 'version.txt'], operators: { alice: 'release-director' },
+    port, baseImage: image, files: ['server.js', 'version.txt'],
+    operators: { alice: { role: 'release-director', publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }) } },
     requirements: req,
     cases: [
       { id: 'AC-HEALTH', requirementId: 'REQ-001', path: '/healthz', method: 'GET', status: 200, expectedBody: '{"status":"ok"}' },
@@ -53,8 +58,16 @@ test('public production flow stages an image, awaits approval, and preserves the
   const controller = new ProductionRelease(work, root);
   t.after(async () => {
     await controller.stop();
-    for (const dir of [work, root]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [work, root, operatorDir]) fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  const signRequest = async approvalId => {
+    const exported = await command('approval-request', ['--approval-id', approvalId]);
+    const filename = path.join(operatorDir, approvalId + '.json');
+    fs.writeFileSync(filename, exported.stdout);
+    // This process cannot initialize the controller: only the public request and operator key are needed.
+    return command('sign-approval', ['--request', filename, '--private-key', privateKeyPath, '--approver', 'alice'], { ASEF_RELEASE_DIR: '' });
+  };
 
   const writeCandidate = ({ permitsAnonymous = false, routeFailure = false, version = 'one' } = {}) => {
     fs.writeFileSync(path.join(work, 'version.txt'), version);
@@ -90,8 +103,10 @@ test('public production flow stages an image, awaits approval, and preserves the
   assert.equal(controller.readState().active, null);
   await assert.rejects(fetch(url));
   await assert.rejects(command('approve', ['--approval-id', id, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: 'invalid' }));
-  const { stdout: token } = await command('sign-approval', ['--approval-id', id, '--approver', 'alice']);
+  await assert.rejects(command('sign-approval', ['--approval-id', id, '--approver', 'alice']), /private-key|request/);
+  const { stdout: token } = await signRequest(id);
   await command('approve', ['--approval-id', id, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: token.trim() });
+  await assert.rejects(command('approve', ['--approval-id', id, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: token.trim() }), /pending|resolved|replay/);
   await command('promote');
   assert.match((await command('status')).stdout, /ACTIVE \[production\]/);
   const live = await fetch(url);
@@ -111,22 +126,58 @@ test('public production flow stages an image, awaits approval, and preserves the
   const qualifyAndApprove = async () => {
     const { stdout } = await command('promote');
     const [, approvalId, candidateDigest] = stdout.match(/APPROVAL REQUIRED (APR-\S+) (sha256:[a-f0-9]{64})/);
-    const signed = await command('sign-approval', ['--approval-id', approvalId, '--approver', 'alice']);
+    const signed = await signRequest(approvalId);
     await command('approve', ['--approval-id', approvalId, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: signed.stdout.trim() });
     return candidateDigest;
   };
   writeCandidate({ routeFailure: true, version: 'bad-cutover' });
   await qualifyAndApprove();
+  // Rebuilding the gateway must reconnect the retained active network before rollback is needed.
+  await controller.removeContainer(controller.gateway);
   await assert.rejects(command('promote'), /Production route failed case AC-READY/);
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), artifact);
   assert.equal(controller.readState().promotion, null);
 
   writeCandidate({ version: 'two' });
   const secondArtifact = await qualifyAndApprove();
+  const modulePath = path.resolve(path.dirname(fs.realpathSync(cli)), '../engine/deployment/production-release.js');
+  const interrupted = `
+    const { ProductionRelease } = require(process.argv[1]);
+    const release = new ProductionRelease(process.argv[2]);
+    const switchRoute = release.switchRoute.bind(release);
+    release.switchRoute = value => {
+      switchRoute(value);
+      if (value?.artifactDigest === process.argv[3]) process.kill(process.pid, 'SIGKILL');
+    };
+    release.release().catch(error => { console.error(error.message); process.exitCode = 1; });
+  `;
+  await assert.rejects(run(process.execPath, ['-e', interrupted, modulePath, work, secondArtifact], {
+    env: { ...process.env, ASEF_RELEASE_DIR: root }, timeout: 70000
+  }), error => error.signal === 'SIGKILL');
+  assert.ok(controller.readState().promotion, 'Interrupted cutover must remain recoverable in durable state.');
+  await assert.rejects(command('status'), /transition is incomplete/);
+  await command('recover');
+  assert.equal((await fetch(url)).headers.get('x-asef-artifact'), artifact);
+  assert.equal(controller.readState().promotion, null);
   await command('promote');
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), secondArtifact);
+
+  if (process.env.ASEF_TEST_DOCKER_RESTART === '1') {
+    // Opt in only on the dedicated disposable CI host, never an ordinary developer Docker daemon.
+    await run('sudo', ['systemctl', 'restart', 'docker'], { timeout: 60000 });
+    await command('recover');
+    assert.equal((await fetch(url)).headers.get('x-asef-artifact'), secondArtifact);
+  }
   await command('rollback');
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), artifact);
+
+  // A third approved release retires only the no-longer-referenced image, keeping the rollback image.
+  writeCandidate({ version: 'three' });
+  const thirdArtifact = await qualifyAndApprove();
+  await command('promote');
+  assert.equal((await fetch(url)).headers.get('x-asef-artifact'), thirdArtifact);
+  await assert.rejects(controller.docker(['image', 'inspect', secondArtifact]));
+  assert.equal(await controller.docker(['image', 'inspect', '--format', '{{.Id}}', artifact]), artifact);
 
   await command('stop');
   await assert.rejects(fetch(url));
@@ -138,6 +189,10 @@ test('the production orchestrator carries an approved problem contract through g
   const { DeploymentManager } = require('../engine/deployment/deployment-manager');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-factory-work-'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-factory-control-'));
+  const operatorDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-factory-operator-'));
+  const keys = crypto.generateKeyPairSync('ed25519');
+  const privateKeyPath = path.join(operatorDir, 'alice.pem');
+  fs.writeFileSync(privateKeyPath, keys.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
   const previousDirectory = process.env.ASEF_RELEASE_DIR;
   process.env.ASEF_RELEASE_DIR = root;
   const port = await DeploymentManager.findFreePort();
@@ -149,7 +204,8 @@ test('the production orchestrator carries an approved problem contract through g
   ];
   fs.writeFileSync(path.join(root, 'contract.json'), JSON.stringify({
     profile: 'node-http-single-host-v1', workspace: work, projectId, environment: 'test-factory',
-    port, baseImage: process.env.ASEF_RUNNER_IMAGE, files: ['server.js'], operators: { alice: 'release-director' },
+    port, baseImage: process.env.ASEF_RUNNER_IMAGE, files: ['server.js'],
+    operators: { alice: { role: 'release-director', publicKey: keys.publicKey.export({ format: 'pem', type: 'spki' }) } },
     requirements: [
       { id: 'REQ-001', description: 'The service reports liveness and readiness.' },
       { id: 'REQ-002', description: 'The root endpoint returns a greeting.' }
@@ -164,7 +220,7 @@ test('the production orchestrator carries an approved problem contract through g
     if (previousDirectory === undefined) delete process.env.ASEF_RELEASE_DIR;
     else process.env.ASEF_RELEASE_DIR = previousDirectory;
     await controller.stop();
-    for (const dir of [work, root]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of [work, root, operatorDir]) fs.rmSync(dir, { recursive: true, force: true });
   });
 
   const sources = {
@@ -210,8 +266,8 @@ test('the production orchestrator carries an approved problem contract through g
   const first = await orchestrator.run({ projectId, problemStatement: 'Build a Node.js greeting API without a database.' });
   assert.equal(first.awaitingApproval, true, first.error || JSON.stringify(first.state?.stageOutputs));
   assert.equal(controller.readState().active, null);
-  const token = controller.issueToken(first.approvalId, 'alice');
-  controller.approve(first.approvalId, 'alice', token);
+  const token = controller.issueToken(first.approvalId, 'alice', privateKeyPath);
+  orchestrator.approve(first.approvalId, true, 'alice', '', { token });
   const resumed = await new AutonomousOrchestrator(work, options).resume({ deploymentTarget: 'production' });
   assert.equal(resumed.success, true, resumed.error);
   assert.equal(resumed.releaseStatus, 'APPROVED');

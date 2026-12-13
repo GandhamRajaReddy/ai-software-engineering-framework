@@ -103,14 +103,74 @@ class TaskDagPlanner {
   /**
    * Builds an executable multi-specialist DAG from either markdown plan or architecture profile
    */
-  buildExecutableDag({ planMarkdown = '', profile = {}, architecture = {}, deploymentTarget = 'staging' } = {}) {
+  buildExecutableDag({ planMarkdown = '', profile = {}, architecture = {}, deploymentTarget = 'staging', productionContract = null } = {}) {
     let tasks = this.parsePlanMarkdown(planMarkdown, { profile, architecture });
 
     if (tasks.length === 0) {
-      tasks = this.synthesizeDefaultDag({ profile, architecture, deploymentTarget });
+      tasks = productionContract
+        ? this.synthesizeProductionDag(productionContract)
+        : this.synthesizeDefaultDag({ profile, architecture, deploymentTarget });
     }
 
+    if (productionContract) this.validateProductionDag(tasks, productionContract);
     return tasks;
+  }
+
+  synthesizeProductionDag(contract) {
+    const acceptanceIds = contract.cases.map(item => item.id);
+    return [
+      {
+        task_id: 'TASK-001', title: 'Scaffold the qualified Node HTTP service', dependencies: [],
+        target_files: ['package.json', 'README.md', 'LICENSE'],
+        skills: ['nodejs-backend-engineering'], acceptance_ids: []
+      },
+      {
+        task_id: 'TASK-002', title: 'Implement the operator-approved HTTP contract', dependencies: ['TASK-001'],
+        target_files: [...contract.files], skills: ['nodejs-backend-engineering', 'api-design-principles'], acceptance_ids: acceptanceIds
+      },
+      {
+        task_id: 'TASK-003', title: 'Verify the declared HTTP behavior and failure cases', dependencies: ['TASK-002'],
+        target_files: ['tests/app.test.js'], skills: ['backend-testing'], acceptance_ids: acceptanceIds
+      }
+    ].map(task => {
+      const candidate = {
+        ...task, stage: '04', assigned_agent: 'senior_builder',
+        description: task.title,
+        required_inputs: ['01_requirements_spec.md', '02_tech_decision_record.md', '03_implementation_plan.md'],
+        expected_artifacts: [...task.target_files]
+      };
+      const validation = this.schemaValidator.validate(candidate, 'task_definition_schema.json');
+      if (!validation.valid) throw new Error(`Invalid production task ${task.task_id}: ${validation.errors.join('; ')}`);
+      return {
+        ...candidate, id: candidate.task_id, name: candidate.title, assignedAgent: candidate.assigned_agent,
+        dependsOn: candidate.dependencies, targetFiles: candidate.target_files
+      };
+    });
+  }
+
+  validateProductionDag(tasks, contract) {
+    const approvedFiles = new Set(contract.files);
+    const approvedCases = new Set(contract.cases.map(item => item.id));
+    const coveredCases = new Set();
+    for (const task of tasks) {
+      for (const file of task.targetFiles || task.target_files || []) {
+        const normalized = String(file).replace(/\\/g, '/');
+        if (normalized.split('/').some(part => part === '.' || part === '..')) {
+          throw new Error(`Production task ${task.id} contains a noncanonical file path: ${file}`);
+        }
+        const developmentArtifact = /^(?:README(?:\.[\w-]+)?|LICENSE|package\.json|[\w-]+\.md)$/.test(normalized)
+          || /^tests\/[\w./-]+$/.test(normalized);
+        if (!approvedFiles.has(normalized) && !developmentArtifact) {
+          throw new Error(`Production task ${task.id} targets unapproved runtime file: ${file}`);
+        }
+      }
+      for (const id of task.acceptance_ids || []) {
+        if (!approvedCases.has(id)) throw new Error(`Production task ${task.id} references unknown acceptance case: ${id}`);
+        coveredCases.add(id);
+      }
+    }
+    const missing = [...approvedCases].filter(id => !coveredCases.has(id));
+    if (missing.length) throw new Error(`Production plan omits mandatory acceptance cases: ${missing.join(', ')}`);
   }
 
   /**
@@ -118,11 +178,11 @@ class TaskDagPlanner {
    */
   synthesizeDefaultDag({ profile = {}, architecture = {}, deploymentTarget = 'staging' } = {}) {
     const stack = (architecture.selectedStack || '').toLowerCase();
-    const isGo = stack.includes('go');
+    const isGo = /^(?:go|golang)(?:-|$)/.test(stack);
     const isJava = stack.includes('spring') || stack.includes('java');
     const isPython = stack.includes('fastapi') || stack.includes('django');
     const isNode = !isPython && !isGo && !isJava;
-    const needsDatabase = profile.explicitNoDatabase ? false : (profile.needsAcid !== false || !profile.explicitNoDatabase);
+    const needsDatabase = !profile.explicitNoDatabase && profile.needsAcid !== false;
     const tasks = [];
 
     const manifestFiles = isGo
@@ -149,32 +209,35 @@ class TaskDagPlanner {
     let lastBackendDep = 'TASK-001';
     if (needsDatabase || profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration) {
       const dbFiles = isGo
-        ? ['internal/db/store.go', 'migrations/001_init.sql']
+        ? [...(needsDatabase ? ['internal/db/store.go', 'migrations/001_init.sql'] : []),
+            ...(profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['internal/queue/worker.go'] : []),
+            ...(profile.aiIntegration ? ['internal/inference/client.go'] : [])]
         : (isJava
-          ? ['src/main/java/com/app/db/Store.java', 'src/main/resources/schema.sql']
+          ? [...(needsDatabase ? ['src/main/java/com/app/db/Store.java', 'src/main/resources/schema.sql'] : []),
+              ...(profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['src/main/java/com/app/queue/Worker.java'] : []),
+              ...(profile.aiIntegration ? ['src/main/java/com/app/inference/Client.java'] : [])]
           : (isNode
             ? [
-                'src/db/store.js',
-                'src/db/schema.sql',
-                ...(profile.needsAsyncQueue || profile.needsWebhookSignatures || profile.aiIntegration ? ['src/queue.js'] : []),
+                ...(needsDatabase ? ['src/db/store.js', 'src/db/schema.sql'] : []),
+                ...(profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['src/queue.js'] : []),
                 ...(profile.aiIntegration ? ['src/inference.js'] : [])
               ]
             : [
-                'app/core/database.py',
-                'app/models/entities.py',
+                ...(needsDatabase ? ['app/core/database.py', 'app/models/entities.py'] : []),
+                ...(profile.needsAsyncQueue || profile.needsWebhookSignatures ? ['app/core/queue.py'] : []),
                 ...(profile.aiIntegration ? ['app/core/inference.py'] : [])
               ]));
       tasks.push({
         task_id: 'TASK-002',
         stage: '04',
-        title: 'Database Schema, Migrations & Tenant Context',
-        description: 'Implement relational schema, tenant isolation boundaries, and persistence store.',
+        title: needsDatabase ? 'Database Schema, Migrations & Tenant Context' : 'Required Stateless Supporting Services',
+        description: needsDatabase ? 'Implement relational schema, tenant isolation boundaries, and persistence store.' : 'Implement only requested supporting capabilities without adding persistent storage.',
         assigned_agent: 'senior_builder',
         dependencies: ['TASK-001'],
         target_files: dbFiles,
         required_inputs: ['02_tech_decision_record.md'],
         expected_artifacts: [dbFiles[0]],
-        skills: ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering']
+        skills: needsDatabase ? ['database-engineering', 'database-migrations', 'multi-tenant-saas-engineering'] : ['api-design-principles']
       });
       lastBackendDep = 'TASK-002';
     }
