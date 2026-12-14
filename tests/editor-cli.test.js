@@ -52,8 +52,9 @@ test('installed editor CLI preserves instructions and completes a resumable obse
   const goal = 'Build an accessible static greeting page without a backend or external integration.';
   fs.writeFileSync(path.join(root, 'problem.md'), goal);
   fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><html lang="en"><title>Greeting</title><main><h1>Hello</h1></main></html>\n');
-  // These executable fixtures exercise observation routing and workflow gates.
-  // They deliberately do not claim to qualify a browser or accessibility tool.
+  // These executable fixtures exercise report parsing and workflow gates. The
+  // functional case runs Node's real test runner; browser/axe/audit JSON below
+  // are explicitly format fixtures, not tool or generated-product qualification.
   fs.writeFileSync(path.join(root, 'check.cjs'), [
     "const fs = require('node:fs'); const assert = require('node:assert/strict');",
     "const kind = process.argv[2];",
@@ -61,7 +62,14 @@ test('installed editor CLI preserves instructions and completes a resumable obse
     "assert.match(fs.readFileSync('index.html', 'utf8'), /<h1>Hello<\\/h1>/);",
     "if (fs.existsSync('.asef/editor/fail-' + kind)) process.exit(1);",
     "if (kind === 'build') { fs.mkdirSync('dist', {recursive:true}); fs.copyFileSync('index.html', 'dist/index.html'); }",
-    "console.log('Protocol fixture assertions passed: ' + kind);"
+    "const timestamp = new Date().toISOString();",
+    "if (kind === 'browser') console.log(JSON.stringify({ config:{projects:[{id:'chromium',name:'chromium'}]}, errors:[], stats:{startTime:timestamp,duration:1,expected:1,skipped:0,unexpected:0,flaky:0}, suites:[{title:'fixture',specs:[{id:'fixture-browser',title:'Protocol only',ok:true,tests:[{projectId:'chromium',expectedStatus:'passed',status:'expected',results:[{status:'passed',retry:0,duration:1,startTime:timestamp,errors:[]}]}]}]}] }));",
+    "if (kind === 'accessibility') console.log(JSON.stringify({testEngine:{name:'axe-core',version:'4.10.3'},url:'http://127.0.0.1/',timestamp,passes:[{id:'document-title',nodes:[{target:['html']}]}],violations:[],incomplete:[],inapplicable:[]}));",
+    "if (kind === 'security') console.log(JSON.stringify({auditReportVersion:2,vulnerabilities:{},metadata:{dependencies:{total:0},vulnerabilities:{info:0,low:0,moderate:0,high:0,critical:0,total:0}}}));"
+  ].join('\n'));
+  fs.writeFileSync(path.join(root, 'behavior.test.cjs'), [
+    "const test=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs');",
+    "test('TEST-001 greeting',()=>{assert.match(fs.readFileSync('index.html','utf8'),/<h1>Hello<\\/h1>/);assert.equal(fs.existsSync('.asef/editor/fail-test'),false);});"
   ].join('\n'));
   const start = json(cli, root, ['editor', 'start', '--problem-file', 'problem.md', '--max-rework-cycles', '1']);
   assert.equal(start.goal, goal);
@@ -91,20 +99,22 @@ test('installed editor CLI preserves instructions and completes a resumable obse
       writeArtifact(name, `# Protocol fixture stage ${stage}\nREQ-001: The static page greets the visitor.\n`);
     }
     if (stage === 3) writeArtifact('tasks.json', { schemaVersion: 1, requirements: ['REQ-001'], tasks: [{
-      id: 'TASK-001', requirementIds: ['REQ-001'], dependsOn: [], files: ['index.html', 'check.cjs'],
-      checks: ['node check.cjs test'], skills: ['frontend-design'], status: 'pending'
+      id: 'TASK-001', requirementIds: ['REQ-001'], dependsOn: [], files: ['index.html', 'check.cjs', 'behavior.test.cjs'],
+      checks: ['node --test --test-reporter=tap behavior.test.cjs'], skills: ['frontend-design'], status: 'pending'
     }] });
     assert.equal(checkpoint(stage).currentStage, stage + 1);
   }
   assert.equal(context().nextTask.id, 'TASK-001');
   writeArtifact('04_patch_contract.md', '# Implemented static fixture\nThe test verifies the workflow, not a model-generated product.\n');
   assert.equal(checkpoint(4, { tasks: [{ id: 'TASK-001', status: 'completed', summary: 'Created the fixture site and check command.' }] }).currentStage, 5);
+  const formats = { build: 'build-files', test: 'node-test-tap', browser: 'playwright-json', accessibility: 'axe-json', security: 'npm-audit-json' };
   const check = (kind, expectedCode = 0) => json(cli, root, ['editor', 'check', '--kind', kind,
-    '--host-observation', '--', 'node', 'check.cjs', kind], expectedCode);
+    '--host-observation', '--report-format', formats[kind], '--report', kind === 'build' ? 'dist' : 'stdout', '--', 'node',
+    ...(kind === 'test' ? ['--test', '--test-reporter=tap', 'behavior.test.cjs'] : ['check.cjs', kind])], expectedCode);
   const observations = { build: check('build'), test: check('test') };
   writeArtifact('05_verification_report.md', '# Protocol fixture observations\nBrowser-category records below exercise routing only.\n');
-  const mapChecks = () => ({ schemaVersion: 1,
-    requirements: [{ id: 'REQ-001', observationIds: [observations.test.id] }],
+  const mapChecks = () => ({ schemaVersion: 2,
+    requirements: [{ id: 'REQ-001', cases: [{ observationId: observations.test.id, caseId: observations.test.report.summary.cases[0].id }] }],
     checks: Object.entries(observations).map(([kind, record]) => ({ kind, observationIds: [record.id] }))
   });
   writeArtifact('verification.json', mapChecks());

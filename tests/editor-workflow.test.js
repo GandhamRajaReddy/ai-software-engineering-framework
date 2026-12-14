@@ -51,13 +51,15 @@ function fixture(t) {
     return checkpoint(4, { tasks: plan.tasks.map(task => ({ id: task.id, status: 'completed', summary: 'Implemented the specified task.' })) });
   };
   const observe = () => {
+    const started = Date.now() - 100;
     for (const kind of ['build', 'test', 'browser', 'accessibility', 'security']) records.push({
-      schemaVersion: 1, id: `OBS-${crypto.randomUUID()}`, kind, argv: ['node', '--test'], exitCode: 0,
-      passed: true, sourceHash: observations.computeEditorSourceHash(projectDir), startedAt: new Date().toISOString(),
-      finishedAt: new Date().toISOString(), authority: 'editor-host-observation', productionQualified: false
+      schemaVersion: 1, id: `OBS-${crypto.randomUUID()}`, sequence: records.length + 1, kind, argv: ['node', '--test'], exitCode: 0,
+      passed: true, sourceHash: observations.computeEditorSourceHash(projectDir), startedAt: new Date(started + records.length * 10).toISOString(),
+      finishedAt: new Date(started + records.length * 10 + 1).toISOString(), authority: 'editor-host-observation', productionQualified: false,
+      report: { summary: { passed: true, kind, cases: plan.requirements.map(id => ({ id: `case:${id}`, title: id, status: 'passed' })) } }
     });
-    write('verification.json', { schemaVersion: 1,
-      requirements: plan.requirements.map(id => ({ id, observationIds: [records.find(r => r.kind === 'test').id] })),
+    write('verification.json', { schemaVersion: 2,
+      requirements: plan.requirements.map(id => ({ id, cases: [{ observationId: records.find(r => r.kind === 'test').id, caseId: `case:${id}` }] })),
       checks: records.map(r => ({ kind: r.kind, observationIds: [r.id] })) });
     write('05_verification_report.md', '# Verification\nCommands were observed by the editor recorder.\n');
   };
@@ -206,9 +208,9 @@ test('changed upstream artifacts invalidate downstream completion and bounded re
 test('verification cannot accept fabricated IDs, missing checks or stale successful records', t => {
   const f = fixture(t); f.advance(4); f.completeTasks(); f.observe();
   const record = JSON.parse(fs.readFileSync(path.join(f.artifactDir, 'verification.json')));
-  record.requirements[0].observationIds = ['OBS-invented']; f.write('verification.json', record);
+  record.requirements[0].cases[0].observationId = 'OBS-invented'; f.write('verification.json', record);
   assert.throws(() => f.checkpoint(5), /observation|evidence/i);
-  record.requirements[0].observationIds = [f.records[1].id]; record.checks.pop(); f.write('verification.json', record);
+  record.requirements[0].cases[0].observationId = f.records[1].id; record.checks.pop(); f.write('verification.json', record);
   assert.throws(() => f.checkpoint(5), /security|check/i);
   record.checks.push({ kind: 'security', observationIds: [f.records[4].id] }); f.write('verification.json', record);
   f.records[0].passed = false; f.records[0].stale = true;
@@ -228,6 +230,41 @@ test('a complete editor journey retains observed checks without granting product
   assert.equal(fs.existsSync(path.join(f.projectDir, '.asef', 'evidence-registry.json')), false);
   fs.writeFileSync(path.join(f.projectDir, 'site', 'menu.js'), 'export const open = false;');
   assert.equal(f.api.getEditorStatus(f.projectDir).status, 'REWORK_REQUIRED');
+});
+
+test('exit-only observations and invented passing cases cannot satisfy editor verification v2', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe();
+  const mapping = JSON.parse(fs.readFileSync(path.join(f.artifactDir, 'verification.json')));
+  mapping.schemaVersion = 1; f.write('verification.json', mapping);
+  assert.throws(() => f.checkpoint(5), /schemaVersion 2|exit.only/i);
+  mapping.schemaVersion = 2;
+  mapping.requirements[0].cases[0].caseId = 'case:invented'; f.write('verification.json', mapping);
+  assert.throws(() => f.checkpoint(5), /actually executed/i);
+  mapping.requirements[0].cases[0].caseId = 'case:REQ-001'; f.write('verification.json', mapping);
+  delete f.records.find(record => record.kind === 'browser').report;
+  assert.throws(() => f.checkpoint(5), /parsed tool report|exit code/i);
+});
+
+test('rebuilding outputs requires new acceptance after every build attempt, including exit-only commands', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe();
+  const mapping = JSON.parse(fs.readFileSync(path.join(f.artifactDir, 'verification.json')));
+  const build = f.records[0];
+  const newer = { ...build, id: `OBS-${crypto.randomUUID()}`, sequence: 6,
+    startedAt: new Date().toISOString(), finishedAt: new Date(Date.now() + 1).toISOString() };
+  f.records.push(newer);
+  assert.throws(() => f.checkpoint(5), /latest build/i);
+  mapping.checks[0].observationIds = [newer.id]; f.write('verification.json', mapping);
+  assert.throws(() => f.checkpoint(5), /after.*build|rebuild/i);
+  // Earlier source-current acceptance cannot authorize a later ordinary build.
+  delete newer.report;
+  mapping.checks[0].observationIds = [build.id]; f.write('verification.json', mapping);
+  assert.throws(() => f.checkpoint(5), /latest build/i);
+});
+
+test('a check started during a build cannot satisfy acceptance even when its sequence is later', t => {
+  const f = fixture(t); f.advance(4); f.completeTasks(); f.observe();
+  f.records[1].startedAt = f.records[0].startedAt;
+  assert.throws(() => f.checkpoint(5), /overlapping|after.*build/i);
 });
 
 test('removed observations and new failing commands invalidate already accepted editor verification', t => {

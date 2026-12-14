@@ -1,4 +1,55 @@
-# Native editor website orchestration qualification
+# Unified editor workflow and structured product verification
+
+Date: 14 December 2026. Base: `220e99edfc71ab50340685911021205623984326` (PR #9). This increment keeps native editor execution and the standalone controlled release profile separate. It strengthens the user's existing workflow: attach `AI_ENTRYPOINT.md`, supply the problem, and let the current coding agent use ASEF's skills, task state and checks.
+
+## Changes and review decisions
+
+- **One editor workflow:** Copilot now gets a preservation-safe `.github/copilot-instructions.md` bridge alongside Codex, Claude Code and Antigravity. All bridges refer to the same entry point; no competing model execution backend or mandatory provider key was added.
+- **Unambiguous public commands:** template-based `pipeline start/advance/rollback` and related mutations are retired before any state writes. Genuine standalone operations use `controller status/resume/pause/approve/reconcile-usage`; old aliases remain only for those real controls. Status does not initialize or reset missing/malformed state. `ACTIVE_PIPELINE.md` is a static state-location guide, not a stale run claim.
+- **Structured tool results:** schema-v2 verification maps every requirement to executed functional/browser case IDs. Node TAP, Playwright, axe-core, npm audit and build-file adapters validate complete nonempty results, identities and freshness. Exit-only, malformed, skipped, flaky, failed, stale or modified results cannot qualify the gate. These reports remain ordinary host evidence; a self-authored test/report does not establish independent semantic truth.
+- **Build/acceptance consistency:** independent review reproduced a rebuilt output being combined with its earlier tests. The final gate requires the latest build and acceptance that starts after it, including ordinary build attempts. Subsequent output mutations invalidate delivery. Private configuration in build output, linked paths, unbounded directory/report traversal and malformed axe nodes now have explicit rejection coverage.
+- **Bounded context packets:** an optional byte budget preserves the full objective and mandatory task/design/requirement references, deduplicates identical content, and omits optional references explicitly. It does not control native-editor token usage or billing.
+- **Repository security and maintenance:** full-SHA Actions pins, weekly dependency proposals, shared runtime/security scan across 12 roots, contribution/security/ownership guidance and a release procedure. Three scanner-definition self-matches have exact reviewed file/line/rule/digest exceptions; changed or extra matches fail the gate. Scanner rules were not weakened.
+- **Concrete product specimen:** a predeclared eight-requirement workshop website has real Node, Playwright and axe tests, a four-file public build and an allowlisted HTTP runtime. A new required CI job packs/installs ASEF and drives the public editor lifecycle against that specimen, including post-build mutation, invalidated delivery, bounded reopen and re-verification. This replay does not generate another product or establish a vendor-editor reliability rate.
+
+## Fresh local results
+
+| Check | Observed outcome |
+| --- | --- |
+| Full framework `npm test` after the Windows freshness correction | **433 passed, 0 failed, 0 skipped**, Node 24/Linux; 22.6 seconds. |
+| Clean `npm run test:package` | Passed pack, install, initialization, copied editor runtime and repeat initialization. |
+| Context budget regressions | **6/6 passed**, including exact UTF-8 byte accounting, mandatory-input overflow and changed/linked references. |
+| Shared scanner regressions | **8/8 passed**, including stale/broadened exceptions and executable malicious additions. |
+| Workshop build | Passed; four public output files. |
+| Workshop functional/HTTP/security tests | **9 passed, 0 failed, 0 skipped**. |
+| Workshop dependency audit | Zero reported advisories in the observed report. |
+| Installed local editor journey | Actual build and nine Node cases passed; browser prerequisite blocked further qualification. |
+
+The local `/usr/bin/chromium` wrapper targets a missing executable. The supported pinned-browser download returned HTTP 403 from the environment's network restriction. Browser and axe work were retained as blocked, not passed; no alternate proxy or download bypass was used. The required GitHub CI job supplies the real browser/accessibility and complete installed-journey evidence before merge. Docker is also unavailable locally and remains a required remote qualification.
+
+The full local framework run and package smoke include all final runtime/parser changes. The retained results in GitHub Actions qualify the exact published revision; earlier green runs cannot qualify later code. The new native-editor job is included in `Required Production Qualification`, alongside Windows, Docker, PostgreSQL and reference-application checks.
+
+## First published specimen result
+
+On PR #10 revision `1326504`, [the actual installed website job](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/runs/49341438392/job/151837520545) passed: four build files, nine Node cases, sixteen Playwright cases, 144 axe rule results across four states, and the dependency audit. All eight predeclared requirements have executed case mappings. Deliberate build-output mutation invalidated delivery; rebuilding and rerunning all five categories restored `DELIVERY_RECORDED` with one consumed rework cycle and the original goal retained. The complete reports and desktop/mobile screenshots were inspected. See the [versioned specimen record](benchmarks/editor-campaign/workshops-report.md) for exact package, source and artifact digests.
+
+Linux passed 431/431 on that revision. Windows recorded 403 passing tests, one failure and 19 explicit platform skips: its installed CLI journey copied a valid new build file while preserving the source's old modification time, which the freshness check incorrectly rejected. The corrected build check observes individual new/changed output identities and changed fresh metadata. It still rejects no-op builds and now also rejects removal-only changes with unchanged surviving output. Both targeted regressions failed before the correction; the focused report/observation/workflow/installed CLI suite passed 56/56 afterward. Report-file freshness, exact output manifests and the requirement to rerun acceptance after the latest build remain intact. Fresh full CI is required for the corrected revision; the earlier successful website subset alone did not authorize merging.
+
+Each installed replay now preserves its own trial directory, including failed attempts; rerunning cannot overwrite earlier evidence. A repeated local replay confirmed that the original blocked summary was retained separately from the new trial's blocked browser result.
+
+## Scope and outstanding proof
+
+This is a controlled engineering workflow with a JavaScript report-adapter boundary. Other test/security ecosystems require actual adapters. The workshop was authored in a ChatGPT coding-tool session and reviewed as ordinary development work. Named Codex, Claude Code, Antigravity and Copilot product-generation trials remain unperformed. No paid model API, externally managed deployment, real booking system, database profile, package-registry release or universal bug-free guarantee is claimed.
+
+PR #7 and PR #8 were re-reviewed: their remaining useful MCP concepts are future adapter criteria, not prerequisites for native editor use. Their competing transports are superseded by the chosen direction; branches/diffs preserve the work. See [native-editor qualification](lifecycle/EDITOR_QUALIFICATION.md), [editor workflow](lifecycle/EDITOR_WORKFLOW.md), [CLI migration](lifecycle/CLI_MIGRATION.md), and [specimen's local record](benchmarks/editor-campaign/workshops-report.md).
+
+---
+
+# Historical qualification records
+
+The entries below record prior revisions and their original verification conditions. They are not current run state or guarantees about products generated later.
+
+## Native editor website orchestration qualification
 
 Date: 13 December 2026. Base: `902f5ebce49c4563239c56e5f7149279e8c5ea63` (merged PR #6). This increment connects the user's existing Codex, Claude Code, or Antigravity coding session to ASEF's lifecycle and skill registry. It does not invoke a second model provider or expand the standalone production release profile.
 

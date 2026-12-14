@@ -6,10 +6,12 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
   asef init <projectDir> --editor
   asef editor start --dir <projectDir> --problem "..."
     [--problem-file <text-file> instead of --problem] [--max-rework-cycles 3]
-  asef editor context --dir <projectDir> [--skills name,another-name]
+  asef editor context --dir <projectDir> [--skills name,another-name] [--budget-bytes 24000]
   asef editor status --dir <projectDir>
   asef editor check --dir <projectDir> --kind build|test|browser|accessibility|security
-    --host-observation [--timeout-ms 120000] -- <executable> <arguments...>
+    --host-observation [--timeout-ms 120000]
+    [--report-format node-test-tap|playwright-json|axe-json|npm-audit-json|build-files]
+    [--report stdout|<relative-report-file-or-build-directory>] -- <executable> <arguments...>
   asef editor checkpoint --dir <projectDir> --record <json-file>
   asef editor reopen --dir <projectDir> --stage <0-7> --reason "..."
 
@@ -46,9 +48,9 @@ async function handleEditor(args = []) {
   const command = args[0];
   const schemas = {
     start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles'],
-    context: ['--dir', '--skills'], status: ['--dir'],
+    context: ['--dir', '--skills', '--budget-bytes'], status: ['--dir'],
     checkpoint: ['--dir', '--record'], reopen: ['--dir', '--stage', '--reason'],
-    check: ['--dir', '--kind', '--timeout-ms']
+    check: ['--dir', '--kind', '--timeout-ms', '--report-format', '--report']
   };
   if (!schemas[command]) throw new Error(`Unknown editor command: ${command}. Run asef editor --help.`);
   const delimiter = args.indexOf('--');
@@ -67,6 +69,7 @@ async function handleEditor(args = []) {
       result = await observeEditorCommand(projectDir, {
         kind: flags['--kind'], hostObservation: flags['--host-observation'] === true,
         argv: args.slice(delimiter + 1), timeoutMs: flags['--timeout-ms'] === undefined ? undefined : Number(flags['--timeout-ms']),
+        reportFormat: flags['--report-format'], report: flags['--report'],
         abortSignal: abortController.signal
       });
     } finally { process.removeListener('SIGINT', abort); process.removeListener('SIGTERM', abort); }
@@ -81,7 +84,8 @@ async function handleEditor(args = []) {
     } else if (command === 'context') {
       const additionalSkills = flags['--skills'] === undefined ? [] : flags['--skills'].split(',').map(value => value.trim());
       if (additionalSkills.some(value => !value)) throw new Error('--skills requires comma-separated non-empty skill IDs.');
-      result = workflow.getEditorContext(projectDir, { additionalSkills });
+      result = flags['--budget-bytes'] === undefined ? workflow.getEditorContext(projectDir, { additionalSkills })
+        : require('./context-packet').getEditorContextPacket(projectDir, { additionalSkills, budgetBytes: Number(flags['--budget-bytes']) });
     } else if (command === 'status') result = workflow.getEditorStatus(projectDir);
     else if (command === 'checkpoint') result = workflow.checkpointEditorWorkflow(projectDir, JSON.parse(readInput(flags['--record'], 'Checkpoint')));
     else {

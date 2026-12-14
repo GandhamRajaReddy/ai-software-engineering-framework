@@ -169,3 +169,141 @@ test('managed observation destinations reject symlink and hardlink substitution'
   assert.throws(() => readEditorObservations(dir), /link|regular|private|observation/i);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'sentinel');
 });
+
+test('a real Node test execution produces retained case IDs while a zero-test command cannot qualify', async t => {
+  const dir = project(t);
+  fs.writeFileSync(path.join(dir, 'behavior.test.cjs'), "const test = require('node:test'); const assert = require('node:assert/strict');\ntest('TEST-001 exported behavior', () => assert.equal(require('./app'),42));\n");
+  const valid = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    reportFormat: 'node-test-tap', report: 'stdout', argv: ['node', '--test', '--test-reporter=tap', 'behavior.test.cjs'] });
+  assert.equal(valid.passed, true, valid.reportError);
+  assert.equal(valid.report.summary.cases[0].id, 'node:TEST-001 exported behavior');
+  assert.equal(readEditorObservations(dir).find(record => record.id === valid.id).passed, true);
+  const noop = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    reportFormat: 'node-test-tap', report: 'stdout', argv: ['node', '-e', 'process.exit(0)'] });
+  assert.equal(noop.exitCode, 0);
+  assert.equal(noop.passed, false);
+  assert.match(noop.reportError, /report|TAP/i);
+  fs.writeFileSync(path.join(dir, valid.report.path), 'modified');
+  assert.throws(() => readEditorObservations(dir), /report.*digest|modified/i);
+});
+
+test('real nested Node test suites preserve unique hierarchical execution IDs', async t => {
+  const dir = project(t);
+  fs.writeFileSync(path.join(dir, 'nested.test.cjs'), "const {describe,it}=require('node:test'); const assert=require('node:assert/strict'); describe('Suite A',()=>{it('TEST-001 value',()=>assert.equal(42,42));});\n");
+  const record = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    reportFormat: 'node-test-tap', report: 'stdout', argv: ['node', '--test', '--test-reporter=tap', 'nested.test.cjs'] });
+  assert.equal(record.passed, true, record.reportError);
+  assert.deepEqual(record.report.summary.cases.map(item => item.id), ['node:Suite A > TEST-001 value']);
+});
+
+test('fresh tool reports are required and report category, unsafe paths and links fail closed', async t => {
+  const dir = project(t);
+  fs.mkdirSync(path.join(dir, 'test-results'));
+  const raw = JSON.stringify({ auditReportVersion: 2, vulnerabilities: {}, metadata: {
+    vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 }, dependencies: { total: 0 }
+  } });
+  const filename = path.join(dir, 'test-results', 'audit.json'); fs.writeFileSync(filename, raw);
+  const stale = await observeEditorCommand(dir, { kind: 'security', hostObservation: true,
+    reportFormat: 'npm-audit-json', report: 'test-results/audit.json', argv: ['node', '-e', 'process.exit(0)'] });
+  assert.equal(stale.passed, false);
+  assert.match(stale.reportError, /fresh/i);
+  await assert.rejects(observeEditorCommand(dir, { kind: 'browser', hostObservation: true,
+    reportFormat: 'node-test-tap', report: 'stdout', argv: ['node', '-e', 'process.exit(0)'] }), /category/);
+  await assert.rejects(observeEditorCommand(dir, { kind: 'security', hostObservation: true,
+    reportFormat: 'npm-audit-json', report: '../outside.json', argv: ['node', '-e', 'process.exit(0)'] }), /reports|path/i);
+  fs.linkSync(filename, path.join(dir, 'test-results', 'linked.json'));
+  await assert.rejects(observeEditorCommand(dir, { kind: 'security', hostObservation: true,
+    reportFormat: 'npm-audit-json', report: 'test-results/linked.json', argv: ['node', '-e', 'process.exit(0)'] }), /unlinked|regular|link/i);
+});
+
+test('build report binds actual newly produced outputs and later output changes invalidate it', async t => {
+  const dir = project(t);
+  const options = { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist',
+    argv: ['node', '-e', "const fs=require('node:fs'); fs.mkdirSync('dist',{recursive:true}); fs.writeFileSync('dist/index.html','<h1>Hello</h1>');"] };
+  const built = await observeEditorCommand(dir, options);
+  assert.equal(built.passed, true, built.reportError);
+  assert.equal(built.report.summary.cases[0].id, 'build:dist/index.html');
+  assert.equal(readEditorObservations(dir)[0].passed, true);
+  const noop = await observeEditorCommand(dir, { ...options, argv: ['node', '-e', 'process.exit(0)'] });
+  assert.equal(noop.passed, false);
+  assert.match(noop.reportError, /fresh output/i);
+  fs.writeFileSync(path.join(dir, 'dist/index.html'), '<h1>unverified output</h1>');
+  const changed = readEditorObservations(dir).find(record => record.id === built.id);
+  assert.equal(changed.passed, false);
+  assert.equal(changed.reportStale, true);
+});
+
+test('copied build outputs with preserved timestamps qualify only when the command produces an output', async t => {
+  const dir = project(t);
+  const source = path.join(dir, 'index.html');
+  const oldTime = new Date('2000-01-01T00:00:00Z');
+  fs.writeFileSync(source, '<h1>Copied build</h1>');
+  fs.utimesSync(source, oldTime, oldTime);
+  const options = { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist' };
+  const copied = await observeEditorCommand(dir, { ...options, argv: ['node', '-e',
+    "const fs=require('node:fs'); const source=fs.statSync('index.html'); fs.mkdirSync('dist'); " +
+    "fs.copyFileSync('index.html','dist/index.html'); fs.utimesSync('dist/index.html',source.atime,source.mtime);"
+  ] });
+  assert.equal(copied.exitCode, 0);
+  assert.equal(fs.statSync(path.join(dir, 'dist/index.html')).mtimeMs, oldTime.getTime());
+  assert.equal(copied.passed, true, copied.reportError);
+  assert.equal(readEditorObservations(dir).find(record => record.id === copied.id).passed, true);
+  const unchanged = await observeEditorCommand(dir, { ...options, argv: ['node', '-e', 'process.exit(0)'] });
+  assert.equal(unchanged.passed, false);
+  assert.match(unchanged.reportError, /fresh output/i);
+});
+
+test('deleting one preexisting output cannot qualify an unchanged remaining build', async t => {
+  const dir = project(t);
+  fs.mkdirSync(path.join(dir, 'dist'));
+  fs.writeFileSync(path.join(dir, 'dist/index.html'), '<h1>Unchanged</h1>');
+  fs.writeFileSync(path.join(dir, 'dist/obsolete.js'), 'obsolete');
+  const deleted = await observeEditorCommand(dir, { kind: 'build', hostObservation: true,
+    reportFormat: 'build-files', report: 'dist', argv: ['node', '-e', "require('node:fs').unlinkSync('dist/obsolete.js');"] });
+  assert.equal(deleted.exitCode, 0);
+  assert.equal(deleted.passed, false);
+  assert.match(deleted.reportError, /fresh output/i);
+});
+
+test('a freshly copied old axe report and credential-bearing report cannot qualify', async t => {
+  const dir = project(t);
+  const value = { testEngine: { name: 'axe-core', version: '4.10.3' }, url: 'http://127.0.0.1/',
+    timestamp: '2000-01-01T00:00:00Z', passes: [{ id: 'document-title', nodes: [{ target: ['html'] }] }],
+    violations: [], incomplete: [], inapplicable: [] };
+  fs.writeFileSync(path.join(dir, 'report.cjs'), `console.log(JSON.stringify(${JSON.stringify(value)}));\n`);
+  const result = await observeEditorCommand(dir, { kind: 'accessibility', hostObservation: true,
+    reportFormat: 'axe-json', report: 'stdout', argv: ['node', 'report.cjs'] });
+  assert.equal(result.passed, false);
+  assert.match(result.reportError, /timestamp.*outside/i);
+  // A synthetic credential is emitted by the child, not exposed in argument history.
+  fs.writeFileSync(path.join(dir, 'report.cjs'), "console.log('TAP version 13\\n# Subtest: secret\\nok 1 - secret\\n  ---\\n  type: test\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 1\\n# Authorization: Bearer SYNTHETIC_TEST_SECRET');\n");
+  const secret = await observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    reportFormat: 'node-test-tap', report: 'stdout', argv: ['node', 'report.cjs'] });
+  assert.equal(secret.passed, false);
+  assert.match(secret.reportError, /sensitive/i);
+  assert.equal(secret.report, null);
+  assert.equal(fs.readFileSync(path.join(dir, secret.stdoutPath), 'utf8').includes('SYNTHETIC_TEST_SECRET'), false);
+});
+
+test('additional files in an observed build invalidate its exact output manifest', async t => {
+  const dir = project(t);
+  const built = await observeEditorCommand(dir, { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist',
+    argv: ['node', '-e', "const fs=require('node:fs');fs.mkdirSync('dist');fs.writeFileSync('dist/index.html','Hello');"] });
+  assert.equal(built.passed, true, built.reportError);
+  fs.writeFileSync(path.join(dir, 'dist/extra.js'), 'unverified');
+  assert.equal(readEditorObservations(dir)[0].reportStale, true);
+});
+
+test('build output traversal bounds empty-directory nesting and rejects private config files', async t => {
+  const dir = project(t);
+  fs.mkdirSync(path.join(dir, 'dist'));
+  let directory = path.join(dir, 'dist');
+  for (let index = 0; index < 34; index++) { directory = path.join(directory, 'd'); fs.mkdirSync(directory); }
+  await assert.rejects(observeEditorCommand(dir, { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist',
+    argv: ['node', '-e', 'process.exit(0)'] }), /depth.*bound/i);
+  fs.rmSync(path.join(dir, 'dist'), { recursive: true });
+  const privateOutput = await observeEditorCommand(dir, { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist',
+    argv: ['node', '-e', "const fs=require('node:fs');fs.mkdirSync('dist');fs.writeFileSync('dist/.npmrc','registry=https://example.invalid');"] });
+  assert.equal(privateOutput.passed, false);
+  assert.match(privateOutput.reportError, /private|credential/i);
+});

@@ -2,7 +2,7 @@
 
 ## What this workflow does
 
-Open the product workspace in Codex, Claude Code, or Antigravity and give its coding agent `AI_ENTRYPOINT.md` plus your problem statement. The native agent plans and builds the website using ASEF's existing skills and lifecycle. ASEF's local editor CLI tracks the stages, task dependencies, handoffs, selected skills, and actual command observations.
+Open the product workspace in Codex, Claude Code, Antigravity, or GitHub Copilot and give its coding agent `AI_ENTRYPOINT.md` plus your problem statement. The native agent plans and builds the website using ASEF's existing skills and lifecycle. ASEF's local editor CLI tracks the stages, task dependencies, handoffs, selected skills, and actual command observations.
 
 This mode uses the model session you already opened. ASEF does not call a second model provider or request an additional model API key. The editor's account usage, permissions, terminal, and browser capabilities remain those of that editor. Hosting credentials and application integrations are separate prerequisites when your product needs them.
 
@@ -51,7 +51,17 @@ node .asef/framework/bin/asef.js editor status --dir .
 node .asef/framework/bin/asef.js editor context --dir .
 ```
 
-Read the current artifacts, task state, observations, blockers, and actual Git diff before continuing. Do not restart the workflow to erase failures or replace its rework allowance. Do not use `pipeline resume` for editor state.
+Read the current artifacts, task state, observations, blockers, and actual Git diff before continuing. Do not restart the workflow to erase failures or replace its rework allowance. Do not use `controller resume` for editor state. Legacy template-stage `pipeline start/advance/rollback` operations are retired; see [CLI migration](CLI_MIGRATION.md).
+
+### Compact context without losing the objective
+
+```bash
+node .asef/framework/bin/asef.js editor context --dir . --budget-bytes 24000
+```
+
+This emits a bounded JSON context packet containing the original objective, current task, requirements reference, relevant source-file identities, selected mandatory guidance, and next action. Identical reference content is deduplicated and optional references can be omitted explicitly. If mandatory metadata and the complete objective do not fit, the command fails and reports the required size. Increase the budget; do not truncate requirements to force a fit.
+
+References are not summaries of file contents. Read the complete requirement/acceptance document and necessary selected guidance before acting. A prior read can be reused only while its SHA-256 remains unchanged. The reported byte count covers the emitted packet, not subsequent file reads, the editor's model context, actual token usage, or vendor billing. No measured token-saving claim is made.
 
 ## 4. Select skills and complete the lifecycle
 
@@ -145,43 +155,68 @@ Use only observation IDs returned by actual checks. A partial task checkpoint re
 
 ## 5. Execute and record checks
 
-The agent first inspects the product manifest and creates meaningful tests and scripts appropriate to its stack. The following examples assume those scripts exist and perform the named checks:
+The agent inspects the product manifest and creates meaningful tests appropriate to the product before final verification. The recorded website gate now requires supported machine-readable tool reports, as well as command success and source freshness. The initial adapters qualify the Node/JavaScript website toolchain below; other stacks need adapters for their real report formats. Do not substitute a fabricated JSON file or a no-op command for an unsupported tool.
+
+| Kind | Report adapter | What ASEF validates |
+| --- | --- | --- |
+| Build | `build-files` | A nonempty freshly produced output tree; retained file paths, byte sizes, and SHA-256 identities; private development files and links rejected. |
+| Test | `node-test-tap` or `playwright-json` | Actual reported case IDs, complete counts, successful outcomes, no skipped/failed/flaky cases. |
+| Browser | `playwright-json` | Complete Playwright execution results and outcome counts; inspect test code to establish browser interactions and user-journey coverage. |
+| Accessibility | `axe-json` | Actual rendered-page axe-core results with executed DOM nodes; violations and incomplete results block. Manual accessibility review remains separate. |
+| Security | `npm-audit-json` | npm audit v2 dependency findings; all reported vulnerability severities block. Application authorization, input-handling, and runtime security need additional assertions/review. |
+
+Examples assume that the product scripts exist and perform the stated work:
 
 ```bash
-node .asef/framework/bin/asef.js editor check --dir . --kind build --host-observation -- npm run build
-node .asef/framework/bin/asef.js editor check --dir . --kind test --host-observation -- npm test
-node .asef/framework/bin/asef.js editor check --dir . --kind browser --host-observation -- npm run test:e2e
-node .asef/framework/bin/asef.js editor check --dir . --kind accessibility --host-observation -- npm run test:a11y
-node .asef/framework/bin/asef.js editor check --dir . --kind security --host-observation -- npm run test:security
+node .asef/framework/bin/asef.js editor check --dir . --kind build --host-observation --report-format build-files --report dist -- npm run build
+node .asef/framework/bin/asef.js editor check --dir . --kind test --host-observation --report-format node-test-tap --report stdout -- node --test --test-reporter=tap tests/unit.test.js
+node .asef/framework/bin/asef.js editor check --dir . --kind browser --host-observation --report-format playwright-json --report test-results/browser.json -- npm run test:browser
+node .asef/framework/bin/asef.js editor check --dir . --kind accessibility --host-observation --report-format axe-json --report test-results/accessibility.json -- npm run test:a11y
+node .asef/framework/bin/asef.js editor check --dir . --kind security --host-observation --report-format npm-audit-json --report stdout -- npm audit --json
 ```
 
-Each check receives an allowed executable and arguments after `--`, with shell execution disabled; do not combine shell pipelines or multiple commands into one string. A bounded `--timeout-ms` can be supplied when appropriate. Use the editor's permitted credential mechanism, not command arguments: common secret flags, authorization values, and credential-bearing URLs are rejected before dispatch. Timeout cleanup has a bounded grace period; uncertain cleanup or incomplete output cannot produce a passing observation. Inspect the output and actual scope of the check, including failed/skipped assertions and missing dependencies.
+Configure Playwright's JSON reporter to write the full report, not only failures. Write actual `axe.run` results to the accessibility report. Report files must be under `test-results/`, `playwright-report/`, `coverage/`, or `.asef/editor/reports/`. Use `stdout` only when the command prints a complete unprefixed report. Supported build roots are `dist`, `build`, `out`, `.next`, `.nuxt`, `.output`, and `.svelte-kit`. Inputs and retained summaries have explicit size/case limits; an oversized or unsupported report blocks rather than being silently truncated.
 
-`--host-observation` explicitly acknowledges that the command runs on the current host through the editor's permitted environment. These records are neither a Docker-isolation claim nor independent acceptance authority. A sanitized child-process environment does not restrict filesystem access: host commands can still read files such as project `.env` files. Run trusted development commands under the editor's existing permissions. A label such as `browser` records the intended check category; naming a no-op command that way does not make it a browser test. The agent and reviewer must inspect what the command actually exercises.
+Each check uses an allowed executable and argument array after `--`, with shell execution disabled. Do not combine pipelines or multiple commands into a shell string. A bounded `--timeout-ms` is available. Use the editor's permitted credential mechanism, not command arguments: common secret flags, authorization values, and credential-bearing URLs are rejected before dispatch. Secret-bearing structured reports are rejected rather than published as evidence. Timeout cleanup has a bounded grace period; uncertain cleanup or incomplete output cannot pass.
 
-All five kinds are required for the editor website verification stage. Use real browser tests for important user journeys and responsive behavior; include keyboard and accessibility assertions and appropriate security checks. A native browser inspection is useful, but convert its findings into repeatable executable checks for the recorded gate. If browser tooling or another required check cannot run, leave verification blocked and explain the missing prerequisite.
+`--host-observation` acknowledges host execution under the native editor/caller's permissions. It is not Docker isolation or independent acceptance authority. A filtered child-process environment does not restrict filesystem access: commands can still read project files such as `.env`. Run trusted development commands in a workspace separate from standalone controller authority.
 
-Prepare `verification.json` using only fresh passing observation IDs at the current source revision. The source identity excludes dependency/cache directories, generated outputs such as `dist`, `build`, `out`, and `.next`, ASEF state, and `.env` files except `.env.example`; it checks local source freshness and does not attest the deployment artifact. The latest attempt for a check remains authoritative: deleting a failed result cannot revive an older pass. Rerun the actual check to recover a passing observation. Observations expire after 60 minutes. The workflow revalidates them after stage 5, so an expired observation or a later unsuperseded failing/running check blocks delivery even when an older passing ID remains mapped.
+All five categories are mandatory. Missing browser tooling, an unsupported report adapter, an unfinished command, or a failed required check leaves verification blocked. Real browser tests should exercise important routes, interactions, viewport sizes, errors, and keyboard behavior. A native browser inspection is useful, but retain repeatable executable checks for the recorded gate.
 
-Example mapping:
+### Requirement-to-case mapping
+
+Use schema version 2 for `.asef/editor/artifacts/verification.json`. Map each requirement to actual passing `test` or `browser` case IDs returned in `observation.report.summary.cases`. Build-file names, a successful audit, or the presence of a requirement ID in source cannot satisfy functional requirement coverage.
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "requirements": [
-    { "id": "REQ-001", "observationIds": ["OBS-ACTUAL-FUNCTIONAL-RESULT"] }
+    {
+      "id": "REQ-001",
+      "cases": [
+        { "observationId": "OBS-ACTUAL-TEST-RECORD", "caseId": "node:TEST-001 greeting response" }
+      ]
+    }
   ],
   "checks": [
-    { "kind": "build", "observationIds": ["OBS-ACTUAL-BUILD-RESULT"] },
-    { "kind": "test", "observationIds": ["OBS-ACTUAL-TEST-RESULT"] },
-    { "kind": "browser", "observationIds": ["OBS-ACTUAL-BROWSER-RESULT"] },
-    { "kind": "accessibility", "observationIds": ["OBS-ACTUAL-ACCESSIBILITY-RESULT"] },
-    { "kind": "security", "observationIds": ["OBS-ACTUAL-SECURITY-RESULT"] }
+    { "kind": "build", "observationIds": ["OBS-ACTUAL-BUILD-RECORD"] },
+    { "kind": "test", "observationIds": ["OBS-ACTUAL-TEST-RECORD"] },
+    { "kind": "browser", "observationIds": ["OBS-ACTUAL-BROWSER-RECORD"] },
+    { "kind": "accessibility", "observationIds": ["OBS-ACTUAL-AXE-RECORD"] },
+    { "kind": "security", "observationIds": ["OBS-ACTUAL-AUDIT-RECORD"] }
   ]
 }
 ```
 
-These are illustrative placeholders, not existing observations. Map every actual requirement to the checks that exercise it. The editor's mapping records an engineering claim; the standalone production controller has separate independent acceptance authority. A fresh passing command cannot prove that its assertions cover every intended behavior.
+These IDs are placeholders. Copy actual observation/case IDs from executed reports and inspect that their assertions exercise the requirement. A real test-runner report establishes structured recorded outcomes; it does not independently prove the meaning or completeness of the test. The native agent/user can author tests and local reports, so ordinary host evidence remains distinct from the production controller's independent acceptance authority.
+
+### Freshness and migration
+
+Records retain report digests and source identity. Missing or changed retained reports, empty results, inconsistent counts, skipped/flaky/failed cases, reused old timestamped reports, and changed build outputs cannot qualify delivery. A later failed attempt remains authoritative; deleting it cannot revive an older pass. Observations expire after 60 minutes and are rechecked after stage 5. Rerun the actual check to produce fresh evidence.
+
+Source identity excludes dependency/cache directories, generated outputs, ASEF state, and private `.env` files except `.env.example`. The build adapter separately retains output-file identities and rechecks them. Neither is an externally attested deployed artifact.
+
+Exit-only observations and old schema-v1 mappings remain historical development records; they do not satisfy the new gate. Existing pinned workspaces keep their installed version. To adopt this version, preserve the old run, review a fresh installation, rerun real checks with supported reports, and write a v2 mapping. Do not edit the pinned snapshot, silently upgrade its state, or relabel old receipts.
 
 ### Repair and reopen
 
@@ -211,8 +246,9 @@ The initializer uses project instruction bridges rather than assuming a reposito
 
 - **Codex:** the project `AGENTS.md` bridge points to ASEF's entry point. See [official AGENTS.md guidance](https://developers.openai.com/codex/guides/agents-md).
 - **Claude Code:** a `CLAUDE.md` import uses `@AI_ENTRYPOINT.md`. Imported paths resolve from that file. See [official project-memory guidance](https://code.claude.com/docs/en/memory).
+- **GitHub Copilot:** `.github/copilot-instructions.md` is a small Markdown link into the same project entry point, not a separate workflow. Existing instructions are preserved. Support varies by Copilot surface; verify the file appears in the client's references. See [official repository instructions](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/configure-custom-instructions/add-repository-instructions-in-your-ide).
 - **Antigravity:** `GEMINI.md`/`AGENTS.md` are documented project instructions. Its inline include syntax is `@[label](path)`; bare `@filename` is a reference. New native customizations use `.agents/`; `.agent/` is legacy-compatible. `.antigravityrules` is not a documented current discovery mechanism. See [rules](https://antigravity.google/docs/rules/) and [discovery](https://antigravity.google/docs/customization-discovery/).
 
 If automatic loading is unavailable in a specific client/version, explicitly attach the root `AI_ENTRYPOINT.md` and ask the coding agent to read it and follow the editor workflow. Confirm what the client actually loaded; attaching a file does not grant terminal or deployment access.
 
-CLI/bootstrap tests establish the generated files and local workflow behavior. They do not establish that a real Codex, Claude Code, or Antigravity session has completed a website. That requires a retained trial in the actual editor, including its real browser/tool behavior and the generated product's acceptance results.
+CLI/bootstrap tests establish the generated files and local workflow behavior. They do not establish that a real Codex, Claude Code, Antigravity, or GitHub Copilot session has completed a website. That requires a retained trial in the actual editor, including its real browser/tool behavior and the generated product's acceptance results. Use the [native-editor qualification procedure](EDITOR_QUALIFICATION.md); a local coding-tool specimen does not establish a vendor-wide reliability rate.

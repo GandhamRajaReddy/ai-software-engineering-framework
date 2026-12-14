@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Explore six fictional community workshops in art, food, and repair. A tested sample directory with no bookings or payments.">
+  <meta name="theme-color" content="#173d50">
+  <title>Northside workshop club — Learn something together</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#workshops">Skip to workshops</a>
+  <header class="site-header page-width">
+    <a class="brand" href="/" aria-label="Northside workshop club home"><span class="brand-mark" aria-hidden="true">✳</span><span>Northside<br>workshop club</span></a>
+    <nav aria-label="Main navigation"><a href="#workshops">Find a workshop</a><a href="#about">About the club</a></nav>
+  </header>
+  <main>
+    <section class="intro page-width" aria-labelledby="intro-title">
+      <div class="intro-copy"><p class="season">January 2027 at the community hall</p><h1 id="intro-title">Make something.<br>Meet someone.</h1><p class="intro-description">A little time, a shared table, and something new to try. Explore friendly workshops in art, food, and everyday repair.</p><a class="primary-link" href="#workshops">Explore the workshops</a></div>
+      <div class="intro-art" aria-hidden="true"><div class="art-paper art-paper-one"></div><div class="art-paper art-paper-two"></div><div class="art-circle"></div><div class="art-stitch"></div><div class="art-note">Good things<br>happen together.</div></div>
+    </section>
+    <section id="workshops" class="directory page-width" aria-labelledby="directory-title" tabindex="-1">
+      <div class="section-heading"><div><p class="section-note">Try a new skill</p><h2 id="directory-title">Find your next good afternoon</h2></div><p class="sample-note">Six fictional sample events.<br>No bookings or payments.</p></div>
+      <div class="filters">
+        <div class="categories" role="group" aria-label="Filter workshops by category"><button type="button" data-category="All" aria-pressed="true">All workshops</button><button type="button" data-category="Art" aria-pressed="false">Art</button><button type="button" data-category="Food" aria-pressed="false">Food</button><button type="button" data-category="Repair" aria-pressed="false">Repair</button></div>
+        <div class="search-field"><label for="search">Search workshops</label><input id="search" type="search" placeholder="Try bread, printing, or mending" autocomplete="off"></div>
+      </div>
+      <div class="results-line"><p id="results-count" role="status" aria-live="polite" aria-atomic="true"></p><button class="text-button" id="reset" type="button">Reset filters</button></div>
+      <p id="link-message" class="link-message" role="status" hidden></p>
+      <div id="event-grid" class="event-grid"></div>
+      <div id="empty-state" class="empty-state" hidden><h3>No workshops match your search</h3><p>Try a different word or reset the filters to see all six workshops.</p><button id="empty-reset" class="primary-button" type="button">Show all workshops</button></div>
+      <noscript><p>This directory needs JavaScript to filter events and show details. Enable JavaScript to explore the six sample workshops.</p></noscript>
+    </section>
+    <section id="about" class="about page-width" aria-labelledby="about-title"><div class="about-symbol" aria-hidden="true">✳</div><div><h2 id="about-title">Small skills. Shared tables.</h2><p>Northside is a fictional community workshop club. This sample directory demonstrates discovery, filtering, and accessible event details. Dates, places, and workshops are illustrative; nothing here creates a reservation.</p></div></section>
+  </main>
+  <footer class="site-footer page-width"><p>Northside workshop club</p><p>A fictional community directory. Built for a real local test.</p></footer>
+  <dialog id="details" aria-labelledby="detail-title" aria-describedby="detail-summary"><div class="dialog-top"><p id="detail-category" class="category-label"></p><button id="close-details" class="close-button" type="button" autofocus>Close details <span aria-hidden="true">×</span></button></div><h2 id="detail-title"></h2><p id="detail-summary" class="detail-summary"></p><dl id="detail-facts"></dl><p id="detail-description"></p><h3>What to bring</h3><p id="detail-bring"></p><h3>Access and comfort</h3><p id="detail-access"></p><p class="dialog-disclaimer">This is a fictional sample event. Booking is not available.</p><a id="detail-link" href="#">Link to this workshop</a></dialog>
+</body>
+</html>

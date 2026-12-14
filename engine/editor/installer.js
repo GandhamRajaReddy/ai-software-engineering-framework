@@ -12,6 +12,7 @@ const SOURCE_ROOTS = ['package.json', 'package-lock.json', 'AI_ENTRYPOINT.md', '
 const REQUIRED_FILES = ['package.json', 'AI_ENTRYPOINT.md', 'SYSTEM_PROMPT.md', 'bin/asef.js',
   'cli/index.js', 'cli/stages-config.js', 'engine/editor/installer.js', 'engine/registries/skill-registry.js',
   'engine/editor/cli.js', 'engine/editor/workflow.js', 'engine/editor/observations.js',
+  'engine/editor/reports.js', 'engine/editor/context-packet.js',
   'lifecycle/EDITOR_WORKFLOW.md', 'lifecycle/00_PROBLEM_INGESTION.md', 'skills/frontend-design/SKILL.md'];
 const OMIT_DIRS = new Set(['.git', '.asef', 'node_modules', '.venv', '__pycache__', '.cache', '.pytest_cache']);
 const CONTROLLER_AUTHORITY = ['pipeline-state.json', 'events.jsonl', 'execution-budget.jsonl', 'execution-budget.key',
@@ -19,6 +20,7 @@ const CONTROLLER_AUTHORITY = ['pipeline-state.json', 'events.jsonl', 'execution-
   'evidence-registry.json', 'metrics.json'];
 const BEGIN = '<!-- ASEF EDITOR BEGIN v1 -->';
 const END = '<!-- ASEF EDITOR END v1 -->';
+const BRIDGE_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md'];
 const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const digestFiles = files => sha256(JSON.stringify(Object.keys(files).sort().map(name => [name, files[name]])));
 
@@ -52,7 +54,9 @@ function bridge(filename) {
     ? '@AI_ENTRYPOINT.md'
     : filename === 'GEMINI.md'
       ? '@[ASEF project entry point](AI_ENTRYPOINT.md)'
-      : 'Read `AI_ENTRYPOINT.md` for the ASEF editor workflow before starting requested website development.';
+      : filename === '.github/copilot-instructions.md'
+        ? 'Read [AI_ENTRYPOINT.md](../AI_ENTRYPOINT.md) at the project root for the ASEF editor workflow before starting requested website development.'
+        : 'Read `AI_ENTRYPOINT.md` for the ASEF editor workflow before starting requested website development.';
   return `${BEGIN}\n## ASEF website workflow\n\n${instruction}\n\nUse the project root for application files and the pinned framework for guidance.\nPreserve the project instructions above and all native tool/approval restrictions.\nEditor records do not grant production release authority.\n${END}\n`;
 }
 
@@ -192,7 +196,7 @@ function verifyEditorInstallation(targetDir) {
   if (manifest.entrypointDigest !== sha256(ENTRYPOINT) || sha256(fs.readFileSync(entrypoint)) !== manifest.entrypointDigest) {
     throw new Error('The managed project entrypoint was modified; review it instead of overwriting it.');
   }
-  for (const filename of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+  for (const filename of BRIDGE_FILES) {
     const full = path.join(projectDir, filename);
     assertSafePath(full, { missing: false, directory: false });
     const body = fs.readFileSync(full, 'utf8');
@@ -223,7 +227,7 @@ function preflightTarget(projectDir) {
     if (residue) throw new Error(`Interrupted editor installation retained at ${path.join(controlDir, residue)}; inspect it before retrying.`);
   }
   const prior = new Map();
-  for (const filename of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+  for (const filename of BRIDGE_FILES) {
     const full = path.join(projectDir, filename);
     const stat = assertSafePath(full, { directory: false });
     if (stat?.size > 1024 * 1024) throw new Error(`Project instruction file is too large: ${full}`);
@@ -288,12 +292,13 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       }
       for (const [filename, { bytes, mode }] of stagedBridges) {
         const destination = path.join(staging, filename);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
         fs.writeFileSync(destination, bytes, { flag: 'wx', mode });
         fs.chmodSync(destination, mode);
       }
       const manifest = { schemaVersion: 1, frameworkPath: FRAMEWORK_PATH, frameworkVersion: source.frameworkVersion,
         frameworkDigest: source.frameworkDigest, files: source.files, entrypointDigest: sha256(ENTRYPOINT),
-        bridges: Object.fromEntries(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'].map(filename => [filename, sha256(bridge(filename))])) };
+        bridges: Object.fromEntries(BRIDGE_FILES.map(filename => [filename, sha256(bridge(filename))])) };
       fs.writeFileSync(path.join(staging, 'install.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       const checkBridgeDestination = filename => {
         const full = path.join(projectDir, filename);
@@ -311,6 +316,13 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       fs.renameSync(snapshot, destination);
       published = true;
       for (const filename of stagedBridges.keys()) {
+        checkBridgeDestination(filename);
+        // Nested editor instructions use the same no-link boundary as root bridges.
+        // Recheck both the parent and destination around directory creation.
+        const parent = path.dirname(path.join(projectDir, filename));
+        assertSafePath(parent, { directory: true });
+        fs.mkdirSync(parent, { recursive: true });
+        assertSafePath(parent, { missing: false, directory: true });
         checkBridgeDestination(filename);
         fs.renameSync(path.join(staging, filename), path.join(projectDir, filename));
       }

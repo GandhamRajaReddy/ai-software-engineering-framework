@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { scanDirectory } = require('../cli/skillspector-scanner');
+const { scanRuntimeSecurity, printSecurityScan } = require('./runtime-security-scan');
 
 const root = path.resolve(__dirname, '..');
 const directories = ['anti_hallucination', 'benchmarks', 'bin', 'cli', 'engine', 'operations', 'resources', 'scripts'];
@@ -41,14 +41,10 @@ checkDir(path.join(root, '.github', 'rulesets'));
 checkDir(path.join(root, 'tests'));
 checkJsonFile(path.join(root, 'package.json'));
 
-// Run native static security scan across core runtime & skills
-for (const scanDir of ['skills', 'engine', 'benchmarks']) {
-  const report = scanDirectory(path.join(root, scanDir));
-  if (!report.passed) {
-    console.error(`[lint] Security policy failed in ${scanDir}/: ${report.summary.critical} critical, ${report.summary.high} high`);
-    process.exitCode = 1;
-  }
-}
+// CI and lint share one scope and the same narrowly reviewed exception policy.
+const security = scanRuntimeSecurity(root);
+printSecurityScan(security);
+if (!security.passed) process.exitCode = 1;
 
 if (!process.exitCode) {
   console.log(`Lint OK: ${checkedJsFiles} JS files, ${checkedJsonFiles} JSON files, 0 critical/high security findings.`);

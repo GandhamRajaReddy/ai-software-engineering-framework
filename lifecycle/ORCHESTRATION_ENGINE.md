@@ -1,10 +1,12 @@
 # The ASEF Orchestration Engine
 
-> **Control Plane:** `engine/` modular subsystem (`cli/orchestration-engine.js` compatibility facade)  
-> **CLI Interface:** `asef create`, `asef benchmark`, `asef pipeline <command>`  
+> **Control Plane:** `engine/` standalone controller; `engine/editor/` native editor workflow
+>
+> **CLI Interface:** `asef editor <command>`, `asef create`, `asef controller <command>`, `asef benchmark`
+>
 > **Support:** Isolated Node.js generation and verification; `node-http-single-host-v1` production releases; trusted fixture benchmarks
 
-The **Orchestration Engine** is the central nervous system of the AI Software Engineering Framework. It connects the disparate skills, specialist agents, contract templates, and verification gates into a single development lifecycle.
+The orchestration components connect selected skills, specialist instructions, task contracts, and verification into a development lifecycle. Native coding editors follow [EDITOR_WORKFLOW.md](EDITOR_WORKFLOW.md); the standalone controller below has separate execution and release prerequisites. `cli/orchestration-engine.js` is a historical internal module and is no longer invoked by the supported public CLI.
 
 ## Supported autonomous workflow
 
@@ -90,37 +92,27 @@ flowchart TD
 
 ## 3. CLI Workflow Commands
 
-### 1. Start a New Lifecycle Run
-```bash
-node bin/asef.js pipeline start --problem "Build an autonomous AI agent for database monitoring" --stack "fastapi-postgres"
-```
-- Initializes the state machine at Stage 0.
-- Scaffolds starter artifacts.
-- Outputs the targeted prompt handoff for the incoming agent.
+### Native editor workflow
 
-### 2. Advance to the Next Stage
-```bash
-node bin/asef.js pipeline advance
-```
-- Evaluates the exit gates of the current stage.
-- If gate criteria fail, prints actionable remediation tasks and **blocks progression**.
-- If gate criteria pass, transitions to Stage N+1, updates `ACTIVE_PIPELINE.md`, and prints the next agent's instructions.
+From the actual application workspace, install ASEF's pinned editor snapshot,
+then let the native agent use the root `AI_ENTRYPOINT.md`:
 
-### 3. Check Live Pipeline Status
 ```bash
-node bin/asef.js pipeline status
+node /path/to/asef/bin/asef.js init . --editor
+node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md
+node .asef/framework/bin/asef.js editor context --dir .
 ```
-- Prints the active stage, assigned agent persona, and stage breakdown.
-- Auto-generates a living Mermaid diagram in `ACTIVE_PIPELINE.md`.
 
-### 4. Safely Rollback to an Earlier Stage
-```bash
-node bin/asef.js pipeline rollback 2
-```
-- Reverts to Stage 2 (`02_ARCHITECTURE`) if tests fail or assumptions require architectural re-evaluation.
-- Resets downstream stages to `PENDING` to prevent stale contract execution.
+The agent performs the engineering work and uses `editor check`,
+`editor checkpoint`, and `editor reopen` to retain observations and progress.
+Resume with `editor status` and `editor context`. Its artifacts and evidence are
+separate from the standalone controller's authority.
 
-### 5. Isolated Generation and Verification
+The historical `pipeline start`, `advance`, and `rollback` template-stage commands
+are retired. Their document-presence checks did not establish product completion.
+They now return an error without altering old state. See [CLI migration](CLI_MIGRATION.md).
+
+### Isolated generation and verification
 
 Configure a trusted Node Docker image by digest as described in the repository README.
 
@@ -133,19 +125,19 @@ The controller snapshots the source for each isolated test command. Host state a
 
 The local JSON journal supports crash recovery. PostgreSQL preserves serialized event records for hash verification, but distributed scheduling remains unsupported until task leases and task state are authoritative in SQL. Historical SQL rows without serialized events require recovery from intact JSONL history.
 
-### 6. Checkpoint Pause, Approval & Resume
+### Standalone pause, approval, status, and resume
 ```bash
-node bin/asef.js pipeline pause
-node bin/asef.js pipeline resume
+node bin/asef.js controller pause
+node bin/asef.js controller resume
 ```
 
-Production approval uses `deploy approval-request`, offline `deploy sign-approval --request ... --private-key ... --approver ...`, and `deploy approve --token-file ...`, followed by `pipeline resume`. The programmatic `orchestrator.approve()` routes production requests to the same independent authority check. The general lifecycle approval manager retains scoped HMAC receipts for other configured gates; those receipts alone cannot authorize the production profile.
+Production approval uses `deploy approval-request`, offline `deploy sign-approval --request ... --private-key ... --approver ...`, and `deploy approve --token-file ...`, followed by `controller resume`. The programmatic `orchestrator.approve()` routes production requests to the same independent authority check. The general lifecycle approval manager retains scoped HMAC receipts for other configured gates; those receipts alone cannot authorize the production profile.
 
-An admitted run records the full problem statement, execution policy and production contract digest in its versioned journal manifest. Resume verifies the journal hash chain and any configured HMAC before restoring the snapshot, typed plan, and pending rework. Set `ASEF_EVENT_HMAC_KEY` consistently for a new signed journal, and keep that key available to every authorized controller invocation for that run. Legacy runs can resume from intact snapshots. A legacy journal without its original snapshot cannot recover the missing run intent.
+An admitted run records the full problem statement, execution policy and production contract digest in its versioned journal manifest. Resume verifies the journal hash chain and any configured HMAC before restoring the snapshot, typed plan, and pending rework. Set `ASEF_EVENT_HMAC_KEY` consistently for a new signed journal, and keep that key available to every authorized controller invocation for that run. Controller journals created by earlier compatible versions can resume with their intact intent and snapshots. A template-only legacy pipeline snapshot has no controller provenance and is not adopted. A legacy controller journal without its original snapshot cannot recover missing run intent.
 
-`asef pipeline pause --dir <workspace>` submits a durable request to the active controller. The next status is acknowledged only after in-flight work settles. A pause stops new provider dispatches and cancels supported transport and test work. A promotion that has already switched traffic completes its verification or rollback before acknowledging the request. `asef pipeline status` shows pending requests, and `asef pipeline resume --dir <workspace>` uses the saved configuration and rechecks prerequisites.
+`asef controller pause --dir <workspace>` submits a durable request to the active controller. The next status is acknowledged only after in-flight work settles. A pause stops new provider dispatches and cancels supported transport and test work. A promotion that has already switched traffic completes its verification or rollback before acknowledging the request. `asef controller status` shows pending requests, and `asef controller resume --dir <workspace>` uses the saved configuration and rechecks prerequisites.
 
-The invocation ledger in `.asef/metrics.json` keeps reserved, dispatched, settled, and uncertain attempts with their original prompt digest and provider evidence. A restart releases reservations for work that never reached dispatch. An unconfirmed dispatch retains its reservation across resumes. After checking provider records, reconcile it with `asef pipeline reconcile-usage <id> --dir <workspace> --tokens <confirmed-count> --estimated-usd <estimate>`. The controller records the reconciliation once.
+The invocation ledger in `.asef/metrics.json` keeps reserved, dispatched, settled, and uncertain attempts with their original prompt digest and provider evidence. A restart releases reservations for work that never reached dispatch. An unconfirmed dispatch retains its reservation across resumes. After checking provider records, reconcile it with `asef controller reconcile-usage <id> --dir <workspace> --tokens <confirmed-count> --estimated-usd <estimate>`. The controller records the reconciliation once.
 
 The release controller has its own recovery command. `asef deploy recover` reconciles authenticated controller state, restores the committed route after an interrupted switch, and completes interrupted shutdown. Schedule that command with your supervisor for host restart recovery.
 

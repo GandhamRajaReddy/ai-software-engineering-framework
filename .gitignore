@@ -38,3 +38,6 @@ Thumbs.db
 .asef-temp/
 .data/
 test-results/
+
+# Retained local/CI specimen outputs are uploaded separately.
+editor-qualification-results/

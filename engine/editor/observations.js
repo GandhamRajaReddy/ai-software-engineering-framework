@@ -7,6 +7,7 @@ const { FileLock } = require('../persistence/persistence-adapter');
 const { sanitizeEnvironment, validateExecutable, resolveExecutableForSpawn, killProcessTree } = require('../../cli/execution-sandbox');
 const { redactSensitive } = require('../observability/execution-logger');
 const { verifyEditorInstallation } = require('./installer');
+const reports = require('./reports');
 
 const CHECK_KINDS = ['build', 'test', 'browser', 'accessibility', 'security'];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -134,10 +135,27 @@ function validateRecord(root, relative) {
     if (record.passed !== false || record.exitCode !== null || record.finishedAt !== null) throw new Error('Invalid running editor observation.');
     return record;
   }
+  if (record.reportRequest) {
+    reports.validateReportFormat(record.reportRequest.format, record.kind);
+    if (record.report) {
+      const reportPath = `.asef/editor/observations/${record.id}.report`;
+      if (record.report.path !== reportPath || record.report.format !== record.reportRequest.format || record.reportError) {
+        throw new Error('Invalid editor report binding.');
+      }
+      const file = safePath(root, reportPath);
+      if (fs.statSync(file).size > reports.MAX_REPORT_BYTES) throw new Error('Retained editor report exceeds its limit.');
+      const raw = fs.readFileSync(file, 'utf8');
+      if (digest(raw) !== record.report.sha256 || JSON.stringify(reports.parseEditorReport(record.report.format, record.kind, raw)) !== JSON.stringify(record.report.summary)) {
+        throw new Error('Retained editor report digest or parsed cases were modified.');
+      }
+      reports.validateReportTimes(record.report.format, raw, record.startedAt, record.finishedAt);
+    } else if (typeof record.reportError !== 'string' || !record.reportError) throw new Error('Requested editor report is missing.');
+  } else if (record.report || record.reportError) throw new Error('Editor report has no recorded request.');
   if (!Number.isFinite(Date.parse(record.finishedAt)) || Date.parse(record.finishedAt) < Date.parse(record.startedAt) ||
       !Number.isInteger(record.exitCode) || typeof record.passed !== 'boolean' ||
       record.passed !== (record.exitCode === 0 && !record.inputChanged && !record.outputExceeded && !record.error &&
-        !record.cleanupUncertain && !record.outputIncomplete)) {
+        !record.cleanupUncertain && !record.outputIncomplete && !record.reportError &&
+        (!record.reportRequest || record.report?.summary.passed === true))) {
     throw new Error('Invalid completed editor observation.');
   }
   for (const stream of ['stdout', 'stderr']) {
@@ -203,8 +221,13 @@ function readEditorObservations(projectDir) {
     const timestamp = Date.parse(record.finishedAt || record.startedAt);
     const stale = record.sourceHash !== current || Date.now() - timestamp > MAX_AGE_MS || timestamp > Date.now() + 60000;
     const superseded = latest.get(`${record.kind}:${record.commandDigest}`) !== record.id;
-    return { ...record, recordedPassed: record.passed, stale, superseded,
-      passed: record.status === 'COMPLETED' && record.passed && !stale && !superseded };
+    let reportStale = false;
+    if (!superseded && !stale && record.report?.format === 'build-files') {
+      try { reportStale = !reports.buildOutputsCurrent(root, fs.readFileSync(safePath(root, record.report.path), 'utf8')); }
+      catch { reportStale = true; }
+    }
+    return { ...record, recordedPassed: record.passed, stale: stale || reportStale, reportStale, superseded,
+      passed: record.status === 'COMPLETED' && record.passed && !stale && !reportStale && !superseded };
   });
 }
 
@@ -219,6 +242,7 @@ async function observeEditorCommand(projectDir, options = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 900000) throw new Error('Editor check timeout must be 50–900000 milliseconds.');
   verifyEditorInstallation(projectDir);
   const root = fs.realpathSync(projectDir);
+  const preparedReport = reports.prepareEditorReport(root, options);
   ensureDirectory(root, '.asef/editor/observations');
   const lockPath = safePath(root, '.asef/editor/observations.lock', { missing: true });
   const lock = new FileLock(lockPath);
@@ -232,6 +256,7 @@ async function observeEditorCommand(projectDir, options = {}) {
     record = { schemaVersion: 1, id, sequence: index.next, kind: options.kind, argv: redactSensitive(options.argv),
       commandDigest: digest(JSON.stringify(options.argv)), authority: 'editor-host-observation', productionQualified: false,
       status: 'RUNNING', passed: false, exitCode: null, sourceHash: beforeHash, startedAt: new Date().toISOString(), finishedAt: null };
+    if (preparedReport) record.reportRequest = { format: preparedReport.format, source: preparedReport.source };
     index.attempts.push(Object.fromEntries(['id', 'sequence', 'kind', 'commandDigest', 'sourceHash', 'startedAt'].map(key => [key, record[key]])));
     index.next++;
     writeAtomic(root, indexPath, index);
@@ -251,6 +276,7 @@ async function observeEditorCommand(projectDir, options = {}) {
       clearTimeout(terminationTimer);
       options.abortSignal?.removeEventListener('abort', abort);
       resolve({ exitCode: reason === 'timeout' ? 124 : reason === 'aborted' ? 130 : reason ? 1 : code ?? 1,
+        reportStdout: stdout.toString('utf8'),
         stdout: redactSensitive(stdout.toString('utf8')), stderr: redactSensitive(stderr.toString('utf8')),
         error: reason, outputExceeded, cleanupUncertain, outputIncomplete });
     };
@@ -305,6 +331,17 @@ async function observeEditorCommand(projectDir, options = {}) {
       remaining -= Buffer.byteLength(value);
     }
   }
+  let collectedReport = null, reportError = null;
+  if (preparedReport) {
+    try {
+      collectedReport = reports.collectEditorReport(root, preparedReport, { kind: record.kind,
+        stdout: result.reportStdout, startedAt: record.startedAt });
+      // Preserve the report's exact semantics or reject it. Never persist raw
+      // credentials by bypassing the normal command-output redaction boundary.
+      if (redactSensitive(collectedReport.raw) !== collectedReport.raw) throw new Error('Tool report contains sensitive values; use a credential-free test fixture.');
+    } catch (error) { collectedReport = null; reportError = redactSensitive(error.message); }
+  }
+  delete result.reportStdout;
   const afterHash = computeEditorSourceHash(root);
   const inputChanged = beforeHash !== afterHash;
   lock.withLock(() => {
@@ -317,11 +354,22 @@ async function observeEditorCommand(projectDir, options = {}) {
       record[`${stream}Path`] = relative;
       record[`${stream}Digest`] = digest(result[stream]);
     }
+    if (preparedReport) {
+      record.reportError = reportError;
+      record.report = null;
+      if (collectedReport) {
+        const reportPath = `.asef/editor/observations/${record.id}.report`;
+        fs.writeFileSync(safePath(root, reportPath, { missing: true }), collectedReport.raw, { flag: 'wx', mode: 0o600 });
+        record.report = { format: preparedReport.format, path: reportPath,
+          sha256: digest(collectedReport.raw), summary: collectedReport.summary };
+      }
+    }
     Object.assign(record, { status: 'COMPLETED', exitCode: result.exitCode, error: result.error, outputExceeded: result.outputExceeded,
       cleanupUncertain: result.cleanupUncertain, outputIncomplete: result.outputIncomplete,
       inputChanged, sourceHash: afterHash, inputSourceHash: beforeHash, finishedAt: new Date().toISOString(),
       passed: result.exitCode === 0 && !result.error && !result.outputExceeded && !inputChanged &&
-        !result.cleanupUncertain && !result.outputIncomplete });
+        !result.cleanupUncertain && !result.outputIncomplete && !reportError &&
+        (!preparedReport || collectedReport?.summary.passed === true) });
     writeAtomic(root, recordPath, record);
   });
   return record;

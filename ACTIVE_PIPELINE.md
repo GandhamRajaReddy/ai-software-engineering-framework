@@ -1,48 +1,41 @@
-# Active Development Pipeline: ai-software-engineering-framework
+# ASEF workflow state guide
 
-> **Overall Pipeline Status:** `INITIALIZED`
-> **Current Active Stage:** **Stage 0 (Problem Statement Ingestion)**
-> **Active Agent Persona:** `Orchestrator & Requirements Analyst`
-> **Last Updated:** 2026-11-15T06:29:41.699Z
+This repository does not contain an active generated-product run. This file is a
+static guide, not a statement that a website has completed any lifecycle stage.
 
-## Stage Lifecycle Progression
+## Native editor work
 
-| Index | Stage Name | Assigned Agent | Status | Target Artifact |
-|:-----:|:-----------|:---------------|:------:|:----------------|
-| 0 | **Problem Statement Ingestion** | Orchestrator & Requirements Analyst | 🔵 IN_PROGRESS | `00_problem_statement.md` |
-| 1 | **Requirements Engineering** | Requirements Analyst | ⚪ PENDING | `01_requirements_spec.md` |
-| 2 | **Evidence-Based Architecture & Stack Selection** | System Architect | ⚪ PENDING | `02_tech_decision_record.md` |
-| 3 | **Work Breakdown & Dependency Planning** | Task Planner | ⚪ PENDING | `03_implementation_plan.md` |
-| 4 | **Surgical Implementation & TDD** | Senior Builder | ⚪ PENDING | `04_patch_contract.md` |
-| 5 | **Automated Verification & Security Auditing** | Test Lead & Security Auditor | ⚪ PENDING | `05_verification_report.md` |
-| 6 | **Containerization & Infrastructure** | DevOps Engineer | ⚪ PENDING | `Dockerfile` |
-| 7 | **Production Readiness Release Gate** | Release Manager & Orchestrator | ⚪ PENDING | `07_release_manifest.md` |
+Open the actual application workspace and follow [AI_ENTRYPOINT.md](AI_ENTRYPOINT.md).
+The coding agent uses its existing model session, the pinned framework, selected
+skills, task dependencies, and recorded verification results.
 
-## Visual Pipeline Progression (Mermaid)
+Inspect progress from the application root:
 
-```mermaid
-graph LR
-    S0["Stage 0: Problem Statement Ingestion"]
-    style S0 fill:#3498db,stroke:#333,stroke-width:1px,color:#fff
-    S1["Stage 1: Requirements Engineering"]
-    style S1 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S0 --> S1
-    S2["Stage 2: Evidence-Based Architecture & Stack Selection"]
-    style S2 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S1 --> S2
-    S3["Stage 3: Work Breakdown & Dependency Planning"]
-    style S3 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S2 --> S3
-    S4["Stage 4: Surgical Implementation & TDD"]
-    style S4 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S3 --> S4
-    S5["Stage 5: Automated Verification & Security Auditing"]
-    style S5 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S4 --> S5
-    S6["Stage 6: Containerization & Infrastructure"]
-    style S6 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S5 --> S6
-    S7["Stage 7: Production Readiness Release Gate"]
-    style S7 fill:#bdc3c7,stroke:#333,stroke-width:1px,color:#fff
-    S6 --> S7
+```bash
+node .asef/framework/bin/asef.js editor status --dir .
+node .asef/framework/bin/asef.js editor context --dir .
 ```
+
+Workflow state lives in `.asef/editor/workflow.json`, engineering artifacts in
+`.asef/editor/artifacts/`, and recorded checks in `.asef/editor/observations/`.
+See [the editor workflow](lifecycle/EDITOR_WORKFLOW.md).
+
+## Standalone controller work
+
+The separately operated standalone controller owns its journal, pipeline state,
+provider budgets, execution permissions, and release controls. Inspect a retained
+run using:
+
+```bash
+asef controller status --dir /path/to/standalone-run
+```
+
+Status does not initialize a run or reset a damaged snapshot. Recover an existing
+run through the controller's journal-based resume procedure. Production release
+operations retain their separately documented supported profile and approval
+requirements. See [deployment](lifecycle/06_DEPLOYMENT.md) and
+[CLI migration](lifecycle/CLI_MIGRATION.md).
+
+The historical template-stage `pipeline start`, `advance`, and `rollback`
+commands are retired. Existing artifacts remain useful inputs to review; their
+presence does not prove implementation, passing tests, or a deployment.

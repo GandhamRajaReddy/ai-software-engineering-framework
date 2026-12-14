@@ -1,0 +1,32 @@
+version: 2
+
+# Update proposals require normal review and qualification; this does not auto-merge.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /examples/saas-url-shortener
+      - /examples/editor-workshops
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: pip
+    directory: /examples/backend-production-service
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directories:
+      - /examples/saas-url-shortener
+      - /examples/backend-production-service
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

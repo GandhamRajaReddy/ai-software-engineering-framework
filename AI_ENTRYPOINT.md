@@ -1,6 +1,6 @@
 # ASEF entry point: build the user's product
 
-Use this entry point in a coding session with access to the target project's files and terminal. The native Codex, Claude Code, or Antigravity agent performs the engineering work. ASEF supplies the lifecycle, selected skills, durable handoffs, and recorded checks. Editor mode does not require a second model-provider API key.
+Use this entry point in a coding session with access to the target project's files and terminal. The native Codex, Claude Code, Antigravity, or GitHub Copilot agent performs the engineering work. ASEF supplies the lifecycle, selected skills, durable handoffs, and recorded checks. Editor mode does not require a second model-provider API key.
 
 ## 1. Establish the two roots before writing
 
@@ -23,10 +23,10 @@ Read [the editor workflow](lifecycle/EDITOR_WORKFLOW.md) from the framework root
 
 ```bash
 node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md
-node .asef/framework/bin/asef.js editor context --dir .
+node .asef/framework/bin/asef.js editor context --dir . --budget-bytes 24000
 ```
 
-For an existing run, use `editor status` and `editor context` instead of starting again. These commands report persisted state; they do not generate code or spawn another model. Do not use `asef create`, `pipeline start`, or `pipeline resume` to drive this editor session. Those belong to the separate standalone controller.
+For an existing run, use `editor status` and `editor context` instead of starting again. A context packet budget bounds printed guidance only; increase it if mandatory inputs do not fit, and never truncate the original problem or acceptance requirements. These commands report persisted state; they do not generate code or spawn another model. Use `asef create` and `controller` operations only for the separate standalone controller. Legacy template-stage `pipeline start/advance/rollback` commands are retired and do not build applications.
 
 ## 3. Orchestrate the work, not just the plan
 
@@ -41,7 +41,7 @@ All editor lifecycle artifacts live under `.asef/editor/artifacts/`. Application
 | 2 — Architecture and design | Preserve justified existing choices. Produce `02_tech_decision_record.md`, `02_architecture_spec.md`, and `02_design_brief.md`, including responsive layouts and accessibility expectations. |
 | 3 — Plan | Produce `03_implementation_plan.md` and a dependency-ordered `tasks.json` linking requirements, files, checks, and skills. |
 | 4 — Implement | Build each ready task, including deployment configuration, add meaningful tests, execute checks, and record `04_patch_contract.md`. Submit task completion through `editor checkpoint`; do not edit completion state by hand. |
-| 5 — Verify | Execute fresh build, test, browser, accessibility, and security checks. Link their actual observation IDs to requirements in `verification.json` and explain results in `05_verification_report.md`. |
+| 5 — Verify | Execute fresh build, test, browser, accessibility, and security checks. Use supported machine-readable tool reports and map every requirement to actual executed test-case IDs in schema-v2 `verification.json` and explain results in `05_verification_report.md`. |
 | 6 — Prepare deployment | Write `06_deployment_plan.md` with the actual target, artifacts, configuration, prerequisites, health checks, and recovery procedure. Record unavailable hosting access as a blocker to deployment. |
 | 7 — Deliver | Write `07_delivery_report.md` with implemented scope, checks, exact launch/deployment instructions, observed deployment status, and unresolved limitations. |
 
@@ -50,7 +50,7 @@ Checkpoint each stage using the documented JSON record, then obtain the next con
 ## 4. Website verification and honest completion
 
 - Exercise the real application, including loading, empty, success, failure, and invalid-input states. Check relevant viewport sizes, navigation, forms, keyboard operation, and accessibility. Convert browser discoveries into repeatable tests where possible.
-- Use the project's own build and test commands. ASEF's framework tests do not prove that this website works.
+- Use the project's own build and test commands and retain their actual supported tool reports. Empty, skipped, failed, stale, or modified results cannot qualify. The initial report adapters cover Node TAP, Playwright, axe-core, npm audit, and build-file manifests; unsupported stacks need a report adapter and must remain blocked until one exists. ASEF's framework tests do not prove that this website works.
 - `editor check --host-observation` records an explicitly permitted command's output and exit status on the current host. These records are editor observations, not isolated execution or independent release authority. Host commands retain filesystem access. Use trusted development commands authorized by the session and supported by the editor's permissions, in a workspace separate from standalone controller authority. Keep secrets out of command arguments; incomplete output or uncertain cleanup cannot count as a pass.
 - Missing browser tools, credentials, deployment targets, or required checks must remain visible as blockers or unverified work. Do not substitute a screenshot, a checked box, or a successful unit test for a missing browser or deployment check.
 - A persona change or a second prompt is not independent review. If a separate reviewer is unavailable, label the review as self-review.

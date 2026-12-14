@@ -273,7 +273,7 @@ function currentObservations(p, ids, { kind = null, records = null, sourceHash =
 function verifyCoverage(p) {
   const verification = readJson(artifact(p, 'verification.json').path);
   plain(verification, ['schemaVersion', 'requirements', 'checks'], 'verification mapping');
-  if (verification.schemaVersion !== 1 || !Array.isArray(verification.requirements) || !Array.isArray(verification.checks)) fail('Invalid verification mapping.');
+  if (verification.schemaVersion !== 2 || !Array.isArray(verification.requirements) || !Array.isArray(verification.checks)) fail('Verification mapping requires schemaVersion 2 and executed report case references; exit-only observations cannot qualify delivery.');
   const expected = requirementIds(p); const ids = []; const observationIds = new Set();
   const sourceHash = observations.computeEditorSourceHash(p.projectDir);
   const records = observations.readEditorObservations(p.projectDir);
@@ -281,10 +281,24 @@ function verifyCoverage(p) {
       !record.superseded && !record.passed)) fail('Current source has a nonpassing or unfinished website check; resolve its latest observation.');
   if (verification.requirements.length > 256 || verification.checks.length !== CHECK_KINDS.length) fail('Verification requires all five website checks.');
   for (const requirement of verification.requirements) {
-    plain(requirement, ['id', 'observationIds'], 'verification requirement');
+    plain(requirement, ['id', 'cases'], 'verification requirement');
     if (ids.includes(requirement.id)) fail('Duplicate verification requirement.');
     ids.push(requirement.id);
-    currentObservations(p, requirement.observationIds, { records, sourceHash }).forEach(item => observationIds.add(item.id));
+    if (!Array.isArray(requirement.cases) || requirement.cases.length < 1 || requirement.cases.length > 256) fail('Every requirement needs actual executed case references.');
+    const caseKeys = new Set();
+    for (const reference of requirement.cases) {
+      plain(reference, ['observationId', 'caseId'], 'requirement case reference');
+      text(reference.caseId, 'case ID');
+      const key = `${reference.observationId}:${reference.caseId}`;
+      if (caseKeys.has(key)) fail('Duplicate requirement case reference.');
+      caseKeys.add(key);
+      const [item] = currentObservations(p, [reference.observationId], { records, sourceHash });
+      if (!['test', 'browser'].includes(item.kind) || item.report?.summary.passed !== true ||
+          !item.report.summary.cases.some(testCase => testCase.id === reference.caseId && testCase.status === 'passed')) {
+        fail('Requirement case must identify an actually executed passing functional or browser test.');
+      }
+      observationIds.add(item.id);
+    }
   }
   sameIds(ids, expected, 'Verification mapping');
   const kinds = [];
@@ -292,9 +306,30 @@ function verifyCoverage(p) {
     plain(check, ['kind', 'observationIds'], 'verification check');
     if (!CHECK_KINDS.includes(check.kind) || kinds.includes(check.kind)) fail('Unknown or duplicate website check kind.');
     kinds.push(check.kind);
-    currentObservations(p, check.observationIds, { kind: check.kind, records, sourceHash }).forEach(item => observationIds.add(item.id));
+    currentObservations(p, check.observationIds, { kind: check.kind, records, sourceHash }).forEach(item => {
+      if (item.report?.summary.passed !== true || !item.report.summary.cases?.length || item.report.summary.kind !== check.kind) fail(`Mandatory ${check.kind} check needs a passing parsed tool report, not an exit code alone.`);
+      observationIds.add(item.id);
+    });
   }
   for (const kind of CHECK_KINDS) if (!kinds.includes(kind)) fail(`Missing mandatory ${kind} check.`);
+  // Source identity excludes generated output. Rebuilding it therefore starts a
+  // new acceptance interval even when application source did not change. Include
+  // every build attempt, including ordinary exit-only observations, so a later
+  // unreported or overlapping build cannot reuse earlier acceptance results.
+  const builds = records.filter(item => item.kind === 'build');
+  const latestBuild = builds.reduce((latest, item) => !latest || item.sequence > latest.sequence ? item : latest, null);
+  const selectedBuildIds = verification.checks.find(item => item.kind === 'build').observationIds;
+  if (!latestBuild || !Number.isSafeInteger(latestBuild.sequence) || !selectedBuildIds.includes(latestBuild.id) || !latestBuild.passed) {
+    fail('Verification must select the latest build attempt with a passing parsed output manifest.');
+  }
+  const buildFinishedAt = Math.max(...builds.map(item => Date.parse(item.finishedAt)).filter(Number.isFinite));
+  for (const id of observationIds) {
+    const item = records.find(record => record.id === id);
+    if (item.kind !== 'build' && (!Number.isSafeInteger(item.sequence) || item.sequence <= latestBuild.sequence ||
+        !Number.isFinite(Date.parse(item.startedAt)) || Date.parse(item.startedAt) <= buildFinishedAt)) {
+      fail('Acceptance checks must begin after the latest build has completed; rerun checks after a rebuild or overlapping execution.');
+    }
+  }
   return [...observationIds];
 }
 function checkpointEditorWorkflow(projectDir, record) {
