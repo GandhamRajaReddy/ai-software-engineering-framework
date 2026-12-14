@@ -12,13 +12,15 @@ const { sanitizeEnvironment, resolveExecutableForSpawn } = require('../../cli/ex
 const execFileAsync = promisify(execFile);
 const framework = path.resolve(__dirname, '../..');
 const specimen = path.join(framework, 'examples/editor-workshops');
-const output = path.resolve(process.argv[2] || path.join(framework, 'editor-qualification-results'));
+const outputRoot = path.resolve(process.argv[2] || path.join(framework, 'editor-qualification-results'));
+const trialId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID()}`;
+const output = path.join(outputRoot, trialId);
 const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'asef-installed-editor-')));
 const product = path.join(temporary, 'product');
 const tooling = path.join(temporary, 'tooling');
 const artifacts = path.join(product, '.asef/editor/artifacts');
 const requirements = Array.from({ length: 8 }, (_, i) => `REQ-${String(i + 1).padStart(3, '0')}`);
-const report = { schemaVersion: 1, trialType: 'installed-cli-specimen-replay',
+const report = { schemaVersion: 1, trialId, trialType: 'installed-cli-specimen-replay',
   generationSurface: 'Pre-existing specimen authored in a ChatGPT coding-tool session',
   vendorEditorQualified: false, productionQualified: false, externalDeployment: 'not-performed',
   startedAt: new Date().toISOString(), status: 'RUNNING', observations: [], interventions: [],
@@ -201,5 +203,6 @@ main().catch(error => {
   }
   if (fs.existsSync(path.join(product, 'test-results'))) fs.cpSync(path.join(product, 'test-results'), path.join(output, 'product-reports'), { recursive: true });
   fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(report, null, 2) + '\n');
+  console.log(`Qualification evidence retained at ${output}`);
   fs.rmSync(temporary, { recursive: true, force: true });
 });

@@ -16,7 +16,7 @@ Date: 14 December 2026. Base: `220e99edfc71ab50340685911021205623984326` (PR #9)
 
 | Check | Observed outcome |
 | --- | --- |
-| Full framework `npm test` | **431 passed, 0 failed, 0 skipped**, Node 24/Linux. |
+| Full framework `npm test` after the Windows freshness correction | **433 passed, 0 failed, 0 skipped**, Node 24/Linux; 22.6 seconds. |
 | Clean `npm run test:package` | Passed pack, install, initialization, copied editor runtime and repeat initialization. |
 | Context budget regressions | **6/6 passed**, including exact UTF-8 byte accounting, mandatory-input overflow and changed/linked references. |
 | Shared scanner regressions | **8/8 passed**, including stale/broadened exceptions and executable malicious additions. |
@@ -28,6 +28,14 @@ Date: 14 December 2026. Base: `220e99edfc71ab50340685911021205623984326` (PR #9)
 The local `/usr/bin/chromium` wrapper targets a missing executable. The supported pinned-browser download returned HTTP 403 from the environment's network restriction. Browser and axe work were retained as blocked, not passed; no alternate proxy or download bypass was used. The required GitHub CI job supplies the real browser/accessibility and complete installed-journey evidence before merge. Docker is also unavailable locally and remains a required remote qualification.
 
 The full local framework run and package smoke include all final runtime/parser changes. The retained results in GitHub Actions qualify the exact published revision; earlier green runs cannot qualify later code. The new native-editor job is included in `Required Production Qualification`, alongside Windows, Docker, PostgreSQL and reference-application checks.
+
+## First published specimen result
+
+On PR #10 revision `1326504`, [the actual installed website job](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/runs/49341438392/job/151837520545) passed: four build files, nine Node cases, sixteen Playwright cases, 144 axe rule results across four states, and the dependency audit. All eight predeclared requirements have executed case mappings. Deliberate build-output mutation invalidated delivery; rebuilding and rerunning all five categories restored `DELIVERY_RECORDED` with one consumed rework cycle and the original goal retained. The complete reports and desktop/mobile screenshots were inspected. See the [versioned specimen record](benchmarks/editor-campaign/workshops-report.md) for exact package, source and artifact digests.
+
+Linux passed 431/431 on that revision. Windows recorded 403 passing tests, one failure and 19 explicit platform skips: its installed CLI journey copied a valid new build file while preserving the source's old modification time, which the freshness check incorrectly rejected. The corrected build check observes individual new/changed output identities and changed fresh metadata. It still rejects no-op builds and now also rejects removal-only changes with unchanged surviving output. Both targeted regressions failed before the correction; the focused report/observation/workflow/installed CLI suite passed 56/56 afterward. Report-file freshness, exact output manifests and the requirement to rerun acceptance after the latest build remain intact. Fresh full CI is required for the corrected revision; the earlier successful website subset alone did not authorize merging.
+
+Each installed replay now preserves its own trial directory, including failed attempts; rerunning cannot overwrite earlier evidence. A repeated local replay confirmed that the original blocked summary was retained separately from the new trial's blocked browser result.
 
 ## Scope and outstanding proof
 

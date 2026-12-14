@@ -1,7 +1,7 @@
 # Workshop specimen qualification record
 
-Date: 14 December 2026. Framework baseline: `220e99e` with the current unmerged
-editor-assurance implementation. Product: `examples/editor-workshops`.
+Date: 14 December 2026. Framework baseline: `220e99e`; the first CI replay below
+qualifies revision `1326504`. Product: `examples/editor-workshops`.
 
 ## What this trial establishes
 
@@ -54,6 +54,49 @@ The required CI journey will run the actual pinned Playwright browser and axe
 checks on its runner. Its real results and failures must be inspected before any
 stronger merged-revision claim. Do not substitute the presence of these test
 files or protocol fixtures for successful execution.
+
+## First actual CI replay
+
+The installed specimen job on revision
+`1326504fe99f87af9973497c213b2f7daa797cfe` passed in
+[CI run 49341438392](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/runs/49341438392/job/151837520545).
+Its logs, complete retained observations, requirement mappings, reports and
+desktop/mobile screenshots were inspected. This supplies browser evidence from
+that runner; it does not relabel the blocked local attempt as passing.
+
+| Observation | Initial delivery | Rebuild and re-verification |
+| --- | --- | --- |
+| Public build manifest | 4 files | 4 files |
+| Node functional/HTTP/security assertions | 9 passed | 9 passed |
+| Playwright browser cases | 16 passed: 8 desktop, 8 mobile | 16 passed |
+| axe rule results | 144 passed across 4 rendered states; 0 violations | 144 passed; 0 violations |
+| npm dependency audit | Passed; 0 reported advisories | Passed; 0 reported advisories |
+| Requirement coverage | All 8 predeclared IDs map to executed functional/browser cases | All 8 retained |
+
+The first delivery was followed by an intentional mutation of `dist/index.html`.
+Status became `REWORK_REQUIRED`. After reopening implementation, rebuilding and
+rerunning every check, the final state was `DELIVERY_RECORDED`, with one consumed
+rework cycle and the original objective intact. This is the planned adversarial
+test, not an unreported generation failure. Automated axe results do not replace
+manual assistive-technology review or establish complete accessibility compliance.
+
+The evidence archive is workflow artifact `16784946352`, with SHA-256
+`11e989c5d4753599f1ca64bd344e75a178c8723ef245068d5107edb8a9aff712`.
+The installed ASEF package SHA-256 was
+`e8a252dce67d2ca0313b22fe088afbc9612e5b9c63f30794ffaf548ab3300aad`;
+the observed product source hash was
+`1c5c1030b600338a627e4d873b046fae3ea5c01b7339a8436868fa260d16abb9`.
+These identify this historical run, not later framework archives. The workflow
+artifact has 30-day retention; the source, procedure and result summary remain
+versioned here.
+
+Rendered screenshot review found readable desktop/mobile layouts without visible
+overlap or horizontal clipping in the captured states. This was assistant review
+of the CI screenshots, not independent human design approval. Native-editor client
+generation and an externally hosted release still have no qualification result.
+
+The same revision's Windows framework job failed; the successful specimen job
+alone did not authorize merging. Later source changes require fresh full CI.
 
 ## Focused source review
 

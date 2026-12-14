@@ -233,6 +233,38 @@ test('build report binds actual newly produced outputs and later output changes 
   assert.equal(changed.reportStale, true);
 });
 
+test('copied build outputs with preserved timestamps qualify only when the command produces an output', async t => {
+  const dir = project(t);
+  const source = path.join(dir, 'index.html');
+  const oldTime = new Date('2000-01-01T00:00:00Z');
+  fs.writeFileSync(source, '<h1>Copied build</h1>');
+  fs.utimesSync(source, oldTime, oldTime);
+  const options = { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist' };
+  const copied = await observeEditorCommand(dir, { ...options, argv: ['node', '-e',
+    "const fs=require('node:fs'); const source=fs.statSync('index.html'); fs.mkdirSync('dist'); " +
+    "fs.copyFileSync('index.html','dist/index.html'); fs.utimesSync('dist/index.html',source.atime,source.mtime);"
+  ] });
+  assert.equal(copied.exitCode, 0);
+  assert.equal(fs.statSync(path.join(dir, 'dist/index.html')).mtimeMs, oldTime.getTime());
+  assert.equal(copied.passed, true, copied.reportError);
+  assert.equal(readEditorObservations(dir).find(record => record.id === copied.id).passed, true);
+  const unchanged = await observeEditorCommand(dir, { ...options, argv: ['node', '-e', 'process.exit(0)'] });
+  assert.equal(unchanged.passed, false);
+  assert.match(unchanged.reportError, /fresh output/i);
+});
+
+test('deleting one preexisting output cannot qualify an unchanged remaining build', async t => {
+  const dir = project(t);
+  fs.mkdirSync(path.join(dir, 'dist'));
+  fs.writeFileSync(path.join(dir, 'dist/index.html'), '<h1>Unchanged</h1>');
+  fs.writeFileSync(path.join(dir, 'dist/obsolete.js'), 'obsolete');
+  const deleted = await observeEditorCommand(dir, { kind: 'build', hostObservation: true,
+    reportFormat: 'build-files', report: 'dist', argv: ['node', '-e', "require('node:fs').unlinkSync('dist/obsolete.js');"] });
+  assert.equal(deleted.exitCode, 0);
+  assert.equal(deleted.passed, false);
+  assert.match(deleted.reportError, /fresh output/i);
+});
+
 test('a freshly copied old axe report and credential-bearing report cannot qualify', async t => {
   const dir = project(t);
   const value = { testEngine: { name: 'axe-core', version: '4.10.3' }, url: 'http://127.0.0.1/',

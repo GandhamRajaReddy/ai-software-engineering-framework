@@ -31,7 +31,7 @@ npm run test:editor-product
 
 The runner packs and SHA-256 hashes ASEF, installs it in a fresh temporary directory, initializes a separate product with preserved instructions, follows the public editor CLI, and copies the pre-existing specimen at implementation. It runs actual build, Node TAP, Playwright, axe-core, and npm-audit checks. It maps the predeclared requirements to executed case IDs, records delivery, intentionally changes built output, proves delivery is invalidated, then rebuilds and rechecks within the original rework allowance. This intentional fault is identified separately from accidental product failures.
 
-Results, failed commands, retained observations, tool reports, stage artifacts, and the package digest are written to `editor-qualification-results/` even when a check fails. CI retains those files as a workflow artifact for 30 days. Copy results to durable project evidence storage before artifact expiry when a long-lived qualification record is required. The runner never deploys externally, invokes a paid provider, or creates production-controller authority.
+Results, failed commands, retained observations, tool reports, stage artifacts, and the package digest are written to `editor-qualification-results/<trial-id>/` even when a check fails. Each invocation creates a fresh timestamp/UUID directory so a retry preserves earlier failed trials and their evidence. CI retains those files as a workflow artifact for 30 days. Copy results to durable project evidence storage before artifact expiry when a long-lived qualification record is required. The runner never deploys externally, invokes a paid provider, or creates production-controller authority.
 
 ## Native-editor campaign protocol
 

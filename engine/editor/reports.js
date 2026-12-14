@@ -254,8 +254,18 @@ function collectEditorReport(root, prepared, { kind, stdout, startedAt }) {
   let raw;
   if (prepared.format === 'build-files') {
     const files = buildFiles(root, prepared.source);
-    if (!files.length || JSON.stringify(files) === JSON.stringify(prepared.before) ||
-        !files.some(file => file.mtimeMs >= Date.parse(startedAt) - 1000)) fail('Build command produced no fresh output files.');
+    const before = new Map(prepared.before.map(file => [file.path, file]));
+    const earliest = Date.parse(startedAt) - 1000;
+    // Copying an output can preserve its source timestamp, notably on Windows.
+    // Observe a new or changed output identity instead of requiring every build
+    // tool to update mtime. Removing files alone cannot establish fresh output.
+    const produced = files.some(file => {
+      const prior = before.get(file.path);
+      if (!prior || file.sha256 !== prior.sha256 || file.bytes !== prior.bytes || file.ino !== prior.ino) return true;
+      return file.mtimeMs !== prior.mtimeMs && file.mtimeMs >= earliest ||
+        file.ctimeMs !== prior.ctimeMs && file.ctimeMs >= earliest;
+    });
+    if (!produced) fail('Build command produced no fresh output files.');
     raw = JSON.stringify({ schemaVersion: 1, outputDirectory: prepared.source,
       files: files.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })) });
   } else if (prepared.source === 'stdout') raw = stdout;
