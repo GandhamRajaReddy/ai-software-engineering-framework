@@ -1,5 +1,5 @@
 # Stage 1: Build, install dependencies & test
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -10,7 +10,7 @@ COPY server.js ./
 RUN npm test
 
 # Stage 2: Production hardened runtime image
-FROM node:22-alpine AS runner
+FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
