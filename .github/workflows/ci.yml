@@ -71,7 +71,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -143,10 +143,7 @@ jobs:
         run: npm ci
 
       - name: Run SkillSpector Static Scan
-        run: |
-          node bin/asef.js scan-skill skills/
-          node bin/asef.js scan-skill engine/
-          node bin/asef.js scan-skill benchmarks/
+        run: node scripts/runtime-security-scan.js
 
   isolated-runner-verification:
     name: Docker Isolated Runner Verification
@@ -285,6 +282,37 @@ jobs:
           DATABASE_URL: postgresql://testuser:testpassword@localhost:5432/testdb
         run: node tests/live-postgres-integration.js
 
+  native-editor-qualification:
+    name: Native Editor Website Qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+      - name: Install reproducible development tools
+        run: |
+          npm ci
+          npm ci --prefix examples/editor-workshops
+      - name: Install the pinned browser
+        working-directory: examples/editor-workshops
+        run: npx --no-install playwright install --with-deps chromium
+      - name: Qualify the installed editor workflow against the real website
+        run: npm run test:editor-product
+      - name: Retain complete specimen results, including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-editor-specimen-${{ github.sha }}
+          path: editor-qualification-results/
+          if-no-files-found: warn
+          retention-days: 30
+
   windows-cancellation-test:
     name: Windows Process-Tree Cancellation & Hardening Suite
     runs-on: windows-latest
@@ -322,6 +350,7 @@ jobs:
       - swiftlink-verification
       - live-postgres-integration
       - windows-cancellation-test
+      - native-editor-qualification
     steps:
       - name: Require every applicable qualification job
         env:

@@ -1,0 +1,20 @@
+{
+  "name": "asef-editor-workshops-specimen",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A bounded fictional workshop directory used for real local editor-workflow qualification.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node server.mjs",
+    "test": "node --test --test-reporter=tap tests/unit.test.mjs",
+    "test:e2e": "playwright test",
+    "test:a11y": "node scripts/accessibility.mjs",
+    "test:security": "npm audit --json"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "axe-core": "4.14.1"
+  }
+}

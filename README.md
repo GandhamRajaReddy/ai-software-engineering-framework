@@ -5,7 +5,7 @@
 [![CI](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/ci.yml)
 [![Package qualification](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml/badge.svg?branch=main)](https://github.com/GandhamRajaReddy/ai-software-engineering-framework/actions/workflows/release-gate.yml)
 
-ASEF connects lifecycle guidance, specialist skills, templates, task dependencies, and verification records. Its editor workflow uses your existing Codex, Claude Code, or Antigravity agent. Its separate standalone controller provides a more narrowly qualified execution and production-release path.
+ASEF connects lifecycle guidance, specialist skills, templates, task dependencies, and verification records. Its editor workflow uses your existing Codex, Claude Code, Antigravity, or GitHub Copilot agent. Its separate standalone controller provides a more narrowly qualified execution and production-release path.
 
 No framework can guarantee zero bugs or turn every possible statement into a production-ready system. ASEF should build and verify the supported scope, retain failures, and report missing requirements or capabilities honestly.
 
@@ -22,7 +22,7 @@ git clone https://github.com/GandhamRajaReddy/ai-software-engineering-framework.
 node ../ai-software-engineering-framework/bin/asef.js init . --editor
 ```
 
-4. Attach or mention the generated root **`AI_ENTRYPOINT.md`** in Codex, Claude Code, or Antigravity and provide your problem statement:
+4. Attach or mention the generated root **`AI_ENTRYPOINT.md`** in Codex, Claude Code, Antigravity, or GitHub Copilot and provide your problem statement:
 
 > Read AI_ENTRYPOINT.md and use ASEF editor mode to build this website in the current workspace: [your users, features, content, design direction, constraints, and hosting target]. Inspect existing code and preserve unrelated work. Select the relevant skills, implement the agreed features, run the build, functional, browser, accessibility, and security checks, and prepare deployment. Continue through the lifecycle and report real blockers and actual deployment status.
 
@@ -37,7 +37,7 @@ The agent can perform initialization itself when you attach the checkout's entry
 | Product path | Purpose |
 | --- | --- |
 | `AI_ENTRYPOINT.md` | Project entry point pointing to the pinned ASEF snapshot. |
-| `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` | Small project instruction bridges. Existing instructions are preserved; conflicts are reported. |
+| `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md` | Small project instruction bridges. Existing instructions are preserved; conflicts are reported. |
 | `.asef/framework/` | Pinned framework tools, lifecycle, contracts, skills, and resources. |
 | `.asef/editor/` | Separate editor workflow state, checkpoints, task handoffs, and command observations. |
 | `.asef/editor/artifacts/` | The product's requirements, architecture/design, plan, verification, deployment, and delivery documents. |
@@ -73,13 +73,19 @@ node .asef/framework/bin/asef.js editor status --dir .
 node .asef/framework/bin/asef.js editor context --dir .
 ```
 
-Use the [editor guide](lifecycle/EDITOR_WORKFLOW.md) for task schemas, `checkpoint`, `reopen`, and `check --host-observation`. Do not use `asef create` or `pipeline resume` to drive the native editor workflow.
+Use the [editor guide](lifecycle/EDITOR_WORKFLOW.md) for task schemas, `checkpoint`, `reopen`, and `check --host-observation`. Use `asef controller` only for retained standalone runs. Legacy template-stage `pipeline start`, `advance`, and `rollback` commands are retired; see [CLI migration](lifecycle/CLI_MIGRATION.md).
+
+### Keep context focused
+
+`editor context --dir . --budget-bytes 24000` emits a bounded context packet with the original objective, current task, requirement references, selected guidance, file hashes, and next action. Identical reference content is deduplicated. Optional references are omitted explicitly before mandatory input; an insufficient budget fails without truncating the goal. Read the complete required files before acting. Reuse a previous read only while its hash is unchanged.
+
+The budget bounds ASEF's printed JSON, not the editor's model context, token allowance, or bill. Native token and cost telemetry remain unavailable unless the editor exposes them. See [context and report contracts](lifecycle/EDITOR_WORKFLOW.md).
 
 ### Website quality is part of the work
 
 A website needs working routes, navigation, forms, useful loading/empty/error states, responsive layouts, keyboard access, and actual integration behavior where specified. The agent should exercise those behaviors in a real browser and create repeatable checks. It should prepare appropriate security checks for the product and its dependencies.
 
-All five editor check categories—build, test, browser, accessibility, and security—must have fresh passing observations before the verification stage advances. Missing tools or a failing required check remain blockers. A command label does not prove semantic coverage: the agent and reviewer must inspect what the command actually tests. A decorative form, a screenshot, or framework tests alone cannot establish that the generated website satisfies its requirements.
+All five editor check categories—build, test, browser, accessibility, and security—must have fresh passing observations with validated tool reports before the verification stage advances. Verification schema v2 maps every requirement to actual executed test-case IDs. The initial adapters cover Node TAP, Playwright JSON, axe-core JSON, npm audit JSON, and observed build-output manifests. Empty, failed, skipped, malformed, stale, or modified results cannot qualify. Other stacks need an adapter for their actual reports; a category label or exit code alone is insufficient. Report validation establishes recorded execution and outcome structure, not independent proof of assertion quality or arbitrary semantic completeness. Inspect the tests and their scope.
 
 Editor observations run on the explicitly acknowledged host. They are not independent, isolated, or controller-authenticated release evidence. An editor can build a React, Next.js, static, or database-backed product with suitable tools, but those products do not automatically inherit ASEF's separate production-profile qualification.
 
@@ -89,12 +95,12 @@ Editor observations run on the explicitly acknowledged host. They are not indepe
 | --- | --- | --- |
 | Generation | Native coding editor agent | ASEF's configured model-provider adapter |
 | Start | Attach `AI_ENTRYPOINT.md`; `init --editor`, then `editor start` | `asef create` in a fresh workspace |
-| Resume | `editor status` and `editor context` | `pipeline resume` |
+| Resume | `editor status` and `editor context` | `controller resume` |
 | Skills | Current-stage/task bundle read by the editor agent | Required skill bundle attached to controller execution |
 | State and observations | `.asef/editor`; explicit host observations | Controller-owned lifecycle, budget, task, test, and release authority |
 | Production claim | Requires actual target qualification and release evidence; editor completion alone is insufficient | Only the explicitly supported profile, exact artifact acceptance, and authenticated approval |
 
-For editor use, the product's platform bridges make the entry point discoverable. Current conventions include Codex `AGENTS.md`, Claude's `CLAUDE.md` imports, and Antigravity `AGENTS.md`/`GEMINI.md` plus `.agents/` customizations. If automatic loading is unavailable, explicitly attach the entry point. CLI tests do not establish that a particular vendor editor has completed a live website build; retain real editor trials separately. See the [platform references and limits](lifecycle/EDITOR_WORKFLOW.md#platform-integration-and-qualification-scope).
+For editor use, the product's platform bridges make the entry point discoverable. Current conventions include Codex `AGENTS.md`, Claude's `CLAUDE.md` imports, Antigravity `AGENTS.md`/`GEMINI.md`, and GitHub Copilot `.github/copilot-instructions.md`. If automatic loading is unavailable, explicitly attach the entry point. CLI tests do not establish that a particular vendor editor has completed a live website build; retain real editor trials separately. See the [platform references and limits](lifecycle/EDITOR_WORKFLOW.md#platform-integration-and-qualification-scope).
 
 ## Standalone production qualification boundary
 
@@ -110,6 +116,7 @@ Database-backed generated products, package installation inside the supported ru
 - [Executable CLI requirement traceability](lifecycle/EXECUTABLE_REQUIREMENT_TRACEABILITY.md)
 - [Release supervision and restoration](lifecycle/OPERATIONS_SUPERVISION.md)
 - [Standalone orchestration engine](lifecycle/ORCHESTRATION_ENGINE.md)
+- [CLI migration and retired commands](lifecycle/CLI_MIGRATION.md)
 
 ### Standalone simulation
 
@@ -170,7 +177,7 @@ npm run test:isolation
 npm run test:production
 ```
 
-See the [verification report](05_verification_report.md), required [CI workflow](.github/workflows/ci.yml), and [package qualification](.github/workflows/release-gate.yml). Repository governance is documented in [GITHUB_GOVERNANCE.md](lifecycle/GITHUB_GOVERNANCE.md); a committed ruleset file does not by itself activate the GitHub setting.
+See the [native-editor qualification procedure](lifecycle/EDITOR_QUALIFICATION.md), [contribution guide](CONTRIBUTING.md), [security policy](SECURITY.md), [release process](lifecycle/RELEASE_PROCESS.md), and [verification report](05_verification_report.md), required [CI workflow](.github/workflows/ci.yml), and [package qualification](.github/workflows/release-gate.yml). Repository governance is documented in [GITHUB_GOVERNANCE.md](lifecycle/GITHUB_GOVERNANCE.md); a committed ruleset file does not by itself activate the GitHub setting.
 
 ## Repository map
 

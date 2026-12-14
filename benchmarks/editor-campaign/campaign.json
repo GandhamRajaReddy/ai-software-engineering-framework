@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "campaignId": "native-editor-workshops-local-2026-12-14",
+  "surface": "ChatGPT coding-tool session",
+  "specimen": "examples/editor-workshops",
+  "problem": "benchmarks/editor-campaign/workshops-problem.md",
+  "declaredTrialCount": 1,
+  "reviewAuthority": "self-review",
+  "externalDeployment": false,
+  "vendorEditorTrials": {
+    "antigravity": "NOT_RUN",
+    "codex": "NOT_RUN",
+    "claude-code": "NOT_RUN",
+    "github-copilot": "NOT_RUN"
+  },
+  "scope": "One static directory with local browser, accessibility and HTTP acceptance; not a general reliability measurement.",
+  "resultRecord": "benchmarks/editor-campaign/workshops-report.md"
+}

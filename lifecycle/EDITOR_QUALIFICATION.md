@@ -1,0 +1,53 @@
+# Qualify the actual editor-to-product workflow
+
+The default user journey is unchanged: open the product, initialize with `init --editor`, and give the native coding agent `AI_ENTRYPOINT.md` plus a concrete problem. Qualification measures whether that journey works in the actual client, with its actual tools and permissions.
+
+## Distinguish the evidence
+
+| Evidence | What it establishes |
+| --- | --- |
+| Framework unit/integration tests | Tested coordinator, installer, parser, and failure-handling behavior. |
+| Installed specimen replay | The distributable CLI can take a pre-existing product through the stages, execute real checks, and reject invalid delivery. No model generates new code during the replay. |
+| Native-editor trial | An identified editor/client session builds or modifies a product from its predeclared problem and retains real verification. |
+| External deployment trial | The observed artifact is deployed to a separately identified host, its behavior is checked, and recovery is exercised. |
+
+Do not substitute one row for another. A local ChatGPT coding-tool session is not a Codex, Claude Code, Antigravity, or Copilot client qualification. Token/cost fields stay unavailable unless the client supplies observed telemetry; they must not be guessed or recorded as zero.
+
+## First retained specimen
+
+The [workshop problem](../benchmarks/editor-campaign/workshops-problem.md) declares eight requirements before implementation. The [specimen](../examples/editor-workshops/) is a bounded static directory with real filters, search, details, deep links, keyboard behavior, and an allowlisted HTTP runtime. Its [local record](../benchmarks/editor-campaign/workshops-report.md) preserves successful commands and browser prerequisites that blocked the local trial.
+
+Run its installed-package replay from the framework checkout:
+
+```bash
+npm ci
+npm ci --prefix examples/editor-workshops
+# Install the project's pinned browser through the normal Playwright mechanism.
+cd examples/editor-workshops
+npx --no-install playwright install --with-deps chromium
+cd ../..
+npm run test:editor-product
+```
+
+The runner packs and SHA-256 hashes ASEF, installs it in a fresh temporary directory, initializes a separate product with preserved instructions, follows the public editor CLI, and copies the pre-existing specimen at implementation. It runs actual build, Node TAP, Playwright, axe-core, and npm-audit checks. It maps the predeclared requirements to executed case IDs, records delivery, intentionally changes built output, proves delivery is invalidated, then rebuilds and rechecks within the original rework allowance. This intentional fault is identified separately from accidental product failures.
+
+Results, failed commands, retained observations, tool reports, stage artifacts, and the package digest are written to `editor-qualification-results/` even when a check fails. CI retains those files as a workflow artifact for 30 days. Copy results to durable project evidence storage before artifact expiry when a long-lived qualification record is required. The runner never deploys externally, invokes a paid provider, or creates production-controller authority.
+
+## Native-editor campaign protocol
+
+1. Predeclare the case, problem, requirement IDs, acceptance expectations, permitted stack, hosting scope, time/rework limits, and evaluation procedure. Keep the denominator of all selected trials.
+2. Pin the ASEF package/snapshot digest. Record the actual editor and version, model identity if exposed, tool availability, session start, and human interventions. Keep secrets and private customer data out of public trial records.
+3. Start with a fresh product or an explicitly identified existing application. Attach its entry point and submit the original problem. Retain the transcript or an appropriately redacted session log through the client's supported export mechanism.
+4. Let the native agent perform requirements, design, implementation, verification, and repairs. Preserve its original goal and failed attempts. Do not quietly replace the task with an easier one or hand-code corrections without recording intervention.
+5. Exercise browser journeys, accessible states, security assertions, and production build output. Inspect the actual assertions and report files. Schema-valid reports alone cannot establish semantic completeness.
+6. Interrupt a session and resume from recorded state. Verify that task progress, outstanding failures, and rework limits remain intact.
+7. Deploy only when a specific destination and authorized access are available. Record actual URL/release identity, health and business behavior, rollback/recovery outcome, and an explicit `not-performed` or blocked result otherwise.
+8. Record `passed`, `failed`, `blocked`, or `not-run` for every trial. Separate first-attempt success, bounded-repair success, and human-assisted success. Report all outcomes and available usage/time data.
+
+Start with the workshop/static case in each client. Expand into existing-app changes, REST APIs, authentication, database-backed applications and SaaS only with the corresponding report adapters, realistic acceptance contracts, credentials, data safety and operational prerequisites. Those case families are a roadmap, not qualifications inherited from the skill catalog.
+
+## One editor architecture
+
+The project bridges for Codex, Claude Code, Antigravity and GitHub Copilot all refer to the same entry point, lifecycle, skill registry and CLI. Specialist personas are responsibilities the native agent may follow; they are not a claim that independent processes or reviewers were spawned.
+
+The competing IDE-host MCP proposals in PR #7 and PR #8 are superseded by the native-editor direction. Their branches/diffs preserve useful future ideas: bounded transports, synchronous request expiry, lease-scoped submissions, explicit production denial, and honest unmetered usage. Any future adapter must use one reviewed protocol, reject expired/stale submissions before acceptance, validate configuration paths, and pass a real client startup/assignment canary. It must not create a third competing lifecycle or require another model API for ordinary editor use.

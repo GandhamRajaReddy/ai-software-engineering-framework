@@ -14,6 +14,7 @@ const {
   handleDriftDetect,
   handleGateCheck,
   handlePipeline,
+  handleController,
   handleSignManifest,
   handleCreate,
   handleQualify,
@@ -63,6 +64,13 @@ switch (command) {
     }).catch(err => {
       console.error(err.message || err);
       process.exit(1);
+    });
+    break;
+
+  case 'controller':
+    Promise.resolve().then(() => handleController(args.slice(1))).catch(err => {
+      console.error(err.message || err);
+      process.exitCode = 1;
     });
     break;
 

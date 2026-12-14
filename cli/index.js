@@ -11,7 +11,8 @@ const { scanDirectory, scanFile, formatReportMarkdown } = require('./skillspecto
 const { runVerificationCommandIsolated, verifyFilesystemGrounding, formatVerificationReport } = require('./verification-engine');
 const { detectDrift, formatDriftReportMarkdown } = require('./drift-detector');
 const { checkReleaseGate, formatReleaseGateMarkdown } = require('./release-gate-checker');
-const { OrchestrationEngine, STAGES } = require('./orchestration-engine');
+const { STAGES } = require('./stages-config');
+const { SchemaValidator } = require('./schema-validator');
 const { ManifestSigner } = require('./manifest-signer');
 const { computeSourceTreeHash } = require('./evidence-registry');
 const { AutonomousOrchestrator } = require('../engine/orchestrator/pipeline-manager');
@@ -31,13 +32,13 @@ function printHelp() {
 
 Usage: asef <command> [options]
 
-Editor Website Workflow (Codex, Claude Code, Antigravity):
+Editor Website Workflow (Codex, Claude Code, Antigravity, GitHub Copilot):
   init <projectDir> --editor         Install pinned guidance and preserve project instructions
   editor start|context|status        Start or resume using the model already in your IDE
   editor check|checkpoint|reopen     Record actual host checks and durable stage handoffs
   editor --help                     Show the editor workflow commands and evidence boundary
 
-Core Autonomous Factory Command:
+Standalone Controller (separate provider, isolation and release prerequisites):
   create --problem "..." --dir <path> Build and verify a product in an isolated workspace
     [--mode autonomous|supervised|assisted]
     [--target production|none]
@@ -61,16 +62,13 @@ Deployment Operations:
   deploy rollback                  Restore the prior approved release
   deploy recover                   Reconcile interrupted production operations and restore the approved route
 
-Core Workflow Commands (Orchestration Engine):
-  pipeline start [--problem "..."]  Start a structured lifecycle pipeline run
-  pipeline advance                  Validate current stage gates and advance to next stage
-  pipeline status                   Display living status, active stage, and mermaid chart
-  pipeline resume                   Resume a paused, interrupted, or approved pipeline
-  pipeline pause                    Request a pause and abort cancellable work
-  pipeline reconcile-usage <id>     Confirm uncertain provider usage using --tokens and --estimated-usd
-  pipeline approve <approvalId>     Grant human approval for a pending gated operation
-  pipeline rollback <stageIndex>    Rollback to an earlier stage with safe context recovery
-  pipeline auto-run                 Run the isolated create workflow
+Retained Standalone Run Operations:
+  controller status --dir <path>    Inspect an existing standalone snapshot and journal
+  controller resume --dir <path>    Resume a paused, interrupted, or approved standalone run
+  controller pause --dir <path>     Request a pause and abort cancellable work
+  controller reconcile-usage <id>   Confirm uncertain usage with --tokens and --estimated-usd
+  controller approve <approvalId>   Submit a pending controller operation approval
+  controller --help                Show standalone operations and compatibility guidance
 
 Tool & Audit Commands:
   init [targetDir]                  Scaffold the 6-stage lifecycle & contracts in a project
@@ -93,9 +91,10 @@ Options for evaluate-stack:
   --ai <true|false>                 Require native AI/ML integration (default: false)
 
 Examples:
-  $ asef pipeline start --problem "Build a privacy-first URL shortener"
-  $ asef pipeline advance
-  $ asef pipeline status
+  $ asef init . --editor
+  $ asef editor start --dir . --problem-file problem.md
+  $ asef editor context --dir .
+  $ asef controller status --dir /path/to/standalone-run
   $ asef evaluate-stack --proposed mern --acid true --seo true
   $ asef verify "npm test"
   $ asef scan-skill skills/
@@ -272,65 +271,83 @@ function handleGateCheck(argOrArgs = '.') {
   return result;
 }
 
-function handlePipeline(args = []) {
-  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
-  const subCommand = args[0] ? args[0].toLowerCase() : 'status';
+const CONTROLLER_OPERATIONS = ['status', 'resume', 'pause', 'approve', 'reconcile-usage'];
+const RETIRED_PIPELINE_OPERATIONS = ['start', 'advance', 'next', 'rollback', 'execute', 'run-stage', 'images', 'generate-images'];
 
-  if (subCommand === 'auto-run') return handleCreate(args.slice(1));
-  if (subCommand === 'execute' || subCommand === 'run-stage') {
-    throw new Error('Standalone stage execution is disabled. Use create in an isolated workspace.');
+function _retiredPipelineOperation(operation) {
+  throw new Error(`The legacy pipeline ${operation} operation is retired. Template-stage advancement is not product implementation or verification. ` +
+    'For native editor work use "asef init . --editor", "asef editor start --dir . --problem-file problem.md", and "asef editor context --dir .". ' +
+    'Use "asef create" for a new standalone run or "asef controller resume --dir <path>" for its recovery. Existing state is unchanged. ' +
+    'See lifecycle/CLI_MIGRATION.md.');
+}
+
+function handlePipeline(args = []) {
+  const operation = (args[0] || 'status').toLowerCase();
+  if (RETIRED_PIPELINE_OPERATIONS.includes(operation)) return _retiredPipelineOperation(operation);
+  if (operation === 'auto-run') {
+    console.warn('Compatibility alias: use "asef create" for standalone execution.');
+    return handleCreate(args.slice(1));
   }
-  const engine = ['resume', 'approve', 'pause', 'reconcile-usage'].includes(subCommand) ? null : new OrchestrationEngine(targetDir);
+  console.warn('Compatibility alias: pipeline/orchestrate controls a retained standalone run. Use "asef controller"; native editor progress uses "asef editor".');
+  return handleController(args);
+}
+
+function _requireStandaloneRun(targetDir) {
+  if (fs.existsSync(path.join(targetDir, '.asef/editor/workflow.json')) ||
+      fs.existsSync(path.join(targetDir, '.asef/editor/install.json'))) {
+    throw new Error('This is an editor workspace. Use "asef editor status --dir <path>" and "asef editor context --dir <path>"; controller operations cannot adopt editor state.');
+  }
+  const eventsFile = path.join(targetDir, '.asef/events.jsonl');
+  if (!fs.existsSync(eventsFile)) {
+    throw new Error('No retained standalone controller run exists here. A legacy pipeline snapshot cannot establish controller authority. ' +
+      'Use editor mode for native coding sessions or create a new standalone workspace. Existing files are unchanged.');
+  }
+  const { EventStore } = require('../engine/persistence/event-store');
+  return new EventStore(targetDir).readVerified({ requireNonEmpty: true, requiredEventTypes: ['PIPELINE_CREATED'] });
+}
+
+function _readControllerSnapshot(targetDir) {
+  const filename = path.join(targetDir, '.asef/pipeline-state.json');
+  let state;
+  try {
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024) {
+      throw new Error('Snapshot must be a bounded regular file without links.');
+    }
+    state = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  } catch (error) {
+    throw new Error('Standalone controller snapshot is unreadable or malformed; status did not reset it. Preserve the directory and use "asef controller resume" for journal-based recovery.', { cause: error });
+  }
+  const validation = new SchemaValidator().validate(state, 'pipeline_state_schema.json');
+  if (!validation.valid || state.stages.length !== STAGES.length ||
+      state.stages.some((stage, index) => stage.index !== index || stage.id !== STAGES[index].id)) {
+    throw new Error('Standalone controller snapshot is invalid; status did not reset it. Preserve the directory and use "asef controller resume" for journal-based recovery.');
+  }
+  return state;
+}
+
+function handleController(args = []) {
+  const subCommand = args[0] ? args[0].toLowerCase() : 'status';
+  if (['help', '--help', '-h'].includes(subCommand)) {
+    console.log(`Standalone controller operations:
+  asef create --problem "..." --dir <new-workspace>
+  asef controller status|resume|pause --dir <retained-workspace>
+  asef controller reconcile-usage <id> --dir <path> --tokens <n> --estimated-usd <usd>
+  asef controller approve <approvalId> --dir <path> [approval options]
+
+Native editor sessions use asef init . --editor and asef editor commands.
+Legacy template-stage start/advance/rollback operations are retired.
+Existing pipeline/orchestrate aliases remain only for retained standalone controls.
+See lifecycle/CLI_MIGRATION.md.
+`);
+    return { help: true };
+  }
+  if (RETIRED_PIPELINE_OPERATIONS.includes(subCommand)) return _retiredPipelineOperation(subCommand);
+  if (!CONTROLLER_OPERATIONS.includes(subCommand)) throw new Error(`Unknown standalone controller operation: ${subCommand}. Run asef controller --help.`);
+  const targetDir = path.resolve(process.cwd(), _getFlag(args, '--dir', '.'));
+  const events = _requireStandaloneRun(targetDir);
 
   switch (subCommand) {
-    case 'start': {
-      let problem = '';
-      let stack = 'mern';
-      if (args.includes('--problem')) {
-        problem = args[args.indexOf('--problem') + 1] || '';
-      }
-      if (args.includes('--stack')) {
-        stack = args[args.indexOf('--stack') + 1] || 'mern';
-      }
-
-      const res = engine.startPipeline(problem, { proposedStack: stack });
-      console.log(`\n🚀 Orchestration Pipeline Started: "${res.state.projectName}"`);
-      console.log(`📍 Current Stage: Stage 0 (${res.currentStage.name})`);
-      console.log(`👤 Assigned Agent: ${res.currentStage.agent}`);
-      console.log(`\n${res.handoff}`);
-      return res;
-    }
-
-    case 'advance':
-    case 'next': {
-      const res = engine.advanceStage();
-      if (res.success) {
-        if (res.completed) {
-          console.log(`\n🎉 ${res.message}`);
-        } else {
-          console.log(`\n✅ Gate Passed! Transitioned from Stage ${res.previousStage.index} to Stage ${res.currentStage.index} (${res.currentStage.name})`);
-          console.log(`👤 Active Persona: ${res.currentStage.agent}`);
-          console.log(`\n${res.handoff}`);
-        }
-      } else {
-        console.error(`\n⛔ Gate Check Failed for Stage ${res.stage.index} (${res.stage.name}):`);
-        for (const err of res.remediation) {
-          console.error(`   - ❌ ${err}`);
-        }
-        console.log(`\nRemediate the failing items above before re-running "asef pipeline advance".`);
-      }
-      return res;
-    }
-
-    case 'rollback': {
-      const target = args[1] !== undefined && !args[1].startsWith('--') ? parseInt(args[1], 10) : 0;
-      const res = engine.rollbackToStage(target);
-      console.log(`\n⏪ Pipeline Rolled Back to Stage ${res.currentStage.index} (${res.currentStage.name})`);
-      console.log(`👤 Active Persona: ${res.currentStage.agent}`);
-      console.log(`\n${res.handoff}`);
-      return res;
-    }
-
     case 'pause': {
       const orchestrator = new AutonomousOrchestrator(targetDir);
       const state = orchestrator.pause('Paused via CLI');
@@ -363,7 +380,7 @@ function handlePipeline(args = []) {
     case 'approve': {
       const approvalId = args[1];
       if (!approvalId) {
-        console.error('Error: Specify approval ID: asef pipeline approve <approvalId> [--dir <dir>] [--approver <name>] [--role <role>] [--token <hmac>]');
+        console.error('Error: Specify approval ID: asef controller approve <approvalId> [--dir <dir>] [--approver <name>] [--role <role>] [--token <hmac>]');
         process.exit(1);
       }
       const approver = _getFlag(args, '--approver', process.env.ASEF_OPERATOR_ID || process.env.USER || process.env.USERNAME || 'authorized-operator');
@@ -372,7 +389,7 @@ function handlePipeline(args = []) {
       const grant = !args.includes('--reject');
       const orchestrator = new AutonomousOrchestrator(targetDir);
       const rec = orchestrator.approve(approvalId, grant, approver, _getFlag(args, '--comment', ''), { token, role });
-      console.log(`\n${grant ? '✅ Approved' : '⛔ Rejected'} request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef pipeline resume" to continue.`);
+      console.log(`\n${grant ? '✅ Approved' : '⛔ Rejected'} request ${rec.id} (${rec.operation}) by ${rec.approver}${rec.authenticated ? ' [Authenticated]' : ''}. Run "asef controller resume" to continue.`);
       return rec;
     }
 
@@ -399,24 +416,11 @@ function handlePipeline(args = []) {
       });
     }
 
-    case 'images':
-    case 'generate-images': {
-      const theme = args.includes('--theme') ? args[args.indexOf('--theme') + 1] : 'dark-tech';
-      console.log(`\n🎨 Generating high-end project visual suite [Theme: ${theme}]...`);
-      const res = engine.generateProjectImages({ theme });
-      console.log(`\n✅ ${res.summary}`);
-      for (const img of res.images) {
-        console.log(`   - [${img.type}] ${img.relative}`);
-      }
-      return res;
-    }
-
-    case 'status':
-    default: {
-      const state = engine.getState();
+    case 'status': {
+      const state = _readControllerSnapshot(targetDir);
       const control = new AutonomousOrchestrator(targetDir).lifecycle.readControl();
       if (control.request && !control.request.acknowledgedAt) console.log('Pause requested. Waiting for controller acknowledgement.');
-      console.log(`\n📊 Pipeline Status: ${state.projectName}`);
+      console.log(`\n📊 Standalone Controller Status: ${state.projectName}`);
       if (state.lifecycleState) {
         console.log(`   Lifecycle State: ${state.lifecycleState}`);
       }
@@ -435,7 +439,7 @@ function handlePipeline(args = []) {
       if (pendingApprovals.length > 0) {
         console.log(`\n⏳ Pending Approvals (${pendingApprovals.length}):`);
         for (const a of pendingApprovals) {
-          console.log(`   - ${a.id}: ${a.operation} (${a.reason}) -> run "asef pipeline approve ${a.id}"`);
+          console.log(`   - ${a.id}: ${a.operation} (${a.reason}) -> run "asef controller approve ${a.id}"`);
         }
       }
 
@@ -454,7 +458,9 @@ function handlePipeline(args = []) {
         } catch (e) { /* ignore */ }
       }
 
-      console.log(`\nLiving dashboard updated in ACTIVE_PIPELINE.md`);
+      console.log(`\nSnapshot recorded at: ${state.updatedAt}`);
+      console.log(`Verified journal: ${events.length} events; latest event ${events.at(-1).type} at ${events.at(-1).timestamp}`);
+      console.log('Status is a read-only inspection. A snapshot can lag the journal after interruption; controller resume performs recovery.');
       return state;
     }
   }
@@ -587,7 +593,7 @@ async function handleCreate(args = []) {
   const entries = fs.readdirSync(targetDir, { withFileTypes: true });
   if (entries.some(entry => entry.name !== '.asef' || !entry.isDirectory() ||
       fs.readdirSync(path.join(targetDir, entry.name)).length > 0)) {
-    throw new Error('The output workspace is not empty. Use pipeline resume for an existing run.');
+    throw new Error('The output workspace is not empty. Use controller resume for an existing standalone run.');
   }
 
   const orchestrator = new AutonomousOrchestrator(targetDir, {
@@ -829,6 +835,7 @@ module.exports = {
   handleDriftDetect,
   handleGateCheck,
   handlePipeline,
+  handleController,
   handleSignManifest,
   handleCreate,
   handleQualify,

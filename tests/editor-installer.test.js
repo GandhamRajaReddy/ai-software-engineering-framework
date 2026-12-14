@@ -21,8 +21,13 @@ function fixture(t) {
 test('editor installation preserves a website and existing instructions, then repeats without rewriting', t => {
   const { projectDir } = fixture(t);
   const original = { 'AGENTS.md': Buffer.from('# Project rules\r\nPreserve this convention.\r\n'),
-    'CLAUDE.md': Buffer.from('Custom instructions without a final newline'), 'GEMINI.md': Buffer.from('# Gemini project rules\n') };
-  for (const [filename, bytes] of Object.entries(original)) fs.writeFileSync(path.join(projectDir, filename), bytes);
+    'CLAUDE.md': Buffer.from('Custom instructions without a final newline'), 'GEMINI.md': Buffer.from('# Gemini project rules\n'),
+    '.github/copilot-instructions.md': Buffer.from('# Existing Copilot conventions\r\nKeep these exact bytes.\r\n') };
+  for (const [filename, bytes] of Object.entries(original)) {
+    fs.mkdirSync(path.dirname(path.join(projectDir, filename)), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, filename), bytes);
+  }
+  fs.writeFileSync(path.join(projectDir, '.github', 'unrelated.yml'), 'retained: true\n');
   fs.chmodSync(path.join(projectDir, 'CLAUDE.md'), 0o600);
   fs.chmodSync(path.join(projectDir, 'AGENTS.md'), 0o660);
   const appBytes = fs.readFileSync(path.join(projectDir, 'package.json'));
@@ -37,6 +42,8 @@ test('editor installation preserves a website and existing instructions, then re
     assert.match(installed.toString(), /ASEF EDITOR BEGIN/);
   }
   assert.match(fs.readFileSync(path.join(projectDir, 'CLAUDE.md'), 'utf8'), /^@AI_ENTRYPOINT\.md$/m);
+  assert.match(fs.readFileSync(path.join(projectDir, '.github', 'copilot-instructions.md'), 'utf8'), /\[AI_ENTRYPOINT\.md\]\(\.\.\/AI_ENTRYPOINT\.md\)/);
+  assert.equal(fs.readFileSync(path.join(projectDir, '.github', 'unrelated.yml'), 'utf8'), 'retained: true\n');
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(projectDir, 'CLAUDE.md')).mode & 0o777, 0o600);
   if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(projectDir, 'AGENTS.md')).mode & 0o777, 0o660);
   const pin = fs.readFileSync(first.manifestPath);
@@ -46,10 +53,53 @@ test('editor installation preserves a website and existing instructions, then re
   assert.deepEqual(fs.readFileSync(first.manifestPath), pin);
   assert.equal(fs.statSync(first.manifestPath).mtimeMs, before);
   assert.equal(fs.readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8').match(/ASEF EDITOR BEGIN/g).length, 1);
+  assert.equal(fs.readFileSync(path.join(projectDir, '.github', 'copilot-instructions.md'), 'utf8').match(/ASEF EDITOR BEGIN/g).length, 1);
   fs.appendFileSync(path.join(projectDir, 'AGENTS.md'), '\nA newly added project rule.\n');
+  fs.appendFileSync(path.join(projectDir, '.github', 'copilot-instructions.md'), '\nA new Copilot project rule.\n');
   assert.equal(verifyEditorInstallation(projectDir).frameworkDigest, first.frameworkDigest);
   installEditorProject(projectDir);
   assert.match(fs.readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8'), /newly added project rule/);
+  assert.match(fs.readFileSync(path.join(projectDir, '.github', 'copilot-instructions.md'), 'utf8'), /new Copilot project rule/);
+});
+
+test('Copilot bridge is installed in a fresh project and detects modified or missing managed instructions', t => {
+  const { projectDir } = fixture(t);
+  const installed = installEditorProject(projectDir);
+  const filename = path.join(projectDir, '.github', 'copilot-instructions.md');
+  assert.ok(installed.manifest.bridges['.github/copilot-instructions.md']);
+  const original = fs.readFileSync(filename, 'utf8');
+  assert.match(original, /\[AI_ENTRYPOINT\.md\]\(\.\.\/AI_ENTRYPOINT\.md\)/);
+  fs.writeFileSync(filename, original.replace('../AI_ENTRYPOINT.md', '../unrelated.md'));
+  assert.throws(() => verifyEditorInstallation(projectDir), /bridge.*modified|bridge.*missing/i);
+  fs.writeFileSync(filename, original);
+  verifyEditorInstallation(projectDir);
+  fs.rmSync(filename);
+  assert.throws(() => installEditorProject(projectDir), /ENOENT|bridge.*missing/i);
+  assert.equal(fs.existsSync(filename), false);
+});
+
+test('Copilot nested parent links, hardlinked files, and non-directory parents are rejected before writes', t => {
+  const { root, projectDir } = fixture(t);
+  const outside = path.join(root, 'external-config');
+  fs.mkdirSync(outside);
+  const outsideFile = path.join(outside, 'copilot-instructions.md');
+  fs.writeFileSync(outsideFile, 'Preserve external instructions.');
+  const parent = path.join(projectDir, '.github');
+  fs.symlinkSync(outside, parent, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => installEditorProject(projectDir), /symlink|unsafe/i);
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'Preserve external instructions.');
+  assert.equal(fs.existsSync(path.join(projectDir, '.asef')), false);
+  fs.unlinkSync(parent);
+  fs.writeFileSync(parent, 'Not a directory.');
+  assert.throws(() => installEditorProject(projectDir), /directory|path type/i);
+  assert.equal(fs.readFileSync(parent, 'utf8'), 'Not a directory.');
+  assert.equal(fs.existsSync(path.join(projectDir, '.asef')), false);
+  fs.unlinkSync(parent);
+  fs.mkdirSync(parent);
+  fs.linkSync(outsideFile, path.join(parent, 'copilot-instructions.md'));
+  assert.throws(() => installEditorProject(projectDir), /hardlink|unsafe/i);
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'Preserve external instructions.');
+  assert.equal(fs.existsSync(path.join(projectDir, '.asef')), false);
 });
 
 test('the pinned snapshot is portable and its actual CLI works after its source is removed', t => {
@@ -62,6 +112,7 @@ test('the pinned snapshot is portable and its actual CLI works after its source 
   fs.rmSync(sourceProject, { recursive: true, force: true });
   const verified = verifyEditorInstallation(projectDir);
   assert.equal(verified.frameworkDigest, installed.frameworkDigest);
+  assert.match(fs.readFileSync(path.join(projectDir, '.github', 'copilot-instructions.md'), 'utf8'), /\.\.\/AI_ENTRYPOINT\.md/);
   for (const filename of ['bin/asef.js', 'cli/stack-evaluator.js', 'engine/registries/skill-registry.js',
     'lifecycle/00_PROBLEM_INGESTION.md', 'skills/frontend-design/SKILL.md']) {
     assert.ok(fs.statSync(path.join(verified.frameworkRoot, filename)).isFile(), filename);
@@ -207,6 +258,28 @@ test('a concurrent instruction edit is preserved if it arrives after snapshot pu
   assert.throws(() => installEditorProject(projectDir), /instructions changed/);
   assert.equal(fs.readFileSync(rules, 'utf8'), 'New project rules from another editor.');
   assert.equal(fs.existsSync(path.join(projectDir, '.asef', 'editor', 'install.json')), false);
+});
+
+test('a Copilot parent replaced after snapshot publication cannot redirect the managed write', t => {
+  const { root, projectDir } = fixture(t);
+  const parent = path.join(projectDir, '.github');
+  const outside = path.join(root, 'unrelated-instructions');
+  fs.mkdirSync(parent);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'copilot-instructions.md'), 'Keep external instructions.');
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    const result = rename(from, to);
+    if (to === path.join(projectDir, '.asef', 'framework')) {
+      fs.rmdirSync(parent);
+      fs.symlinkSync(outside, parent, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    return result;
+  });
+  assert.throws(() => installEditorProject(projectDir), /interrupted.*symlink/s);
+  assert.equal(fs.readFileSync(path.join(outside, 'copilot-instructions.md'), 'utf8'), 'Keep external instructions.');
+  assert.equal(fs.existsSync(path.join(projectDir, '.asef', 'editor', 'install.json')), false);
+  assert.ok(fs.existsSync(path.join(projectDir, '.asef', 'editor-install.pending.json')));
 });
 
 test('missing installation authority cannot recreate an existing editor workflow', t => {

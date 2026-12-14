@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "digestEncoding": "utf8-lf",
+  "exceptions": [
+    {
+      "filename": "cli/skillspector-scanner.js",
+      "ruleId": "SEC-001",
+      "lineNumber": 17,
+      "lineSha256": "eddc857417ea9e936e67fb93bfb0bb9027a2561843e2184342d26e327943dbe3",
+      "fileSha256": "6623d559eb0cb4bd06a3c7859bc6120e6ac082bf12bd983a80298aa4d025ae77",
+      "reason": "Reviewed scanner rule expression containing its own detection vocabulary; this exception applies to this definition only."
+    },
+    {
+      "filename": "cli/skillspector-scanner.js",
+      "ruleId": "SEC-005",
+      "lineNumber": 48,
+      "lineSha256": "3ebb0e6c62c5cb219fbffc72a229525640ccfa32341e21e9af5e6fb06eea58fd",
+      "fileSha256": "6623d559eb0cb4bd06a3c7859bc6120e6ac082bf12bd983a80298aa4d025ae77",
+      "reason": "Reviewed scanner metadata describing the behavior detected by its rule; this exception applies to this description only."
+    },
+    {
+      "filename": "cli/skillspector-scanner.js",
+      "ruleId": "SEC-005",
+      "lineNumber": 49,
+      "lineSha256": "aa27799908f2d854ed239b0db2be3445442cf22593ecbf7a5eca5c7e4d32dffb",
+      "fileSha256": "6623d559eb0cb4bd06a3c7859bc6120e6ac082bf12bd983a80298aa4d025ae77",
+      "reason": "Reviewed scanner rule expression containing its own detection vocabulary; this exception applies to this definition only."
+    }
+  ]
+}

@@ -1,11 +1,24 @@
-name: NVIDIA SkillSpector Security Gate
+name: SkillSpector Runtime Security Gate
 
 on:
   pull_request:
     paths:
       - 'skills/**'
       - 'agents/**'
+      - 'anti_hallucination/**'
+      - 'benchmarks/**'
+      - 'bin/**'
+      - 'cli/**'
+      - 'contracts/**'
+      - 'engine/**'
+      - 'operations/**'
+      - 'resources/**'
+      - 'scripts/**'
+      - '.github/**'
       - '.mcp.json'
+
+permissions:
+  contents: read
 
 jobs:
   skillspector:
@@ -14,12 +27,14 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
 
       - name: Execute SkillSpector Scanner
-        run: node bin/asef.js scan-skill skills/
+        run: node scripts/runtime-security-scan.js
