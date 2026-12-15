@@ -1,0 +1,109 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const { admit, eligibleBatch, verifyArchitecture } = require('../engine/editor/architecture');
+const { parseEditorReport } = require('../engine/editor/reports');
+const { checkProjectSecrets } = require('../engine/editor/secret-policy');
+const input = require('./dynamic/architecture.json');
+const decide = patch => admit({ ...input, ...patch }, 'Add to cart', ['REQ-001'], false);
+
+test('architecture admission preserves constraints, compares candidates and separates development support', () => {
+  const result = decide({});
+  assert.equal(result.stack, 'django-drf');
+  assert.equal(result.ranking.length, 6);
+  assert.throws(() => decide({ requiredStack: 'mern' }), /conflict/);
+  assert.throws(() => decide({ existingStack: 'springboot-enterprise' }), /migration/);
+  assert.throws(() => decide({ constraints: {} }), /explicit/);
+  assert.throws(() => decide({ capabilities: [...input.capabilities, 'worker'] }), /unsupported/);
+  assert.throws(() => decide({ journeys: [] }), /journey/);
+  assert.throws(() => decide({ stack: 'static', profile: 'static-site-v1', requiredStack: null, capabilities: ['browser'] }), /dynamic/);
+  const dev = decide({ profile: 'development-only', stack: 'mern', requiredStack: 'mern' });
+  assert.throws(() => verifyArchitecture(dev), /development-only/);
+});
+
+test('all journey layers must map to selected reports for the exact contract', () => {
+  const decision = { ...decide({}), journeys: input.journeys, contractDigest: 'a'.repeat(64) };
+  const build = { files: [{ path: 'dist/app.js', sha256: '1'.repeat(64) }] };
+  const records = decision.evidence.map(format => ({ id: format, kind: 'browser', report: { format, summary: { contractDigest: decision.contractDigest, cases: [{ scripts: [build.files[0].sha256] }] } } }));
+  const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:REQ-001' }));
+  const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: 'REQ-001', cases }] };
+  verifyArchitecture(decision, mapping, records, build);
+  assert.throws(() => verifyArchitecture({ ...decision, contractDigest: 'b'.repeat(64) }, mapping, records, build), /changed/);
+  assert.throws(() => verifyArchitecture(decision, mapping, records, { files: [] }), /served scripts/);
+  cases.shift();
+  assert.throws(() => verifyArchitecture(decision, mapping, records, build), /pytest/);
+  mapping.checks[0].observationIds.pop();
+  assert.throws(() => verifyArchitecture(decision, mapping, records, build), /npm-audit/);
+});
+
+test('scheduler defers dependent tasks, case aliases and concurrent migrations', () => {
+  const task = (id, file, dependsOn = []) => ({ id, files: [file], dependsOn, status: 'pending' });
+  const tasks = [task('a','api/migrations/001.py'), task('b','ui.jsx'), task('c','UI.jsx'),
+    task('d','other/migrations/002.py'), task('e','journey.js',['b'])];
+  assert.deepEqual(eligibleBatch(tasks).map(t => t.id), ['a','b']);
+  tasks[1].status = 'completed';
+  assert.deepEqual(eligibleBatch(tasks).map(t => t.id), ['a','c','e']);
+});
+
+test('pytest demands executed calls, complete collection and clean phases', () => {
+  const phase = { outcome: 'passed', duration: 0.1 };
+  const value = { exitcode: 0, created: 1, duration: 1, collectors: [{ outcome: 'passed', result: [] }],
+    summary: { total: 1, collected: 1, passed: 1 }, tests: [{ nodeid: 'x.py::test_value', outcome: 'passed', setup: phase, call: phase, teardown: phase }] };
+  const parse = data => parseEditorReport('pytest-json', 'test', JSON.stringify(data)).passed;
+  assert.equal(parse(value), true);
+  assert.equal(parse({ ...value, tests: [{ ...value.tests[0], call: undefined }] }), false);
+  assert.equal(parse({ ...value, collectors: [{ outcome: 'failed' }] }), false);
+  assert.equal(parse({ ...value, summary: { ...value.summary, skipped: 1 } }), false);
+  assert.throws(() => parse({ ...value, tests: [] }));
+});
+
+test('Bandit rejects unscanned files, suppressions and tool errors', () => {
+  const metric = { loc: 4, nosec: 0, skipped_tests: 0, 'SEVERITY.LOW': 0, 'SEVERITY.MEDIUM': 0,
+    'SEVERITY.HIGH': 0, 'SEVERITY.UNDEFINED': 0 };
+  const parse = patch => parseEditorReport('bandit-json', 'security', JSON.stringify({
+    generated_at: new Date().toISOString(), metrics: { _totals: metric, 'app.py': metric }, results: [], errors: [], ...patch })).passed;
+  assert.equal(parse({}), true);
+  assert.equal(parse({ errors: ['collection error'] }), false);
+  assert.equal(parse({ metrics: { _totals: metric, 'app.py': { ...metric, nosec: 1 } } }), false);
+  assert.throws(() => parse({ metrics: {} }));
+});
+
+test('project exclusions preserve existing rules and forced staging blocks credentials without printing them', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-secret-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'keep-me');
+  require('../engine/editor/installer').installEditorProject(root);
+  assert.equal(git('check-ignore', 'keep-me', '.env.production', 'api/.env.qa', '.env.example').trim().split('\n').length, 3);
+  fs.writeFileSync(path.join(root, '.env.production'), 'fixture');
+  git('add', '-f', '.env.production');
+  assert.throws(() => checkProjectSecrets(root), /Git index/);
+  git('rm', '--cached', '.env.production');
+  fs.writeFileSync(path.join(root, 'settings.txt'), 'postgresql://user:fixture@localhost/db');
+  git('add', 'settings.txt');
+  assert.throws(() => checkProjectSecrets(root), error => /staged/.test(error.message) && !error.message.includes('fixture'));
+});
+
+test('persistent journeys require explicit ownership evidence', () => {
+  const result = { id: 'REQ-001', scripts: ['a'.repeat(64)], denied: true, mutation: true, persisted: true, fresh: true };
+  const parse = patch => parseEditorReport('postgres-journey-json', 'browser', JSON.stringify({
+    schemaVersion: 1, contractDigest: 'f'.repeat(64), results: [{ ...result, ...patch }]
+  })).passed;
+  assert.equal(parse({}), false);
+  assert.equal(parse({ ownership: false }), false);
+  assert.equal(parse({ ownership: true }), true);
+});
+
+test('reviewer contract rejects ambiguous IDs and fields that a probe cannot observe', () => {
+  const { validateDynamicContract } = require('../engine/editor/architecture');
+  const contract = require('./dynamic/reviewer.json');
+  validateDynamicContract(contract);
+  assert.throws(() => validateDynamicContract({ ...contract, requirementIds: ['REQ-001','REQ-001'] }));
+  assert.throws(() => validateDynamicContract({ ...contract, journeys: [{ ...contract.journeys[0], amount: 5 }] }));
+  assert.throws(() => validateDynamicContract({ ...contract, browserOnly: ['REQ-001'] }));
+  assert.throws(() => validateDynamicContract({ ...contract, payment: true }));
+});

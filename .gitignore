@@ -9,8 +9,9 @@ venv/
 
 # Environment Variables
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.sample
 *.pem
 *.key
 

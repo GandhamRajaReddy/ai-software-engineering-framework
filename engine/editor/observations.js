@@ -328,6 +328,15 @@ async function observeEditorCommand(projectDir, options = {}) {
       options.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') || arg.length > 16384) ||
       JSON.stringify(options.argv).length > 65536) throw new Error('Specify a valid editor check kind and a bounded executable argument array.');
   rejectCredentialArguments(options.argv);
+  if (['pytest-json', 'bandit-json', 'postgres-journey-json'].includes(options.reportFormat)) {
+    const [python, ...args] = options.argv;
+    const module = options.reportFormat === 'pytest-json' ? 'pytest' : 'bandit';
+    const valid = options.reportFormat === 'postgres-journey-json'
+      ? JSON.stringify(args) === JSON.stringify(['-I', '.asef/framework/engine/editor/postgres_journey.py']) &&
+        (options.report ?? 'stdout') === 'stdout'
+      : args[0] === '-m' && args[1] === module;
+    if (!['python', 'python3'].includes(python) || !valid) throw new Error('Use the documented direct Python tool invocation.');
+  }
   let runner;
   const runnerImage = isolated ? process.env.ASEF_RUNNER_IMAGE : undefined;
   if (isolated) {
@@ -345,6 +354,14 @@ async function observeEditorCommand(projectDir, options = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 900000) throw new Error('Editor check timeout must be 50–900000 milliseconds.');
   verifyEditorInstallation(projectDir);
   const root = fs.realpathSync(projectDir);
+  if (options.reportFormat === 'postgres-journey-json') {
+    // Check the pinned external contract before letting a probe mutate its fixture.
+    const state = require('./workflow').getEditorStatus(root);
+    if (state.currentStage !== 5 || state.stages[5].status === 'COMPLETED' || state.stale.length ||
+        !state.stages[2].architecture?.evidence?.includes('postgres-journey-json')) {
+      throw new Error('The persistence probe requires current stage 5 inputs and a compatible architecture.');
+    }
+  }
   const preparedReport = reports.prepareEditorReport(root, options);
   ensureDirectory(root, '.asef/editor/observations');
   const lockPath = safePath(root, '.asef/editor/observations.lock', { missing: true });

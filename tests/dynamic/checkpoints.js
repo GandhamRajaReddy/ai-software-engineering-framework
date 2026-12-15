@@ -1,0 +1,56 @@
+// Run against the installed CLI in the disposable product root.
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['.asef/framework/bin/asef.js', 'editor', ...args],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 2 ** 21 }));
+const write = (name, value) => fs.writeFileSync('.asef/editor/artifacts/' + name,
+  typeof value === 'string' ? value : JSON.stringify(value));
+const checkpoint = (stage, extra = {}) => {
+  write('checkpoint.json', { schemaVersion: 1, stage, summary: 'Disposable cart replay stage ' + stage, blockers: [], ...extra });
+  return cli('checkpoint', '--record', '.asef/editor/artifacts/checkpoint.json');
+};
+if (process.argv[2] === 'plan') {
+  write('00_problem_statement.md', 'Add to cart using Django and PostgreSQL.');
+  checkpoint(0);
+  write('01_requirements_spec.md', 'REQ-001: Authenticate, increment cart quantity and restore after reload.');
+  checkpoint(1);
+  write('02_architecture_spec.md', 'React consumes a session-protected Django REST endpoint backed by PostgreSQL.');
+  write('02_tech_decision_record.md', 'Django sessions avoid a separate authentication service.');
+  write('02_design_brief.md', 'A keyboard accessible cart button and quantity output.');
+  checkpoint(2);
+  const tasks = [['server.py'], ['cart.jsx'], ['test_cart.py', 'cart.spec.js']].map((files, index) => ({
+    id: 'TASK-00' + (index + 1), files, requirementIds: ['REQ-001'], status: 'pending',
+    checks: ['Run installed acceptance suite'], dependsOn: [], skills: ['webapp-testing']
+  }));
+  write('03_implementation_plan.md', 'Independent server, client and test work against the approved contract.');
+  write('tasks.json', { schemaVersion: 1, requirements: ['REQ-001'], tasks });
+  checkpoint(3);
+  assert.equal(cli('context').readyBatch.length, 3);
+  write('04_patch_contract.md', 'Replayed checked-in cart fixture, no live generation.');
+  checkpoint(4, { tasks: tasks.map(({ id }) => ({ id, status: 'completed', summary: 'Fixture installed' })) });
+} else {
+  const records = process.argv.slice(2).map(file => JSON.parse(fs.readFileSync(file)));
+  const checks = [...new Set(records.map(r => r.kind))].map(kind => ({
+    kind, observationIds: records.filter(r => r.kind === kind).map(r => r.id)
+  }));
+  const cases = records.filter(r => ['browser','test'].includes(r.kind)).map(r => ({
+    observationId: r.id, caseId: r.report.summary.cases[0].id
+  }));
+  write('verification.json', { schemaVersion: 2, requirements: [{ id: 'REQ-001', cases }], checks });
+  write('05_verification_report.md', 'Local cart evidence only. No production deployment.');
+  const status = checkpoint(5);
+  assert.equal(status.verificationStatus, 'EDITOR_CHECKS_PASSED');
+  assert.equal(status.productionReady, false);
+  assert.equal(status.acceptancePolicy.profile, 'python-react-postgres-single-host-v1');
+  const values = fs.readFileSync('.env.asef-test', 'utf8').split('\n')
+    .filter(line => /^(DB_PASSWORD|SESSION_ID|OTHER_SESSION_ID)=/.test(line)).map(line => line.split('=')[1]);
+  assert.equal(values.length, 3);
+  for (const dir of ['.asef/editor/observations', 'dist']) {
+    for (const name of fs.readdirSync(dir)) {
+      const bytes = fs.readFileSync(dir + '/' + name);
+      if (values.some(value => bytes.includes(value))) throw Error('Test credential in evidence or build.');
+    }
+  }
+  console.log(status.verificationStatus);
+}

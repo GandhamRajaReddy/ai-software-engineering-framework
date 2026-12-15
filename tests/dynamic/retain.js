@@ -1,0 +1,31 @@
+// Retain only identities and outcomes, including failed attempts. No raw reports,
+// command lines, browser traces, environment variables or product data.
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+
+const root = path.resolve(__dirname, '../../editor-qualification-results');
+const directory = '.asef/editor/observations';
+const attempts = [];
+if (fs.existsSync(directory)) {
+  for (const filename of fs.readdirSync(directory).filter(name => /^OBS-[a-f0-9-]+\.json$/.test(name))) {
+    const record = JSON.parse(fs.readFileSync(path.join(directory, filename)));
+    const { sequence, id, sourceHash, commandDigest, exitCode, passed, startedAt, finishedAt } = record;
+    attempts.push({ sequence, id, sourceHash, commandDigest, exitCode, passed, startedAt, finishedAt,
+      format: record.reportRequest?.format, reportHash: record.report?.sha256, cases: record.report?.summary.caseCount });
+  }
+}
+const workflow = '.asef/editor/workflow.json';
+const state = fs.existsSync(workflow) ? JSON.parse(fs.readFileSync(workflow)) : null;
+const checks = attempts.filter(a => ['pytest-json','npm-audit-json','bandit-json'].includes(a.format));
+const result = {
+  observedCheckOverlap: checks.some(a => checks.some(b => a !== b &&
+    Date.parse(a.startedAt) < Date.parse(b.finishedAt) && Date.parse(b.startedAt) < Date.parse(a.finishedAt))),
+  trial: 'local-disposable-cart', productionQualified: false, vendorEditorQualified: false,
+  reviewerDigest: state?.acceptancePolicy?.sha256,
+  frameworkDigest: state?.frameworkDigest, contractDigest: state?.stages[2].artifacts['architecture.json'],
+  status: process.argv[2] === '0' && state?.stages[5].status === 'COMPLETED' ? 'EDITOR_CHECKS_PASSED' : 'FAILED',
+  attempts: attempts.sort((a,b) => a.sequence - b.sequence)
+};
+fs.mkdirSync(root, { recursive: true });
+fs.writeFileSync(path.join(root, 'cart-' + randomUUID() + '.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });

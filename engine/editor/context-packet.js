@@ -81,7 +81,7 @@ function buildContextPacket(context, { budgetBytes = DEFAULT_BUDGET } = {}) {
   const requirements = path.join(context.artifactDir, '01_requirements_spec.md');
   if (context.currentStage >= 2) required.push(reference(root, requirements, 'requirements-and-acceptance'));
   if (context.currentStage >= 3) {
-    for (const name of ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md']) {
+    for (const name of ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md', 'architecture.json']) {
       required.push(reference(root, path.join(context.artifactDir, name), 'approved-design'));
     }
   }
@@ -101,6 +101,7 @@ function buildContextPacket(context, { budgetBytes = DEFAULT_BUDGET } = {}) {
     goal: context.goal, currentStage: context.currentStage, status: context.status,
     limits: context.limits, blockers: context.blockers, stale: context.stale,
     ...(context.acceptanceProfile ? { acceptanceProfile: context.acceptanceProfile } : {}),
+    architecture: context.architecture, readyTaskIds: context.readyBatch?.map(task => task.id),
     nextTask: context.nextTask, nextAction: context.handoff.nextAction,
     requiredReferences: deduplicate(required),
     sourceReferences: (context.nextTask?.files || []).map(filename => sourceReference(root, filename)),

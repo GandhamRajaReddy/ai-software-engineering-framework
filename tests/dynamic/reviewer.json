@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "profile": "python-react-postgres-single-host-v1",
+  "requirementIds": ["REQ-001"],
+  "journeys": [
+    { "id": "REQ-001", "page": "/", "api": "/api/cart/", "table": "cart",
+      "owner": "owner_id", "quantity": "quantity", "button": "add", "display": "count" }
+  ]
+}

@@ -9,6 +9,7 @@ const MAX_CASES = 2000;
 const MAX_BUILD_ENTRIES = 4000;
 const MAX_BUILD_DEPTH = 32;
 const FORMATS = Object.freeze({
+  'pytest-json': ['test'], 'bandit-json': ['security'], 'postgres-journey-json': ['browser'],
   'node-test-tap': ['test'], 'playwright-json': ['test', 'browser'],
   'axe-json': ['accessibility'], 'npm-audit-json': ['security'], 'build-files': ['build']
 });
@@ -174,11 +175,55 @@ function parseAudit(value, kind) {
     scope: 'Known dependency advisories only; application security assertions and configuration review remain necessary.' });
 }
 
+function parsePytest(value, kind) {
+  const tests = array(value?.tests, 'pytest tests');
+  const collectors = array(value.collectors, 'pytest collectors');
+  const summary = value.summary;
+  if (!Number.isFinite(value.created) || !Number.isFinite(value.duration) || value.duration < 0 ||
+      !collectors.length || !integer(value.exitcode) || summary?.total !== tests.length ||
+      summary.collected !== tests.length || !integer(summary.passed)) fail('Invalid or incomplete pytest summary.');
+  const cases = tests.map(item => {
+    const title = text(item.nodeid);
+    const passed = item.outcome === 'passed' && ['setup', 'call', 'teardown'].every(key =>
+      item[key]?.outcome === 'passed' && Number.isFinite(item[key].duration) && item[key].duration >= 0 && !item[key].wasxfail);
+    return { id: 'pytest:' + title, title, status: passed ? 'passed' : 'failed' };
+  });
+  return finish('pytest-json', kind, cases, { globalFailure: value.exitcode !== 0 || summary.passed !== tests.length ||
+    Object.keys(summary).some(key => !['total','collected','passed'].includes(key) && summary[key] !== 0) ||
+    collectors.some(c => c.outcome !== 'passed' || !Array.isArray(c.result)) });
+}
+
+function parseBandit(value, kind) {
+  const totals = value?.metrics?._totals;
+  const clean = metric => integer(metric?.loc) && metric.nosec === 0 && metric.skipped_tests === 0 &&
+    ['LOW','MEDIUM','HIGH','UNDEFINED'].every(level => metric['SEVERITY.' + level] === 0);
+  if (!Number.isFinite(Date.parse(value?.generated_at)) || !integer(totals?.loc) || !totals.loc) fail('Missing Bandit scan metrics.');
+  const files = Object.entries(value.metrics).filter(([name]) => name !== '_totals');
+  return finish('bandit-json', kind, files.map(([name, metric]) => ({
+    id: 'bandit:' + name, title: name, status: clean(metric) ? 'passed' : 'failed'
+  })), { globalFailure: !clean(totals) || array(value.errors, 'scan errors').length > 0 ||
+    array(value.results, 'scan results').length > 0 || files.reduce((sum, [, m]) => sum + m.loc, 0) !== totals.loc });
+}
+
+function parseJourney(value, kind) {
+  if (value?.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(value.contractDigest)) fail('Invalid journey binding.');
+  return finish('postgres-journey-json', kind, array(value.results, 'journeys').map(item => {
+    if (!/^REQ-\d{3,}$/.test(item.id)) fail('Invalid requirement.');
+    if (!Array.isArray(item.scripts) || !item.scripts.length || item.scripts.length > 256 ||
+        !item.scripts.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) fail('Missing served script identities.');
+    return { id: 'postgres:' + item.id, title: item.id, scripts: item.scripts,
+      status: item.ownership === true && item.denied === true && item.mutation === true && item.persisted === true && item.fresh === true ? 'passed' : 'failed' };
+  }), { contractDigest: value.contractDigest });
+}
+
 function parseEditorReport(format, kind, raw) {
   validateReportFormat(format, kind);
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_REPORT_BYTES || !raw.trim()) fail('Report must be nonempty and bounded.');
   if (format === 'node-test-tap') return parseTap(raw, kind);
   let value; try { value = JSON.parse(raw); } catch { fail('Malformed JSON report.'); }
+  if (format === 'pytest-json') return parsePytest(value, kind);
+  if (format === 'bandit-json') return parseBandit(value, kind);
+  if (format === 'postgres-journey-json') return parseJourney(value, kind);
   if (format === 'playwright-json') return parsePlaywright(value, kind);
   if (format === 'axe-json') return parseAxe(value, kind);
   if (format === 'npm-audit-json') return parseAudit(value, kind);
@@ -280,10 +325,12 @@ function collectEditorReport(root, prepared, { kind, stdout, startedAt }) {
   return { raw, summary };
 }
 function validateReportTimes(format, raw, startedAt, finishedAt) {
-  if (!['playwright-json', 'axe-json'].includes(format)) return;
+  if (!['playwright-json', 'axe-json', 'bandit-json', 'pytest-json', 'postgres-journey-json'].includes(format)) return;
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_REPORT_BYTES) fail('Timestamp report exceeds its input bound.');
   const value = JSON.parse(raw); const times = [];
-  if (format === 'axe-json') times.push(...(Array.isArray(value) ? value : [value]).map(report => report.timestamp));
+  if (format === 'pytest-json') times.push(new Date(value.created * 1000).toISOString());
+  else if (format === 'bandit-json' || format === 'postgres-journey-json') times.push(value.generated_at);
+  else if (format === 'axe-json') times.push(...(Array.isArray(value) ? value : [value]).map(report => report.timestamp));
   else {
     times.push(value.stats.startTime);
     const pending = array(value.suites, 'Playwright timestamp suites').map(suite => ({ suite, depth: 0 })); let visited = 0;

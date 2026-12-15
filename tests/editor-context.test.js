@@ -19,7 +19,7 @@ function fixture(t) {
     return { path: filename, sha256: crypto.createHash('sha256').update(content).digest('hex') };
   };
   fs.writeFileSync(path.join(artifacts, '01_requirements_spec.md'), '# Requirements\nREQ-001: Preserve keyboard navigation.\n');
-  for (const name of ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md', '03_implementation_plan.md', 'tasks.json']) {
+  for (const name of ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md', 'architecture.json', '03_implementation_plan.md', 'tasks.json']) {
     fs.writeFileSync(path.join(artifacts, name), `Recorded design and dependency context: ${name}`);
   }
   const context = { projectDir: root, frameworkRoot: framework, artifactDir: artifacts,
