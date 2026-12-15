@@ -87,7 +87,9 @@ A website needs working routes, navigation, forms, useful loading/empty/error st
 
 All five editor check categories—build, test, browser, accessibility, and security—must have fresh passing observations with validated tool reports before the verification stage advances. Verification schema v2 maps every requirement to actual executed test-case IDs. The initial adapters cover Node TAP, Playwright JSON, axe-core JSON, npm audit JSON, and observed build-output manifests. Empty, failed, skipped, malformed, stale, or modified results cannot qualify. Other stacks need an adapter for their actual reports; a category label or exit code alone is insufficient. Report validation establishes recorded execution and outcome structure, not independent proof of assertion quality or arbitrary semantic completeness. Inspect the tests and their scope.
 
-Editor observations run on the explicitly acknowledged host. They are not independent, isolated, or controller-authenticated release evidence. An editor can build a React, Next.js, static, or database-backed product with suitable tools, but those products do not automatically inherit ASEF's separate production-profile qualification.
+For a static site, select `static-site-v1` by starting with `--acceptance-contract /absolute/path/to/reviewed.json`. The reviewer defines the checks before implementation. ASEF admits the scoped profile only with its pinned local Docker image, runs the required Node test observation in that image, and evaluates the reviewer’s assertions against the verified build. The [reviewed static-site profile](lifecycle/EDITOR_WORKFLOW.md#reviewed-static-site-profile) explains the contract and which checks still run on the host.
+
+Editor evidence covers the checks performed in the selected workflow. Server-rendered and database-backed products require their own qualification. Production promotion uses the separate standalone controller.
 
 ## Choose the execution mode explicitly
 
@@ -97,7 +99,7 @@ Editor observations run on the explicitly acknowledged host. They are not indepe
 | Start | Attach `AI_ENTRYPOINT.md`; `init --editor`, then `editor start` | `asef create` in a fresh workspace |
 | Resume | `editor status` and `editor context` | `controller resume` |
 | Skills | Current-stage/task bundle read by the editor agent | Required skill bundle attached to controller execution |
-| State and observations | `.asef/editor`; explicit host observations | Controller-owned lifecycle, budget, task, test, and release authority |
+| State and observations | `.asef/editor`; explicit host observations and opt-in isolated Node tests | Controller-owned lifecycle, budget, task, test, and release authority |
 | Production claim | Requires actual target qualification and release evidence; editor completion alone is insufficient | Only the explicitly supported profile, exact artifact acceptance, and authenticated approval |
 
 For editor use, the product's platform bridges make the entry point discoverable. Current conventions include Codex `AGENTS.md`, Claude's `CLAUDE.md` imports, Antigravity `AGENTS.md`/`GEMINI.md`, and GitHub Copilot `.github/copilot-instructions.md`. If automatic loading is unavailable, explicitly attach the entry point. CLI tests do not establish that a particular vendor editor has completed a live website build; retain real editor trials separately. See the [platform references and limits](lifecycle/EDITOR_WORKFLOW.md#platform-integration-and-qualification-scope).

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const installer = require('./installer');
 const observations = require('./observations');
 const deployment = require('./deployment-observation');
+const staticAcceptance = require('./static-acceptance');
 const DEPLOYMENT_OBSERVATION = '.asef/editor/deployment-observation.json';
 const { FileLock, atomicWriteFileSync } = require('../persistence/persistence-adapter');
 const { STAGES } = require('../../cli/stages-config');
@@ -202,8 +203,16 @@ function readPlan(p, { initial = false, checkRequirements = true } = {}) {
   if (initial) resolveSkills(p, [...new Set(plan.tasks.flatMap(task => task.skills))]);
   return plan;
 }
+function staticPolicy(p, state) {
+  const policy = state.acceptancePolicy;
+  if (!policy) return null;
+  const { contract, sha256: digest } = staticAcceptance.loadStaticContract(p.projectDir, policy.path);
+  if (digest !== policy.sha256) fail('The predeclared reviewer contract changed. Restore the reviewed file.');
+  return contract;
+}
 function staleInputs(p, state) {
   const stale = [];
+  try { staticPolicy(p, state); } catch (error) { stale.push({ stage: 0, reason: error.message }); }
   for (const stage of state.stages) if (stage.status === 'COMPLETED') {
     for (const [name, digest] of Object.entries(stage.artifacts)) {
       try { if (artifact(p, name).sha256 !== digest) stale.push({ stage: stage.index, reason: `Changed artifact: ${name}` }); }
@@ -228,7 +237,11 @@ function staleInputs(p, state) {
     stale.push({ stage: Math.min(stage.index, 4), reason: 'Product source changed after recorded completion.' }); break;
   }
   if (state.stages[5].status === 'COMPLETED' && !stale.length) {
-    try { verifyCoverage(p); } catch (error) { stale.push({ stage: 5, reason: error.message }); }
+    try {
+      const { acceptance } = verifyCoverage(p, state);
+      if (acceptance && (acceptance.results.some(result => !result.passed) ||
+          JSON.stringify(acceptance) !== JSON.stringify(state.stages[5].staticAcceptance))) fail('Reviewer artifact assertions are stale or changed.');
+    } catch (error) { stale.push({ stage: 5, reason: error.message }); }
   }
   return stale.sort((a, b) => a.stage - b.stage);
 }
@@ -243,7 +256,8 @@ function deploymentInputs(p, state) {
   const binding = sha256(JSON.stringify({
     frameworkDigest: state.frameworkDigest, reworkCycles: state.reworkCycles, goal: state.goal,
     sourceHash: state.stages[5].sourceHash, verification: state.stages[5].artifacts,
-    preparation: state.stages[6].artifacts, buildId: build.id, artifactDigest
+    preparation: state.stages[6].artifacts, buildId: build.id, artifactDigest,
+    acceptanceContractDigest: state.acceptancePolicy?.sha256
   }));
   return { binding, artifactDigest, files };
 }
@@ -304,7 +318,7 @@ async function observeEditorDeployment(projectDir, { contractFile, signal } = {}
     return record;
   });
 }
-function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3 } = {}) {
+function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3, acceptanceContractFile } = {}) {
   text(problemStatement, 'problem statement', 20000);
   if (!Number.isInteger(maxReworkCycles) || maxReworkCycles < 0 || maxReworkCycles > 20) fail('Rework limit must be an integer between 0 and 20.');
   const p = editorPaths(projectDir, { create: true });
@@ -312,9 +326,23 @@ function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3
     if (fs.existsSync(p.stateFile)) {
       const prior = readState(p);
       if (prior.goal !== problemStatement || prior.limits.maxReworkCycles !== maxReworkCycles) fail('An existing workflow retains its original goal and limits. Use context to resume it.');
+      if (acceptanceContractFile !== undefined) {
+        const candidate = staticAcceptance.loadStaticContract(p.projectDir, acceptanceContractFile);
+        if (candidate.path !== prior.acceptancePolicy?.path || candidate.sha256 !== prior.acceptancePolicy.sha256) {
+          fail('An existing workflow retains its original reviewer contract and profile.');
+        }
+      }
       return statusOf(p, prior);
     }
+    let acceptancePolicy;
+    if (acceptanceContractFile !== undefined) {
+      const { path, sha256, contract } = staticAcceptance.loadStaticContract(p.projectDir, acceptanceContractFile);
+      staticAcceptance.preflightStaticRunner(contract.runnerImage);
+      acceptancePolicy = { path, sha256, profile: contract.profile, buildDirectory: contract.buildDirectory,
+        requirementIds: contract.requirementIds, runnerImage: contract.runnerImage };
+    }
     const state = { schemaVersion: 1, authority: 'editor-progress', productionReady: false,
+      ...(acceptancePolicy ? { acceptancePolicy } : {}),
       frameworkDigest: p.frameworkDigest, goal: problemStatement, limits: { maxReworkCycles }, reworkCycles: 0,
       currentStage: 0, status: 'ACTIVE', blockers: [], createdAt: new Date().toISOString(),
       stages: EDITOR_STAGES.map(stage => initialStage(stage.index)), history: [] };
@@ -333,11 +361,17 @@ function currentObservations(p, ids, { kind = null, records = null, sourceHash =
   return ids.map(id => {
     const record = records.find(item => item.id === id);
     if (!record || !record.passed || record.stale || record.exitCode !== 0 || record.sourceHash !== sourceHash ||
-        record.authority !== 'editor-host-observation' || record.productionQualified !== false || kind && record.kind !== kind) fail(`Missing, failed or stale observation: ${id}`);
+        ![observations.HOST_OBSERVATION, observations.ISOLATED_OBSERVATION].includes(record.authority) ||
+        record.productionQualified !== false || kind && record.kind !== kind) fail(`Missing, failed or stale observation: ${id}`);
     return record;
   });
 }
-function verifyCoverage(p) {
+function verifyCoverage(p, state) {
+  const profile = staticPolicy(p, state);
+  function requireMatchingRunner(record) {
+    if (profile && record.kind === 'test' && (record.authority !== observations.ISOLATED_OBSERVATION ||
+        record.runnerImage !== profile.runnerImage)) fail('The reviewed static profile requires tests observed with the pinned isolated runner.');
+  }
   const verification = readJson(artifact(p, 'verification.json').path);
   plain(verification, ['schemaVersion', 'requirements', 'checks'], 'verification mapping');
   if (verification.schemaVersion !== 2 || !Array.isArray(verification.requirements) || !Array.isArray(verification.checks)) fail('Verification mapping requires schemaVersion 2 and executed report case references; exit-only observations cannot qualify delivery.');
@@ -360,6 +394,7 @@ function verifyCoverage(p) {
       if (caseKeys.has(key)) fail('Duplicate requirement case reference.');
       caseKeys.add(key);
       const [item] = currentObservations(p, [reference.observationId], { records, sourceHash });
+      requireMatchingRunner(item);
       if (!['test', 'browser'].includes(item.kind) || item.report?.summary.passed !== true ||
           !item.report.summary.cases.some(testCase => testCase.id === reference.caseId && testCase.status === 'passed')) {
         fail('Requirement case must identify an actually executed passing functional or browser test.');
@@ -374,6 +409,7 @@ function verifyCoverage(p) {
     if (!CHECK_KINDS.includes(check.kind) || kinds.includes(check.kind)) fail('Unknown or duplicate website check kind.');
     kinds.push(check.kind);
     currentObservations(p, check.observationIds, { kind: check.kind, records, sourceHash }).forEach(item => {
+      requireMatchingRunner(item);
       if (item.report?.summary.passed !== true || !item.report.summary.cases?.length || item.report.summary.kind !== check.kind) fail(`Mandatory ${check.kind} check needs a passing parsed tool report, not an exit code alone.`);
       observationIds.add(item.id);
     });
@@ -397,7 +433,14 @@ function verifyCoverage(p) {
       fail('Acceptance checks must begin after the latest build has completed; rerun checks after a rebuild or overlapping execution.');
     }
   }
-  return [...observationIds];
+  let acceptance;
+  if (profile) {
+    sameIds(expected, profile.requirementIds, 'Reviewed static contract');
+    if (latestBuild.report?.format !== 'build-files') fail('Reviewer assertions require a verified static build manifest.');
+    const manifest = readJson(contained(p.projectDir, latestBuild.report.path, { required: true }));
+    acceptance = staticAcceptance.evaluateStaticAcceptance(p.projectDir, state.acceptancePolicy, latestBuild, manifest);
+  }
+  return { observationIds: [...observationIds], acceptance };
 }
 function checkpointEditorWorkflow(projectDir, record) {
   plain(record, ['schemaVersion', 'stage', 'summary', 'blockers', 'artifacts', 'tasks'], 'checkpoint');
@@ -421,7 +464,11 @@ function checkpointEditorWorkflow(projectDir, record) {
       return statusOf(p, state);
     }
     const artifacts = Object.fromEntries(ARTIFACTS[record.stage].map(name => [name, artifact(p, name).sha256]));
-    if (record.stage === 1) requirementIds(p);
+    if (record.stage === 1) {
+      const ids = requirementIds(p);
+      const profile = staticPolicy(p, state);
+      if (profile) sameIds(ids, profile.requirementIds, 'Approved requirements');
+    }
     if (record.stage === 3) readPlan(p, { initial: true });
     let complete = true;
     if (record.stage === 4) {
@@ -445,7 +492,18 @@ function checkpointEditorWorkflow(projectDir, record) {
       // before state publication leaves a digest mismatch and requires recovery.
       state.stages[3].artifacts['tasks.json'] = artifact(p, 'tasks.json').sha256;
     }
-    if (record.stage === 5) stage.observationIds = verifyCoverage(p);
+    if (record.stage === 5) {
+      const { observationIds, acceptance } = verifyCoverage(p, state);
+      stage.observationIds = observationIds;
+      if (acceptance) {
+        stage.staticAcceptance = acceptance;
+        const failed = acceptance.results.filter(result => !result.passed).map(result => result.id);
+        if (failed.length) {
+          save(p, state, { type: 'STATIC_ACCEPTANCE_FAILED', stage: 5, cases: failed, buildDigest: acceptance.buildDigest });
+          fail(`Reviewer artifact assertions failed: ${failed.join(', ')}`);
+        }
+      }
+    }
     stage.artifacts = artifacts; stage.summary = record.summary; stage.status = complete ? 'COMPLETED' : 'PENDING';
     stage.sourceHash = complete && record.stage >= 4 ? observations.computeEditorSourceHash(p.projectDir) : null;
     state.status = record.stage === 7 && complete ? 'DELIVERY_RECORDED' : 'ACTIVE'; state.blockers = [];
@@ -518,6 +576,11 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
             : `Read the selected guidance, produce the required stage ${stage.index} artifacts, then checkpoint and continue.`;
     return { projectDir: p.projectDir, frameworkRoot: p.frameworkRoot, workflowDir: p.workflowDir, artifactDir: p.artifactDir,
       status: status.status, currentStage: state.currentStage, stage, goal: state.goal, limits: state.limits,
+      ...(state.acceptancePolicy ? { acceptanceProfile: {
+        profile: state.acceptancePolicy.profile, contractDigest: state.acceptancePolicy.sha256,
+        buildDirectory: state.acceptancePolicy.buildDirectory, requirementIds: state.acceptancePolicy.requirementIds,
+        runnerImage: state.acceptancePolicy.runnerImage
+      } } : {}),
       blockers: state.blockers, stale: status.stale, deploymentObservationStatus: status.deploymentObservationStatus, productionReady: false,
       artifacts: stage.artifacts.map(name => ({ name, path: contained(p.artifactDir, name), exists: fs.existsSync(path.join(p.artifactDir, name)) })),
       guidance, nextTask,
