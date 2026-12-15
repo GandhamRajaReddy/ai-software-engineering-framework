@@ -29,6 +29,12 @@ if [[ -z "$qualification" ]]; then
   exit 1
 fi
 
-gh run download "$package_run" --repo "$GITHUB_REPOSITORY" \
-  --name "framework-package-$sha-node-$NODE_VERSION" --dir "$RUNNER_TEMP/asef-qualified-main"
+archive_name="framework-package-$sha-node-$NODE_VERSION"
+# Failed downloads can include the temporary signed URL in CLI output.
+if ! gh run download "$package_run" --repo "$GITHUB_REPOSITORY" \
+  --name "$archive_name" --dir "$RUNNER_TEMP/asef-qualified-main" >/dev/null 2>&1; then
+  printf 'Could not download %s from package run %s. Check artifact retention and runner access.\n' \
+    "$archive_name" "$package_run" >&2
+  exit 1
+fi
 printf 'Retrieved revision %s from CI run %s and package run %s.\n' "$sha" "$ci_run" "$package_run"
