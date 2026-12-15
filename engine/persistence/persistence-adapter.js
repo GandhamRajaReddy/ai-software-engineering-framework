@@ -71,6 +71,7 @@ class FileLock {
     fs.mkdirSync(path.dirname(this.lockFilePath), { recursive: true });
     const deadline = Date.now() + this.timeoutMs;
     let attempt = 0;
+    let unreadableLock = null;
 
     while (true) {
       try {
@@ -83,16 +84,23 @@ class FileLock {
           throw err;
         }
 
-        // Age alone cannot authorize removal of another live process's lock.
+        // Concurrent Windows owners may briefly deny reads while publishing
+        // or unlinking the lock. Never infer stale ownership from a read error.
+        let stale;
         try {
-          const stale = readLockOwner(this.lockFilePath);
-          if (!lockOwnerIsAlive(stale.owner.pid) && this._reclaimDeadOwner(stale)) continue;
+          stale = readLockOwner(this.lockFilePath);
+          unreadableLock = null;
         } catch (error) {
           if (error.code === 'ENOENT') continue;
-          throw error;
+          if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+          unreadableLock = error;
         }
+        if (stale && !lockOwnerIsAlive(stale.owner.pid) && this._reclaimDeadOwner(stale)) continue;
 
         if (Date.now() >= deadline) {
+          if (unreadableLock) {
+            throw new Error(`[FileLock] Cannot inspect lock "${this.lockFilePath}" (${unreadableLock.code}); ownership unknown after ${this.timeoutMs}ms`, { cause: unreadableLock });
+          }
           throw new Error(`[FileLock] Timed out waiting for lock "${this.lockFilePath}" after ${this.timeoutMs}ms`);
         }
 
