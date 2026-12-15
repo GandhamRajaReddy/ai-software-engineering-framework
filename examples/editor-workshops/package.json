@@ -14,7 +14,7 @@
     "test:security": "npm audit --json"
   },
   "devDependencies": {
-    "@playwright/test": "1.62.1",
+    "@playwright/test": "1.66.0",
     "axe-core": "4.14.1"
   }
 }
