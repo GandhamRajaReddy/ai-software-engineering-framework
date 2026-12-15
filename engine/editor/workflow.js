@@ -3,6 +3,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const installer = require('./installer');
 const observations = require('./observations');
+const deployment = require('./deployment-observation');
+const DEPLOYMENT_OBSERVATION = '.asef/editor/deployment-observation.json';
 const { FileLock, atomicWriteFileSync } = require('../persistence/persistence-adapter');
 const { STAGES } = require('../../cli/stages-config');
 
@@ -230,12 +232,77 @@ function staleInputs(p, state) {
   }
   return stale.sort((a, b) => a.stage - b.stage);
 }
+function deploymentInputs(p, state) {
+  const records = observations.readEditorObservations(p.projectDir);
+  const build = records.filter(item => item.kind === 'build' && state.stages[5].observationIds.includes(item.id))
+    .sort((a, b) => b.sequence - a.sequence)[0];
+  if (!build?.passed || build.report?.format !== 'build-files') fail('Observe a deployment only against the verified static build manifest.');
+  const manifest = readJson(contained(p.projectDir, build.report.path, { required: true }));
+  const files = deployment.manifestRequests(manifest);
+  const artifactDigest = sha256(JSON.stringify(files));
+  const binding = sha256(JSON.stringify({
+    frameworkDigest: state.frameworkDigest, reworkCycles: state.reworkCycles, goal: state.goal,
+    sourceHash: state.stages[5].sourceHash, verification: state.stages[5].artifacts,
+    preparation: state.stages[6].artifacts, buildId: build.id, artifactDigest
+  }));
+  return { binding, artifactDigest, files };
+}
 function statusOf(p, state) {
   const stale = staleInputs(p, state);
+  const prepared = !stale.length && state.stages[6].status === 'COMPLETED';
+  let observed = null;
+  if (prepared) {
+    const filename = contained(p.projectDir, DEPLOYMENT_OBSERVATION);
+    if (fs.existsSync(filename)) {
+      try {
+        const record = readJson(filename);
+        if (deployment.deploymentRecordPassed(record, deploymentInputs(p, state).binding)) {
+          observed = { id: record.id, origin: record.origin, target: record.target,
+            artifactDigest: record.artifactDigest, finishedAt: record.finishedAt, checkCount: record.checks.length };
+        }
+      } catch { /* Invalid or stale evidence cannot qualify the observed status. */ }
+    }
+  }
   return { ...state, status: stale.length ? 'REWORK_REQUIRED' : state.status, stale,
     verificationStatus: !stale.length && state.stages[5].status === 'COMPLETED' ? 'EDITOR_CHECKS_PASSED' : 'NOT_CURRENT',
-    deploymentStatus: !stale.length && state.stages[6].status === 'COMPLETED' ? 'DEPLOYMENT_PREPARED' : 'NOT_PREPARED',
-    productionReady: false };
+    deploymentStatus: observed ? 'DEPLOYED_OBSERVED' : prepared ? 'DEPLOYMENT_PREPARED' : 'NOT_PREPARED',
+    deploymentObservationStatus: observed ? 'DEPLOYED_OBSERVED' : 'NOT_DEPLOYED',
+    deploymentObservation: observed, productionReady: false };
+}
+async function observeEditorDeployment(projectDir, { contractFile, signal } = {}) {
+  const p = editorPaths(projectDir);
+  const lock = new FileLock(p.lockFile);
+  function readInputs() {
+    const state = readState(p);
+    if (state.stages[6].status !== 'COMPLETED' || staleInputs(p, state).length) {
+      fail('Deployment observation requires current editor verification and deployment preparation.');
+    }
+    return deploymentInputs(p, state);
+  }
+  const { contract, files, record } = lock.withLock(() => {
+    const { files, binding, artifactDigest } = readInputs();
+    const contract = deployment.loadDeploymentContract(p.projectDir, contractFile, requirementIds(p));
+    const record = {
+      schemaVersion: 1, id: `DEP-OBS-${crypto.randomUUID()}`, authority: 'editor-deployment-observation',
+      productionQualified: false, status: 'RUNNING', binding, artifactDigest, target: contract.target,
+      origin: contract.origin, contractDigest: sha256(JSON.stringify(contract)), expectedChecks: files.length + contract.cases.length,
+      startedAt: new Date().toISOString()
+    };
+    atomicWriteFileSync(contained(p.projectDir, DEPLOYMENT_OBSERVATION), JSON.stringify(record, null, 2) + '\n');
+    return { contract, files, record };
+  });
+  const checks = await deployment.runDeploymentChecks(contract, files, signal);
+  return lock.withLock(() => {
+    const filename = contained(p.projectDir, DEPLOYMENT_OBSERVATION, { required: true });
+    if (JSON.stringify(readJson(filename)) !== JSON.stringify(record)) fail('A newer deployment observation superseded this attempt.');
+    let current = false;
+    try { current = readInputs().binding === record.binding; } catch { /* Finalize as stale. */ }
+    Object.assign(record, { checks, status: current ? 'COMPLETED' : 'STALE', finishedAt: new Date().toISOString() });
+    record.passed = deployment.deploymentRecordPassed(record, record.binding) && !signal?.aborted;
+    if (signal?.aborted) record.status = 'CANCELLED';
+    atomicWriteFileSync(filename, JSON.stringify(record, null, 2) + '\n');
+    return record;
+  });
 }
 function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3 } = {}) {
   text(problemStatement, 'problem statement', 20000);
@@ -451,7 +518,7 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
             : `Read the selected guidance, produce the required stage ${stage.index} artifacts, then checkpoint and continue.`;
     return { projectDir: p.projectDir, frameworkRoot: p.frameworkRoot, workflowDir: p.workflowDir, artifactDir: p.artifactDir,
       status: status.status, currentStage: state.currentStage, stage, goal: state.goal, limits: state.limits,
-      blockers: state.blockers, stale: status.stale, productionReady: false,
+      blockers: state.blockers, stale: status.stale, deploymentObservationStatus: status.deploymentObservationStatus, productionReady: false,
       artifacts: stage.artifacts.map(name => ({ name, path: contained(p.artifactDir, name), exists: fs.existsSync(path.join(p.artifactDir, name)) })),
       guidance, nextTask,
       handoff: { goal: state.goal, stage: stage.index, status: status.status, nextAction, blockers: state.blockers,
@@ -461,4 +528,4 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
 }
 
 module.exports = { EDITOR_STAGES, editorPaths, startEditorWorkflow, getEditorContext, getEditorStatus,
-  checkpointEditorWorkflow, reopenEditorWorkflow };
+  checkpointEditorWorkflow, reopenEditorWorkflow, observeEditorDeployment };

@@ -3,7 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const http = require('node:http');
+const { execFile, spawnSync } = require('node:child_process');
+const { promisify } = require('node:util');
+const runAsync = promisify(execFile);
 
 const sourceCli = path.resolve(__dirname, '../bin/asef.js');
 
@@ -36,7 +39,7 @@ test('public editor CLI rejects ambiguous arguments before changing a project', 
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
-test('installed editor CLI preserves instructions and completes a resumable observed workflow', { timeout: 240_000 }, t => {
+test('installed editor CLI preserves instructions and completes a resumable observed workflow', { timeout: 240_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef editor CLI website '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const userRules = '# Existing product rules\nPreserve the site content.\n';
@@ -135,10 +138,100 @@ test('installed editor CLI preserves instructions and completes a resumable obse
   assert.equal(delivery.productionReady, false);
   assert.equal(context().handoff.goal, goal);
 
+  assert.equal(delivery.deploymentObservationStatus, 'NOT_DEPLOYED');
+  let responseMode = 'valid';
+  let pauseWelcome;
+  const welcomeHeld = new Promise(resolve => { pauseWelcome = resolve; });
+  const server = http.createServer((req, res) => {
+    if (responseMode === 'redirect') {
+      res.writeHead(302, { Location: '/index.html' }).end();
+      return;
+    }
+    res.setHeader('Content-Type', responseMode === 'wrong-mime' ? 'text/plain' : 'text/html; charset=utf-8');
+    if (req.url === '/') {
+      res.end(responseMode === 'broken-business-route' ? '<h1>Maintenance</h1>' : fs.readFileSync(path.join(root, 'dist/index.html')));
+    } else if (req.url === '/welcome') {
+      if (responseMode === 'hold-journey') {
+        pauseWelcome(() => res.end('<h1>Welcome to the directory</h1>'));
+        return;
+      }
+      res.end(responseMode === 'broken-journey' ? '<h1>Maintenance</h1>' : '<h1>Welcome to the directory</h1>');
+    } else if (req.url === '/index.html') {
+      res.end(responseMode === 'wrong-build' ? '<h1>Other release</h1>' : fs.readFileSync(path.join(root, 'dist/index.html')));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const reviewer = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-review-contract-'));
+  t.after(() => fs.rmSync(reviewer, { recursive: true, force: true }));
+  const contract = path.join(reviewer, 'deployment.json');
+  const value = {
+    schemaVersion: 1, target: 'local-staging', origin: `http://127.0.0.1:${server.address().port}`,
+    requirementIds: ['REQ-001'], cases: [
+      { id: 'AC-GREETING', requirementId: 'REQ-001', path: '/', status: 200, bodyIncludes: '<h1>Hello</h1>' },
+      { id: 'AC-WELCOME', requirementId: 'REQ-001', path: '/welcome', status: 200, bodyIncludes: '<h1>Welcome to the directory</h1>' },
+      { id: 'AC-NOT-FOUND', requirementId: 'REQ-001', path: '/missing', status: 404 }
+    ]
+  };
+  fs.writeFileSync(contract, JSON.stringify(value));
+  const observe = async () => {
+    const args = [cli, 'editor', 'observe-deployment', '--contract', contract];
+    try {
+      const result = await runAsync(process.execPath, args, { cwd: root, timeout: 15000 });
+      return { code: 0, receipt: JSON.parse(result.stdout) };
+    } catch (error) {
+      return { code: error.code, receipt: JSON.parse(error.stdout) };
+    }
+  };
+  const inside = path.join(root, '.asef/editor/unreviewed.json');
+  fs.writeFileSync(inside, JSON.stringify(value));
+  assert.match(run(cli, root, ['editor', 'observe-deployment', '--contract', inside], 1).stderr, /outside the product workspace/);
+
+  const passing = await observe();
+  assert.equal(passing.code, 0);
+  assert.equal(passing.receipt.checks.length, 5);
+  assert.equal(passing.receipt.productionQualified, false);
+  const observed = json(cli, root, ['editor', 'status']);
+  assert.equal(observed.deploymentStatus, 'DEPLOYED_OBSERVED');
+  assert.equal(observed.deploymentObservation.artifactDigest, passing.receipt.artifactDigest);
+  assert.equal(observed.productionReady, false);
+
+  const evidencePath = path.join(root, '.asef/editor/deployment-observation.json');
+  const originalReceipt = fs.readFileSync(evidencePath, 'utf8');
+  fs.writeFileSync(evidencePath, JSON.stringify({ ...passing.receipt, finishedAt: new Date(Date.now() - 16 * 60000).toISOString() }));
+  assert.equal(json(cli, root, ['editor', 'status']).deploymentObservationStatus, 'NOT_DEPLOYED');
+  fs.writeFileSync(evidencePath, originalReceipt);
+  for (const mode of ['broken-business-route', 'broken-journey', 'wrong-build', 'wrong-mime', 'redirect']) {
+    responseMode = mode;
+    const failure = await observe();
+    assert.equal(failure.code, 1, mode);
+    assert.equal(failure.receipt.passed, false, mode);
+    assert.equal(json(cli, root, ['editor', 'status']).deploymentObservationStatus, 'NOT_DEPLOYED', mode);
+  }
+  responseMode = 'hold-journey';
+  const earlier = assert.rejects(runAsync(process.execPath,
+    [cli, 'editor', 'observe-deployment', '--contract', contract], { cwd: root, timeout: 15000 }),
+  /newer deployment observation superseded/);
+  const releaseHeldResponse = await welcomeHeld;
+  try {
+    responseMode = 'broken-journey';
+    assert.equal((await observe()).code, 1);
+  } finally {
+    releaseHeldResponse();
+  }
+  await earlier;
+  assert.equal(json(cli, root, ['editor', 'status']).deploymentObservationStatus, 'NOT_DEPLOYED');
+  responseMode = 'valid';
+  assert.equal((await observe()).code, 0);
+
   // A later real failure cannot be hidden by the previously accepted mapping.
   fs.writeFileSync(path.join(root, '.asef/editor/fail-test'), 'fail');
   assert.equal(check('test', 1).passed, false);
-  assert.equal(json(cli, root, ['editor', 'status']).status, 'REWORK_REQUIRED');
+  const stale = json(cli, root, ['editor', 'status']);
+  assert.equal(stale.status, 'REWORK_REQUIRED');
+  assert.equal(stale.deploymentObservationStatus, 'NOT_DEPLOYED');
   assert.equal(json(cli, root, ['editor', 'reopen', '--stage', '5', '--reason', 'Rerun the failed fixture check.']).reworkCycles, 1);
   assert.match(run(cli, root, ['editor', 'reopen', '--stage', '5', '--reason', 'Cannot recreate the allowance.'], 1).stderr, /exhausted/);
   assert.match(run(cli, root, ['editor', 'start', '--problem', 'Replacement goal'], 1).stderr, /original goal/);

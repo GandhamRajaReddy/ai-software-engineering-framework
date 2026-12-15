@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { pathToFileURL } = require('node:url');
 const { sanitizeEnvironment, resolveExecutableForSpawn } = require('../../cli/execution-sandbox');
 
 const execFileAsync = promisify(execFile);
@@ -23,7 +24,7 @@ const requirements = Array.from({ length: 8 }, (_, i) => `REQ-${String(i + 1).pa
 const report = { schemaVersion: 1, trialId, trialType: 'installed-cli-specimen-replay',
   generationSurface: 'Pre-existing specimen authored in a ChatGPT coding-tool session',
   vendorEditorQualified: false, productionQualified: false, externalDeployment: 'not-performed',
-  startedAt: new Date().toISOString(), status: 'RUNNING', observations: [], interventions: [],
+  startedAt: new Date().toISOString(), status: 'RUNNING', observations: [], deploymentObservations: [], interventions: [],
   frameworkPackage: null, requirementCoverage: [], sourceHash: null };
 let installedCli;
 
@@ -125,6 +126,38 @@ async function deliver(records) {
   return state;
 }
 
+async function observeLocalDeployment(round) {
+  const { createAppServer } = await import(pathToFileURL(path.join(product, 'server.mjs')).href);
+  const server = createAppServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const contract = path.join(output, `${round}-deployment-contract.json`);
+    fs.writeFileSync(contract, JSON.stringify({
+      schemaVersion: 1, target: 'local-staging', origin: `http://127.0.0.1:${server.address().port}`,
+      requirementIds: ['REQ-008'],
+      cases: [
+        { id: 'AC-INDEX', requirementId: 'REQ-008', path: '/', status: 200, bodyIncludes: '<main' },
+        { id: 'AC-HEALTH', requirementId: 'REQ-008', path: '/healthz', status: 200, bodyIncludes: '"application":"workshop-directory"' },
+        { id: 'AC-MISSING', requirementId: 'REQ-008', path: '/unpublished', status: 404 }
+      ]
+    }, null, 2) + '\n');
+    const observation = await cli(['editor', 'observe-deployment', '--dir', product, '--contract', contract], `${round}-deployment`);
+    fs.writeFileSync(path.join(output, `${round}-deployment-observation.json`), JSON.stringify(observation, null, 2) + '\n');
+    assert.equal(observation.passed, true);
+    assert.equal(observation.productionQualified, false);
+    const status = await cli(['editor', 'status', '--dir', product], `${round}-deployment-status`);
+    assert.equal(status.deploymentStatus, 'DEPLOYED_OBSERVED');
+    assert.equal(status.productionReady, false);
+    report.deploymentObservations.push({ round, id: observation.id, artifactDigest: observation.artifactDigest,
+      requestCount: observation.checks.length, target: observation.target, passed: observation.passed });
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
 async function main() {
   fs.mkdirSync(output, { recursive: true });
   fs.mkdirSync(product); fs.mkdirSync(tooling);
@@ -172,15 +205,18 @@ async function main() {
   copySpecimen();
   await command('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], product, 'product-install');
   await deliver(await checks('initial'));
+  await observeLocalDeployment('initial');
 
   // A real post-build mutation must invalidate delivery, even without a source edit.
   fs.appendFileSync(path.join(product, 'dist/index.html'), '\n<!-- unverified output mutation -->\n');
   const changed = await cli(['editor', 'status', '--dir', product], 'mutated-build-status');
   assert.notEqual(changed.status, 'DELIVERY_RECORDED');
+  assert.equal(changed.deploymentObservationStatus, 'NOT_DEPLOYED');
   report.interventions.push({ type: 'adversarial-output-mutation', outcome: changed.status,
     note: 'Intentional reliability check, not a hidden product-generation failure.' });
   await cli(['editor', 'reopen', '--dir', product, '--stage', '4', '--reason', 'Rebuild and reverify after the intentional output-mutation qualification.'], 'reopen');
   const final = await deliver(await checks('recovery'));
+  await observeLocalDeployment('recovery');
   const resumed = await cli(['editor', 'context', '--dir', product, '--budget-bytes', '24000'], 'resume-context');
   assert.equal(resumed.goal, goal);
   assert.equal(final.reworkCycles, 1);

@@ -234,6 +234,33 @@ Stage 6 records deployment preparation and the handoff for configuration already
 
 Deploy the built website and its required application runtime. Keep `.asef/`, the framework checkout, Git metadata, and development records out of publicly served files and deployment bundles. Configure the product's build and hosting rules accordingly, and check the actual published file set.
 
+### Observe a deployed static build
+
+After completing stage 6, an operator can observe a running static staging site. Keep the reviewed contract outside the product directory. Use `local-staging` for a disposable HTTP origin at `127.0.0.1` or `[::1]`, or `https-staging` for a staged HTTPS origin. The contract contains explicit HTTP requirements, which can be a subset of the product's requirements. Each listed requirement needs a case. Browser-only journeys still need meaningful browser tests.
+
+```json
+{
+  "schemaVersion": 1,
+  "target": "local-staging",
+  "origin": "http://127.0.0.1:4317",
+  "requirementIds": ["REQ-008"],
+  "cases": [
+    { "id": "AC-HOME", "requirementId": "REQ-008", "path": "/", "status": 200, "bodyIncludes": "<main" },
+    { "id": "AC-HEALTH", "requirementId": "REQ-008", "path": "/healthz", "status": 200, "bodyIncludes": "\"status\":\"ok\"" },
+    { "id": "AC-MISSING", "requirementId": "REQ-008", "path": "/unpublished", "status": 404 }
+  ]
+}
+```
+
+```sh
+node .asef/framework/bin/asef.js editor observe-deployment --dir . --contract /absolute/reviewed-staging.json
+node .asef/framework/bin/asef.js editor status --dir .
+```
+
+The installed CLI compares every public file in the verified build manifest with the served bytes, verifies that the origin root serves the verified `index.html`, and checks MIME types for HTML, CSS, and JavaScript. Then it runs the contract's GET cases without following redirects. Success cases require a response-body assertion. Keep response markers specific to the agreed behavior, and leave credentials out of the contract. The observer sets a 30-second overall deadline and caps static manifests at 256 files.
+
+A successful, current receipt reports `DEPLOYED_OBSERVED`. `deploymentObservationStatus` reports `NOT_DEPLOYED` when the latest attempt failed, expired, or belongs to an earlier build or workflow checkpoint. A failed observation exits nonzero and retains its outcomes in `.asef/editor/deployment-observation.json`. Each attempt replaces the latest local receipt. Retain its JSON output for qualification history. Receipts expire after 15 minutes. They describe what the editor host observed at a point in time and keep `productionQualified: false`. Use a separate trusted release controller for promotion and ongoing operations.
+
 If the user has authorized an actual deployment and the target/access are available, the native editor may perform it using its permitted tools and the target's supported procedure. Check the running product's expected behavior and record the observed destination and release identity. If access is unavailable, complete useful local preparation and report the concrete deployment blocker. Do not invent a live URL or a successful release.
 
 A static, React, Next.js, or database-backed website built in editor mode is not automatically qualified by ASEF's standalone `node-http-single-host-v1` profile. That controller remains limited to the separately documented stateless Node HTTP/Linux Docker boundary, with its own capability contract, witness, immutable-image acceptance, and independent operator approval. See [the production runbook](06_DEPLOYMENT.md).

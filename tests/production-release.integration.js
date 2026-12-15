@@ -13,7 +13,7 @@ const run = promisify(execFile);
 const { ProductionRelease } = require('../engine/deployment/production-release');
 const { verifyEnvelope } = require('../cli/evidence-registry');
 
-test('installed production CLI authenticates operators and recovers immutable releases across interrupted transitions', { timeout: 300000 }, async t => {
+async function releaseFixture(t) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-work-'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-control-'));
   const operatorDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-production-operator-'));
@@ -102,6 +102,27 @@ test('installed production CLI authenticates operators and recovers immutable re
     `);
   };
 
+  const qualifyAndApprove = async () => {
+    const { stdout } = await command('promote');
+    const [, approvalId, candidateDigest] = stdout.match(/APPROVAL REQUIRED (APR-\S+) (sha256:[a-f0-9]{64})/);
+    const signed = await signRequest(approvalId);
+    await command('approve', ['--approval-id', approvalId, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: signed.stdout.trim() });
+    return candidateDigest;
+  };
+  const supervisorConfig = path.join(operatorDir, 'operations.json');
+  fs.writeFileSync(supervisorConfig, JSON.stringify({ schemaVersion: 1, workspace: work, controllerDir: root,
+    mode: 'recover-approved', expectActive: true }), { mode: 0o600 });
+  const supervise = (args = []) => run(process.execPath, [cli, 'supervise', '--config', supervisorConfig, ...args], { timeout: 70000 });
+  const makeUnhealthy = release => controller.docker(['exec', release.container, 'node', '-e',
+    "require('node:fs').writeFileSync('/tmp/asef-test-unhealthy', 'failed')"]);
+  return { work, root, url, cli, command, controller, evidenceKey, writeCandidate,
+    signRequest, qualifyAndApprove, supervise, makeUnhealthy };
+}
+
+test('installed production CLI authenticates operators and recovers immutable releases across interrupted transitions', { timeout: 300000 }, async t => {
+  const { work, root, url, cli, command, controller, evidenceKey, writeCandidate,
+    signRequest, qualifyAndApprove, supervise, makeUnhealthy } = await releaseFixture(t);
+
   writeCandidate();
   fs.mkdirSync(path.join(work, '.asef'));
   fs.writeFileSync(path.join(work, '.asef', 'controller-sentinel'), 'fixture');
@@ -128,10 +149,6 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal(verifyEnvelope(active, evidenceKey), true);
   assert.equal(verifyEnvelope({ ...active, url: url + '/modified' }, evidenceKey), false);
 
-  const supervisorConfig = path.join(operatorDir, 'operations.json');
-  fs.writeFileSync(supervisorConfig, JSON.stringify({ schemaVersion: 1, workspace: work, controllerDir: root,
-    mode: 'recover-approved', expectActive: true }), { mode: 0o600 });
-  const supervise = (args = []) => run(process.execPath, [cli, 'supervise', '--config', supervisorConfig, ...args], { timeout: 70000 });
   assert.equal(JSON.parse((await supervise(['--check-only'])).stdout).status, 'HEALTHY');
   await controller.removeContainer(controller.gateway);
   const supervision = JSON.parse((await supervise()).stdout);
@@ -145,13 +162,6 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), artifact);
   assert.equal(controller.readState().active.artifactDigest, artifact);
 
-  const qualifyAndApprove = async () => {
-    const { stdout } = await command('promote');
-    const [, approvalId, candidateDigest] = stdout.match(/APPROVAL REQUIRED (APR-\S+) (sha256:[a-f0-9]{64})/);
-    const signed = await signRequest(approvalId);
-    await command('approve', ['--approval-id', approvalId, '--approver', 'alice'], { ASEF_APPROVAL_TOKEN: signed.stdout.trim() });
-    return candidateDigest;
-  };
   writeCandidate({ routeFailure: true, version: 'bad-cutover' });
   await qualifyAndApprove();
   // Rebuilding the gateway must reconnect the retained active network before rollback is needed.
@@ -193,8 +203,6 @@ test('installed production CLI authenticates operators and recovers immutable re
   // Runtime health can degrade after a successful qualification. The outgoing
   // release must not have to recover before the healthy previous image is used.
   const secondActive = controller.readState().active;
-  const makeUnhealthy = release => controller.docker(['exec', release.container, 'node', '-e',
-    "require('node:fs').writeFileSync('/tmp/asef-test-unhealthy', 'failed')"]);
   await makeUnhealthy(secondActive);
   assert.equal((await fetch(url + '/readyz')).status, 503);
   await command('rollback');
@@ -208,6 +216,19 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), thirdArtifact);
   await assert.rejects(controller.docker(['image', 'inspect', secondArtifact]));
   assert.equal(await controller.docker(['image', 'inspect', '--format', '{{.Id}}', artifact]), artifact);
+});
+
+test('installed production CLI repairs an unavailable release and reports when rollback has no healthy target', { timeout: 300000 }, async t => {
+  const { url, command, controller, writeCandidate, qualifyAndApprove, supervise, makeUnhealthy } = await releaseFixture(t);
+  writeCandidate();
+  const first = await qualifyAndApprove();
+  await command('promote');
+  assert.equal((await fetch(url)).headers.get('x-asef-artifact'), first);
+  writeCandidate({ version: 'two' });
+  const second = await qualifyAndApprove();
+  await command('promote');
+  assert.equal((await fetch(url)).headers.get('x-asef-artifact'), second);
+  assert.equal(controller.readState().previous.artifactDigest, first);
 
   // A new authorized repair may replace an unavailable active release. An
   // outage is not permission to waive image acceptance or independent signing.
