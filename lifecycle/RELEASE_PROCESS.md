@@ -23,3 +23,7 @@ Publishing to a package registry is a separate authorized operation using its co
 ## Support boundaries
 
 Use [SECURITY.md](../SECURITY.md) for vulnerability reports, [CONTRIBUTING.md](../CONTRIBUTING.md) for changes, and [OWNERSHIP.md](../OWNERSHIP.md) for review ownership. The native editor workflow produces ordinary development observations; the standalone `node-http-single-host-v1` controller has a separate immutable-image acceptance and operator-approval procedure. Release notes must preserve that distinction.
+
+### First distribution
+
+For this repository only, pushing the authorized `v1.0.0` tag triggers publication after both tag package jobs succeed. The publication job checks that the tag and main still resolve to the same commit and compares the Node 24 archive and checksum against the protected-main artifact. Only this job has repository write permission. It runs without a source checkout and publishes the archive, checksum, npm inventory and release notes. Other version tags retain the manual publication procedure.
