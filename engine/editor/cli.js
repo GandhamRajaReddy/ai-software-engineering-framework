@@ -6,11 +6,12 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
   asef init <projectDir> --editor
   asef editor start --dir <projectDir> --problem "..."
     [--problem-file <text-file> instead of --problem] [--max-rework-cycles 3]
+    [--acceptance-contract <absolute-reviewer-contract.json>]
   asef editor context --dir <projectDir> [--skills name,another-name] [--budget-bytes 24000]
   asef editor status --dir <projectDir>
   asef editor observe-deployment --dir <projectDir> --contract <absolute-reviewer-contract.json>
   asef editor check --dir <projectDir> --kind build|test|browser|accessibility|security
-    --host-observation [--timeout-ms 120000]
+    --host-observation|--isolated [--timeout-ms 120000]
     [--report-format node-test-tap|playwright-json|axe-json|npm-audit-json|build-files]
     [--report stdout|<relative-report-file-or-build-directory>] -- <executable> <arguments...>
   asef editor checkpoint --dir <projectDir> --record <json-file>
@@ -19,6 +20,8 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
 Editor checks run trusted development commands on the host, under the caller's
 permissions. They are not Docker isolation, independent production acceptance,
 operator approval, a paid-provider budget, or proof that a website is deployed.
+Use --isolated with a digest-pinned ASEF_RUNNER_IMAGE and
+--kind test --report-format node-test-tap -- node --test [files].
 Use lifecycle/EDITOR_WORKFLOW.md in the pinned framework for the full procedure.
 `;
 
@@ -48,7 +51,7 @@ async function handleEditor(args = []) {
   if (args.length === 0 || ['help', '--help', '-h'].includes(args[0])) { console.log(HELP); return { help: true }; }
   const command = args[0];
   const schemas = {
-    start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles'],
+    start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles', '--acceptance-contract'],
     context: ['--dir', '--skills', '--budget-bytes'], status: ['--dir'],
     checkpoint: ['--dir', '--record'], reopen: ['--dir', '--stage', '--reason'],
     'observe-deployment': ['--dir', '--contract'],
@@ -58,7 +61,7 @@ async function handleEditor(args = []) {
   const delimiter = args.indexOf('--');
   if (command !== 'check' && delimiter !== -1) throw new Error('Executable arguments are supported only by editor check.');
   if (command === 'check' && (delimiter < 0 || delimiter === args.length - 1)) throw new Error('Editor check requires -- <executable> <arguments...>.');
-  const flags = parseFlags(args.slice(1, delimiter < 0 ? undefined : delimiter), schemas[command], command === 'check' ? ['--host-observation'] : []);
+  const flags = parseFlags(args.slice(1, delimiter < 0 ? undefined : delimiter), schemas[command], command === 'check' ? ['--host-observation', '--isolated'] : []);
   const projectDir = path.resolve(flags['--dir'] || '.');
   let result;
   if (command === 'check' || command === 'observe-deployment') {
@@ -73,7 +76,7 @@ async function handleEditor(args = []) {
         });
       } else {
         result = await require('./observations').observeEditorCommand(projectDir, {
-          kind: flags['--kind'], hostObservation: flags['--host-observation'] === true,
+          kind: flags['--kind'], hostObservation: flags['--host-observation'] === true, isolated: flags['--isolated'] === true,
           argv: args.slice(delimiter + 1), timeoutMs: flags['--timeout-ms'] === undefined ? undefined : Number(flags['--timeout-ms']),
           reportFormat: flags['--report-format'], report: flags['--report'],
           abortSignal: abortController.signal
@@ -86,7 +89,7 @@ async function handleEditor(args = []) {
     if (command === 'start') {
       if (Boolean(flags['--problem']) === Boolean(flags['--problem-file'])) throw new Error('Specify exactly one of --problem or --problem-file.');
       const problemStatement = flags['--problem'] || readInput(flags['--problem-file'], 'Problem statement');
-      result = workflow.startEditorWorkflow(projectDir, { problemStatement,
+      result = workflow.startEditorWorkflow(projectDir, { problemStatement, acceptanceContractFile: flags['--acceptance-contract'],
         maxReworkCycles: flags['--max-rework-cycles'] === undefined ? 3 : Number(flags['--max-rework-cycles']) });
     } else if (command === 'context') {
       const additionalSkills = flags['--skills'] === undefined ? [] : flags['--skills'].split(',').map(value => value.trim());

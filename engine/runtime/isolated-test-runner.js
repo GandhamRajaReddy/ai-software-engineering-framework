@@ -9,7 +9,7 @@ const { parseCommandString } = require('../../cli/execution-sandbox');
 
 const execFileAsync = promisify(execFile);
 const IMAGE_DIGEST = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
-const PRIVATE_FILE = /^(?:\.env(?:$|\.(?!example$))|\.npmrc$|.*\.(?:key|pem|pfx)$)/i;
+const PRIVATE_FILE = /^(?:\.env(?:$|\.(?!example$))|\.(?:npmrc|netrc|ssh|aws|gnupg|docker)$|(?:credentials|secrets)\.json$|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.|$)|.*\.(?:key|pem|pfx|p12)$)/i;
 const isolatedRunners = new WeakSet();
 
 function getIsolatedInputManifest(projectDir) {
@@ -21,8 +21,9 @@ function inputDigest(manifest) {
   return crypto.createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
 }
 
-function copyTestInputs(projectDir, snapshot, expectedSourceTreeHash) {
-  const manifest = getBuildInputManifest(projectDir);
+function copyTestInputs(projectDir, snapshot, expectedSourceTreeHash, bounded) {
+  const sourceRoot = fs.realpathSync(projectDir);
+  const manifest = getBuildInputManifest(sourceRoot, { bounded });
   const sourceTreeHash = inputDigest(manifest);
   if (expectedSourceTreeHash && sourceTreeHash !== expectedSourceTreeHash) {
     throw new Error('Project inputs changed before preparing isolated execution.');
@@ -31,7 +32,12 @@ function copyTestInputs(projectDir, snapshot, expectedSourceTreeHash) {
   for (const [relative, type, executable, hash] of manifest) {
     if (relative.split('/').some(name => PRIVATE_FILE.test(name))) continue;
     if (type !== 'file') throw new Error(`Unsupported input for isolated execution: ${relative}`);
-    const contents = fs.readFileSync(path.join(projectDir, relative));
+    const source = path.join(sourceRoot, relative);
+    const stat = fs.lstatSync(source);
+    if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(source) !== source) {
+      throw new Error(`Isolated source must be an unlinked workspace file: ${relative}`);
+    }
+    const contents = fs.readFileSync(source);
     if (crypto.createHash('sha256').update(contents).digest('hex') !== hash) {
       throw new Error(`Project input changed while preparing execution: ${relative}`);
     }
@@ -67,7 +73,7 @@ function validateImage(image) {
 }
 
 async function runIsolatedNode(image, args, {
-  projectDir, timeoutMs = 60000, abortSignal, stdin = null, expectedSourceTreeHash = null, requiredEntrypoint = null
+  projectDir, timeoutMs = 60000, abortSignal, stdin = null, expectedSourceTreeHash = null, requiredEntrypoint = null, boundedInputs = false
 } = {}) {
     const start = Date.now();
     const name = `asef-test-${crypto.randomUUID()}`;
@@ -79,7 +85,7 @@ async function runIsolatedNode(image, args, {
       abortSignal?.throwIfAborted();
       snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-runner-'));
       if (snapshot.includes(',')) throw new Error('Temporary execution path must not contain commas.');
-      binding = copyTestInputs(projectDir, snapshot, expectedSourceTreeHash);
+      binding = copyTestInputs(projectDir, snapshot, expectedSourceTreeHash, boundedInputs);
       if (requiredEntrypoint && (!fs.existsSync(path.join(snapshot, requiredEntrypoint)) ||
           !fs.lstatSync(path.join(snapshot, requiredEntrypoint)).isFile())) {
         throw new Error(`Acceptance entrypoint is missing or not a regular file in the isolated source snapshot: ${requiredEntrypoint}`);
@@ -164,6 +170,6 @@ function createIsolatedAcceptanceRunner(image = process.env.ASEF_RUNNER_IMAGE) {
 }
 
 module.exports = {
-  createIsolatedTestRunner, createIsolatedAcceptanceRunner, getIsolatedInputManifest,
+  createIsolatedTestRunner, createIsolatedAcceptanceRunner, getIsolatedInputManifest, validateIsolatedRunnerImage: validateImage,
   isIsolatedTestRunner: runner => isolatedRunners.has(runner)
 };

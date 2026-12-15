@@ -8,6 +8,11 @@ const { sanitizeEnvironment, validateExecutable, resolveExecutableForSpawn, kill
 const { redactSensitive } = require('../observability/execution-logger');
 const { verifyEditorInstallation } = require('./installer');
 const reports = require('./reports');
+const { createIsolatedTestRunner, validateIsolatedRunnerImage } = require('../runtime/isolated-test-runner');
+const { computeSourceTreeHash } = require('../../cli/evidence-registry');
+
+const HOST_OBSERVATION = 'editor-host-observation';
+const ISOLATED_OBSERVATION = 'editor-isolated-node-observation';
 
 const CHECK_KINDS = ['build', 'test', 'browser', 'accessibility', 'security'];
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -123,13 +128,22 @@ function observationFiles(root) {
 
 function validateRecord(root, relative) {
   const record = readJson(root, relative);
-  if (record.schemaVersion !== 1 || record.authority !== 'editor-host-observation' || record.productionQualified !== false ||
+  if (record.schemaVersion !== 1 || ![HOST_OBSERVATION, ISOLATED_OBSERVATION].includes(record.authority) || record.productionQualified !== false ||
       !/^OBS-[a-f0-9-]{36}$/.test(record.id || '') || relative !== `.asef/editor/observations/${record.id}.json` ||
       !Number.isSafeInteger(record.sequence) || record.sequence < 1 || !CHECK_KINDS.includes(record.kind) ||
       !Array.isArray(record.argv) || !record.argv.length || record.argv.some(item => typeof item !== 'string') ||
       !/^[a-f0-9]{64}$/.test(record.commandDigest || '') || !/^[a-f0-9]{64}$/.test(record.sourceHash || '') ||
       !Number.isFinite(Date.parse(record.startedAt)) || !['RUNNING', 'COMPLETED'].includes(record.status)) {
     throw new Error(`Invalid editor observation record: ${relative}`);
+  }
+  if (record.authority === ISOLATED_OBSERVATION) {
+    validateIsolatedRunnerImage(record.runnerImage);
+    if (record.kind !== 'test' || record.reportRequest?.format !== 'node-test-tap' ||
+        record.reportRequest.source !== 'stdout' ||
+        record.passed && (!/^[a-f0-9-]{36}$/.test(record.executionId || '') ||
+          !/^[a-f0-9]{64}$/.test(record.snapshotTreeHash || ''))) {
+      throw new Error('Invalid isolated editor observation provenance.');
+    }
   }
   if (record.status === 'RUNNING') {
     if (record.passed !== false || record.exitCode !== null || record.finishedAt !== null) throw new Error('Invalid running editor observation.');
@@ -191,11 +205,14 @@ function history(root) {
     const relative = `.asef/editor/observations/${attempt.id}.json`;
     if (!fs.existsSync(path.join(root, relative))) {
       safePath(root, relative, { missing: true });
-      return { ...attempt, schemaVersion: 1, authority: 'editor-host-observation', productionQualified: false,
+      return { ...attempt, schemaVersion: 1, authority: attempt.authority || HOST_OBSERVATION, productionQualified: false,
         status: 'MISSING', passed: false, exitCode: null, finishedAt: null, argv: [],
         error: 'Observation record is missing; re-execute this exact check. Earlier passing attempts cannot replace it.' };
     }
     const record = validateRecord(root, relative);
+    if (record.authority !== (attempt.authority || HOST_OBSERVATION) || record.runnerImage !== attempt.runnerImage) {
+      throw new Error('Editor observation execution authority differs from its recorded attempt.');
+    }
     for (const field of ['id', 'sequence', 'kind', 'commandDigest', 'startedAt']) {
       if (record[field] !== attempt[field]) throw new Error('Editor observation differs from its recorded attempt.');
     }
@@ -231,42 +248,11 @@ function readEditorObservations(projectDir) {
   });
 }
 
-async function observeEditorCommand(projectDir, options = {}) {
-  if (options.hostObservation !== true) throw new Error('Editor checks require explicit --host-observation; this is native host execution, not isolated production verification.');
-  if (!CHECK_KINDS.includes(options.kind) || !Array.isArray(options.argv) || options.argv.length < 1 || options.argv.length > 64 ||
-      options.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') || arg.length > 16384) ||
-      JSON.stringify(options.argv).length > 65536) throw new Error('Specify a valid editor check kind and a bounded executable argument array.');
-  rejectCredentialArguments(options.argv);
-  validateExecutable(options.argv[0]);
-  const timeoutMs = options.timeoutMs ?? 120000;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 900000) throw new Error('Editor check timeout must be 50–900000 milliseconds.');
-  verifyEditorInstallation(projectDir);
-  const root = fs.realpathSync(projectDir);
-  const preparedReport = reports.prepareEditorReport(root, options);
-  ensureDirectory(root, '.asef/editor/observations');
-  const lockPath = safePath(root, '.asef/editor/observations.lock', { missing: true });
-  const lock = new FileLock(lockPath);
-  const beforeHash = computeEditorSourceHash(root);
-  let record;
-  lock.withLock(() => {
-    const indexPath = '.asef/editor/observation-sequence.json';
-    const { index } = history(root);
-    if (index.next > 5000) throw new Error('Editor observation history limit reached; retain this trial before starting a separately reviewed project.');
-    const id = `OBS-${crypto.randomUUID()}`;
-    record = { schemaVersion: 1, id, sequence: index.next, kind: options.kind, argv: redactSensitive(options.argv),
-      commandDigest: digest(JSON.stringify(options.argv)), authority: 'editor-host-observation', productionQualified: false,
-      status: 'RUNNING', passed: false, exitCode: null, sourceHash: beforeHash, startedAt: new Date().toISOString(), finishedAt: null };
-    if (preparedReport) record.reportRequest = { format: preparedReport.format, source: preparedReport.source };
-    index.attempts.push(Object.fromEntries(['id', 'sequence', 'kind', 'commandDigest', 'sourceHash', 'startedAt'].map(key => [key, record[key]])));
-    index.next++;
-    writeAtomic(root, indexPath, index);
-    writeAtomic(root, `.asef/editor/observations/${id}.json`, record);
-  });
-  const runningBytes = JSON.stringify(record);
+function runHostCommand(root, options, timeoutMs) {
   const env = sanitizeEnvironment(process.env);
   for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP', 'BASH_ENV', 'ENV']) delete env[key];
   const resolved = resolveExecutableForSpawn(options.argv[0], options.argv.slice(1));
-  const result = await new Promise(resolve => {
+  return new Promise(resolve => {
     let child, timer, terminationTimer, stdout = Buffer.alloc(0), stderr = Buffer.alloc(0), reason = null,
       outputExceeded = false, cleanupUncertain = false, outputIncomplete = false, settled = false;
     const finish = code => {
@@ -319,6 +305,74 @@ async function observeEditorCommand(projectDir, options = {}) {
       timer = setTimeout(() => stop('timeout'), timeoutMs);
     } catch (error) { reason = `spawn: ${error.code || 'failed'}`; finish(1); }
   });
+}
+
+async function runIsolatedEditorTest(root, options, timeoutMs, runner, inputHash) {
+  const result = await runner(options.argv.join(' '), { projectDir: root, timeoutMs,
+    abortSignal: options.abortSignal, expectedSourceTreeHash: inputHash, boundedInputs: true });
+  const bound = result.sourceTreeHash === inputHash;
+  const complete = result.completed && bound && !options.abortSignal?.aborted;
+  return { exitCode: complete ? result.exitCode : 1, reportStdout: result.stdout,
+    stdout: redactSensitive(result.stdout), stderr: redactSensitive(result.stderr),
+    error: complete ? null : 'isolated-test-incomplete-or-unavailable',
+    outputExceeded: false, cleanupUncertain: false, outputIncomplete: !complete,
+    executionId: result.executionId ?? null, snapshotTreeHash: result.snapshotTreeHash ?? null };
+}
+
+async function observeEditorCommand(projectDir, options = {}) {
+  const isolated = options.isolated === true;
+  if ((options.hostObservation === true) === isolated) {
+    throw new Error('Choose exactly one explicit editor execution mode: --host-observation or --isolated.');
+  }
+  if (!CHECK_KINDS.includes(options.kind) || !Array.isArray(options.argv) || options.argv.length < 1 || options.argv.length > 64 ||
+      options.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') || arg.length > 16384) ||
+      JSON.stringify(options.argv).length > 65536) throw new Error('Specify a valid editor check kind and a bounded executable argument array.');
+  rejectCredentialArguments(options.argv);
+  let runner;
+  const runnerImage = isolated ? process.env.ASEF_RUNNER_IMAGE : undefined;
+  if (isolated) {
+    if (options.kind !== 'test' || options.reportFormat !== 'node-test-tap' || (options.report ?? 'stdout') !== 'stdout' ||
+        options.argv[0] !== 'node' || options.argv[1] !== '--test' ||
+        !options.argv.slice(2).every(arg => /^[a-z0-9_./-]+$/i.test(arg) &&
+          !arg.startsWith('-') && !arg.startsWith('/') && !arg.split('/').includes('..'))) {
+      throw new Error('Isolated editor checks support only Node built-in tests with a TAP stdout report.');
+    }
+    runner = createIsolatedTestRunner(runnerImage);
+  } else {
+    validateExecutable(options.argv[0]);
+  }
+  const timeoutMs = options.timeoutMs ?? 120000;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 900000) throw new Error('Editor check timeout must be 50–900000 milliseconds.');
+  verifyEditorInstallation(projectDir);
+  const root = fs.realpathSync(projectDir);
+  const preparedReport = reports.prepareEditorReport(root, options);
+  ensureDirectory(root, '.asef/editor/observations');
+  const lockPath = safePath(root, '.asef/editor/observations.lock', { missing: true });
+  const lock = new FileLock(lockPath);
+  const beforeHash = computeEditorSourceHash(root);
+  const inputHash = isolated ? computeSourceTreeHash(root, { bounded: true }) : null;
+  const authority = isolated ? ISOLATED_OBSERVATION : HOST_OBSERVATION;
+  let record;
+  lock.withLock(() => {
+    const indexPath = '.asef/editor/observation-sequence.json';
+    const { index } = history(root);
+    if (index.next > 5000) throw new Error('Editor observation history limit reached; retain this trial before starting a separately reviewed project.');
+    const id = `OBS-${crypto.randomUUID()}`;
+    record = { schemaVersion: 1, id, sequence: index.next, kind: options.kind, argv: redactSensitive(options.argv),
+      commandDigest: digest(JSON.stringify(isolated ? [runnerImage, options.argv] : options.argv)),
+      authority, ...(isolated ? { runnerImage } : {}), productionQualified: false,
+      status: 'RUNNING', passed: false, exitCode: null, sourceHash: beforeHash, startedAt: new Date().toISOString(), finishedAt: null };
+    if (preparedReport) record.reportRequest = { format: preparedReport.format, source: preparedReport.source };
+    index.attempts.push(Object.fromEntries(['id', 'sequence', 'kind', 'commandDigest', 'sourceHash', 'startedAt'].map(key => [key, record[key]])));
+    Object.assign(index.attempts.at(-1), { authority, ...(isolated ? { runnerImage } : {}) });
+    index.next++;
+    writeAtomic(root, indexPath, index);
+    writeAtomic(root, `.asef/editor/observations/${id}.json`, record);
+  });
+  const runningBytes = JSON.stringify(record);
+  const result = isolated
+    ? await runIsolatedEditorTest(root, options, timeoutMs, runner, inputHash)
+    : await runHostCommand(root, options, timeoutMs);
   // Redaction or decoding an incomplete UTF-8 sequence may expand the stored log.
   if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > MAX_OUTPUT_BYTES) {
     result.outputExceeded = true;
@@ -342,8 +396,12 @@ async function observeEditorCommand(projectDir, options = {}) {
     } catch (error) { collectedReport = null; reportError = redactSensitive(error.message); }
   }
   delete result.reportStdout;
-  const afterHash = computeEditorSourceHash(root);
-  const inputChanged = beforeHash !== afterHash;
+  let afterHash = beforeHash;
+  let inputChanged = true;
+  try {
+    afterHash = computeEditorSourceHash(root);
+    inputChanged = beforeHash !== afterHash || (isolated && inputHash !== computeSourceTreeHash(root, { bounded: true }));
+  } catch { /* Unsafe or unavailable inputs cannot finalize as passing. */ }
   lock.withLock(() => {
     const recordPath = `.asef/editor/observations/${record.id}.json`;
     if (JSON.stringify(readJson(root, recordPath)) !== runningBytes) throw new Error('Running editor observation was modified during execution.');
@@ -364,6 +422,7 @@ async function observeEditorCommand(projectDir, options = {}) {
           sha256: digest(collectedReport.raw), summary: collectedReport.summary };
       }
     }
+    if (isolated) Object.assign(record, { executionId: result.executionId, snapshotTreeHash: result.snapshotTreeHash });
     Object.assign(record, { status: 'COMPLETED', exitCode: result.exitCode, error: result.error, outputExceeded: result.outputExceeded,
       cleanupUncertain: result.cleanupUncertain, outputIncomplete: result.outputIncomplete,
       inputChanged, sourceHash: afterHash, inputSourceHash: beforeHash, finishedAt: new Date().toISOString(),
@@ -375,4 +434,4 @@ async function observeEditorCommand(projectDir, options = {}) {
   return record;
 }
 
-module.exports = { CHECK_KINDS, SOURCE_EXCLUSIONS, MAX_AGE_MS, computeEditorSourceHash, observeEditorCommand, readEditorObservations };
+module.exports = { CHECK_KINDS, SOURCE_EXCLUSIONS, MAX_AGE_MS, HOST_OBSERVATION, ISOLATED_OBSERVATION, computeEditorSourceHash, observeEditorCommand, readEditorObservations };

@@ -183,6 +183,42 @@ Each check uses an allowed executable and argument array after `--`, with shell 
 
 All five categories are mandatory. Missing browser tooling, an unsupported report adapter, an unfinished command, or a failed required check leaves verification blocked. Real browser tests should exercise important routes, interactions, viewport sizes, errors, and keyboard behavior. A native browser inspection is useful, but retain repeatable executable checks for the recorded gate.
 
+### Reviewed static-site profile
+
+Use `static-site-v1` for a product that can be served entirely from static files in `dist`, `build`, or `out`. The output must contain a root `index.html` and at most 256 supported public files. Server rendering, server-side APIs, and databases require separate qualification. The profile checks the declared contract and runner at `start` and the actual static artifact at verification.
+
+A reviewer prepares the contract before implementation and maintains it in a directory outside the product workspace. Use separate OS permissions for the reviewer when the editor or its host commands are untrusted. The editor stores the contract path and digest. A changed or missing contract invalidates the evidence. To review a revised contract, preserve the prior run and start a new one in a clean workspace.
+
+This example binds an exact greeting and the absence of an unpublished file to `REQ-001`. Replace the placeholder with the digest-pinned reference of the trusted, locally installed Node image approved by the reviewer.
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "static-site-v1",
+  "buildDirectory": "dist",
+  "runnerImage": "node@sha256:<64 lowercase hex characters>",
+  "requirementIds": ["REQ-001"],
+  "cases": [
+    { "id": "AC-TITLE", "requirementId": "REQ-001", "file": "index.html", "assertion": "contains", "text": "<h1>Hello, world!</h1>" },
+    { "id": "AC-UNPUBLISHED", "requirementId": "REQ-001", "file": "unpublished.html", "assertion": "absent" }
+  ]
+}
+```
+
+```bash
+export ASEF_RUNNER_IMAGE='node@sha256:<reviewer-approved digest>'
+node .asef/framework/bin/asef.js editor start --dir . --problem-file problem.md \
+  --acceptance-contract /absolute/path/to/reviewed.json
+node .asef/framework/bin/asef.js editor check --dir . --kind test --isolated \
+  --report-format node-test-tap -- node --test tests/unit.test.js
+```
+
+The required IDs must exactly match the approved specification. Each requirement needs at least one positive `contains` assertion. The contract also needs a negative `excludes` or `absent` assertion. Paths are relative to the static output directory. Text assertions inspect bytes already bound to the build manifest. A missing file fails `contains` and `excludes`. Stage 5 retains the case outcomes and their contract, build, and source identities.
+
+The Docker test command runs only Node’s built-in test runner using a bounded, read-only snapshot, a non-root UID, no network, and no host credential mounts. It excludes ASEF state and common private filenames. Keep all secrets and standalone controller data outside the product workspace. Tests must run without installing dependencies inside the container. Use the isolated TAP observation for the required `test` category and any corresponding test case or task references. Build, browser, accessibility, and npm audit observations still run on the host with explicit permission. Run those trusted commands on a disposable host for generated projects.
+
+The reviewer’s assertions establish only the declared static file properties. Use browser assertions and independent review for behavior that file contents cannot demonstrate. The editor retains these results for delivery. Promotion authority stays with the standalone release controller.
+
 ### Requirement-to-case mapping
 
 Use schema version 2 for `.asef/editor/artifacts/verification.json`. Map each requirement to actual passing `test` or `browser` case IDs returned in `observation.report.summary.cases`. Build-file names, a successful audit, or the presence of a requirement ID in source cannot satisfy functional requirement coverage.

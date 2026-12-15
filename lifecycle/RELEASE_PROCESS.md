@@ -12,9 +12,11 @@ The working distribution path is a reviewed GitHub checkout or an archive built 
 
 ## Publication
 
-The maintainer selects a version appropriate to compatibility changes, updates the manifest/lockfile, and submits that change through the same required checks. Native editor report schema changes and retired commands require migration notes; installed pinned workspaces are not silently upgraded.
+The maintainer selects a version appropriate to compatibility changes, updates the manifest/lockfile, and submits that change through the same required checks. Provide migration notes for editor report schema changes and retired commands. Existing pinned editor workspaces retain their installed version.
 
-After qualification, create a protected version tag and a GitHub Release for the exact commit. Attach the qualified archive, its checksum, release notes, supported-profile statement, migration procedure, and links to retained CI evidence. Enable the platform's immutable-release controls when available and configured. Do not overwrite a published tag or package version; issue a new version for corrections.
+After qualification, create a protected `v<version>` tag for the exact commit. The package workflow checks the corresponding `main` push CI and package runs, including `Required Production Qualification`. Each tag job retrieves the checksum-verified archive retained by its matching Node 22 or 24 job on `main` and reruns clean installation on those bytes. Missing or expired artifacts block qualification. Complete qualification on the exact revision with retained artifacts before publication.
+
+Create the GitHub Release after the tag jobs pass. Attach the qualified archive, its checksum, release notes, supported-profile statement, migration procedure, and links to retained CI evidence. Enable the platform's immutable-release controls when available and configured. Issue a new release and version for corrections.
 
 Publishing to a package registry is a separate authorized operation using its configured trusted publishing/credential mechanism. Build/test jobs should not receive publishing credentials. This document and the tag-triggered package workflow do not claim that a release, immutable-release setting, registry publication, SBOM, or build attestation has already been created.
 

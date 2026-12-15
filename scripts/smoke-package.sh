@@ -7,7 +7,23 @@ trap 'rm -rf -- "$scratch_dir"' EXIT
 export npm_config_cache="$scratch_dir/npm-cache"
 
 cd "$repo_dir"
-archive="$(npm pack --silent --pack-destination "$scratch_dir")"
+if [[ -n "${ASEF_PACKAGE_ARCHIVE_DIR:-}" ]]; then
+  # Install the archived bytes that the protected-main workflow qualified.
+  (
+    cd "$ASEF_PACKAGE_ARCHIVE_DIR"
+    shopt -s nullglob
+    archives=(*.tgz)
+    [[ "${#archives[@]}" == 1 && -f SHA256SUMS ]]
+    archive="${archives[0]}"
+    [[ "$archive" =~ ^[a-zA-Z0-9._-]+\.tgz$ ]]
+    [[ "$(sha256sum -- "$archive")" == "$(cat SHA256SUMS)" ]]
+    cp -- "$archive" "$scratch_dir/"
+  )
+  retained_archives=("$scratch_dir"/*.tgz)
+  archive="$(basename -- "${retained_archives[0]}")"
+else
+  archive="$(npm pack --silent --pack-destination "$scratch_dir")"
+fi
 cd "$scratch_dir"
 npm install --ignore-scripts --no-audit --no-fund "./$archive"
 asef="$scratch_dir/node_modules/.bin/asef"

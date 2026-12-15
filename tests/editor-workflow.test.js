@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const frameworkRoot = path.resolve(__dirname, '..');
 const load = () => require('../engine/editor/workflow');
 
-function fixture(t) {
+function fixture(t, { reviewed = false } = {}) {
   const projectDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'asef-editor-workflow-')));
   t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(projectDir, '.asef', 'editor'), { recursive: true });
@@ -21,7 +21,24 @@ function fixture(t) {
   // execution, receipt validation and installed-package behavior are tested separately.
   t.mock.method(observations, 'readEditorObservations', () => records);
   const api = load();
-  api.startEditorWorkflow(projectDir, { problemStatement: 'Build a greeting website with a keyboard-operable menu.', maxReworkCycles: 2 });
+  let contract, contractFile;
+  if (reviewed) {
+    const reviewer = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-editor-reviewer-'));
+    t.after(() => fs.rmSync(reviewer, { recursive: true, force: true }));
+    contractFile = path.join(reviewer, 'acceptance.json');
+    contract = {
+      schemaVersion: 1, profile: 'static-site-v1', buildDirectory: 'dist', runnerImage: `node@sha256:${'a'.repeat(64)}`,
+      requirementIds: ['REQ-001', 'REQ-002'], cases: [
+        { id: 'AC-GREETING', requirementId: 'REQ-001', file: 'index.html', assertion: 'contains', text: '<h1>Reviewed greeting</h1>' },
+        { id: 'AC-MENU', requirementId: 'REQ-002', file: 'index.html', assertion: 'contains', text: 'aria-label="Menu"' },
+        { id: 'AC-PRIVATE', requirementId: 'REQ-002', file: 'private.txt', assertion: 'absent' }
+      ]
+    };
+    fs.writeFileSync(contractFile, JSON.stringify(contract));
+    t.mock.method(require('../engine/editor/static-acceptance'), 'preflightStaticRunner', () => {});
+  }
+  api.startEditorWorkflow(projectDir, { problemStatement: 'Build a greeting website with a keyboard-operable menu.',
+    maxReworkCycles: 2, acceptanceContractFile: contractFile });
   const artifactDir = path.join(projectDir, '.asef', 'editor', 'artifacts');
   const write = (name, value) => fs.writeFileSync(path.join(artifactDir, name),
     typeof value === 'string' ? value : JSON.stringify(value, null, 2));
@@ -63,7 +80,7 @@ function fixture(t) {
       checks: records.map(r => ({ kind: r.kind, observationIds: [r.id] })) });
     write('05_verification_report.md', '# Verification\nCommands were observed by the editor recorder.\n');
   };
-  return { api, projectDir, artifactDir, write, plan, records, checkpoint, artifacts, advance, completeTasks, observe };
+  return { api, projectDir, artifactDir, write, plan, records, checkpoint, artifacts, advance, completeTasks, observe, contract, contractFile };
 }
 
 test('editor start is idempotent and retains the original goal and rework limit', t => {
@@ -295,4 +312,69 @@ test('symlinked workflow state or artifacts are refused without writing their ta
   fs.symlinkSync(outside, path.join(f.artifactDir, '00_problem_statement.md'));
   assert.throws(() => f.checkpoint(0), /symlink|regular/i);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'retained');
+});
+
+test('approved static workflow requires the pinned runner and rejects semantically incorrect output even with passing reports', t => {
+  const f = fixture(t, { reviewed: true });
+  f.advance(1);
+  f.write('01_requirements_spec.md', 'REQ-001 is present but the second approved requirement is missing.');
+  assert.throws(() => f.checkpoint(1), /exactly cover/);
+  f.advance(4); f.completeTasks(); f.observe();
+  assert.equal(f.api.getEditorContext(f.projectDir).acceptanceProfile.profile, 'static-site-v1');
+  assert.throws(() => f.checkpoint(5), /pinned isolated runner/);
+  Object.assign(f.records[1], { authority: 'editor-isolated-node-observation', runnerImage: f.contract.runnerImage });
+  const reportPath = '.asef/editor/observations/build.report';
+  fs.mkdirSync(path.dirname(path.join(f.projectDir, reportPath)), { recursive: true });
+  fs.mkdirSync(path.join(f.projectDir, 'dist'));
+  const build = (html, extra = {}) => {
+    const files = { 'index.html': html, ...extra };
+    for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(f.projectDir, 'dist', name), bytes);
+    const manifest = JSON.stringify({ schemaVersion: 1, outputDirectory: 'dist',
+      files: Object.entries(files).map(([name, value]) => ({
+        path: 'dist/' + name, bytes: Buffer.byteLength(value), sha256: crypto.createHash('sha256').update(value).digest('hex')
+      })) });
+    fs.writeFileSync(path.join(f.projectDir, reportPath), manifest);
+    Object.assign(f.records[0].report, {
+      format: 'build-files', path: reportPath, sha256: crypto.createHash('sha256').update(manifest).digest('hex')
+    });
+  };
+  build('<h1>Placeholder</h1><nav aria-label="Menu"></nav>', { 'private.txt': 'synthetic unpublished data' });
+  assert.throws(() => f.checkpoint(5), /AC-GREETING, AC-PRIVATE/);
+  const failed = f.api.getEditorStatus(f.projectDir);
+  assert.equal(failed.currentStage, 5);
+  assert.deepEqual(failed.stages[5].staticAcceptance.results.filter(result => !result.passed).map(result => result.id),
+    ['AC-GREETING', 'AC-PRIVATE']);
+  assert.ok(failed.history.some(event => event.type === 'STATIC_ACCEPTANCE_FAILED'));
+
+  fs.unlinkSync(path.join(f.projectDir, 'dist', 'private.txt'));
+  build('<h1>Reviewed greeting</h1><nav aria-label="Menu"></nav>');
+  const verified = f.checkpoint(5);
+  assert.equal(verified.verificationStatus, 'EDITOR_CHECKS_PASSED');
+  assert.deepEqual(verified.stages[5].staticAcceptance.results.map(result => result.passed), [true, true, true]);
+  assert.equal(verified.stages[5].staticAcceptance.buildDigest, f.records[0].report.sha256);
+  assert.equal(verified.productionReady, false);
+  f.contract.cases[0].text = 'A relaxed assertion';
+  fs.writeFileSync(f.contractFile, JSON.stringify(f.contract));
+  const stale = f.api.getEditorStatus(f.projectDir);
+  assert.equal(stale.status, 'REWORK_REQUIRED');
+  assert.match(stale.stale[0].reason, /predeclared reviewer contract changed/);
+});
+
+test('static profile rejects unsupported runtime and missing independent coverage before starting', t => {
+  const f = fixture(t, { reviewed: true });
+  const { loadStaticContract } = require('../engine/editor/static-acceptance');
+  const original = structuredClone(f.contract);
+  for (const [update, reason] of [
+    [{ profile: 'nextjs-ssr' }, /Only static-site-v1/],
+    [{ buildDirectory: '.next' }, /Only static-site-v1/],
+    [{ cases: [] }, /case list/],
+    [{ cases: original.cases.slice(1) }, /Each requirement/],
+    [{ cases: original.cases.slice(0, -1) }, /negative assertion/]
+  ]) {
+    fs.writeFileSync(f.contractFile, JSON.stringify({ ...original, ...update }));
+    assert.throws(() => loadStaticContract(f.projectDir, f.contractFile), reason);
+  }
+  const inside = path.join(f.projectDir, '.asef/editor/reviewer.json');
+  fs.writeFileSync(inside, JSON.stringify(original));
+  assert.throws(() => loadStaticContract(f.projectDir, inside), /outside the product workspace/);
 });

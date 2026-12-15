@@ -100,6 +100,7 @@ function buildContextPacket(context, { budgetBytes = DEFAULT_BUDGET } = {}) {
     schemaVersion: 1, mode: 'native-editor-context-packet', projectDir: root,
     goal: context.goal, currentStage: context.currentStage, status: context.status,
     limits: context.limits, blockers: context.blockers, stale: context.stale,
+    ...(context.acceptanceProfile ? { acceptanceProfile: context.acceptanceProfile } : {}),
     nextTask: context.nextTask, nextAction: context.handoff.nextAction,
     requiredReferences: deduplicate(required),
     sourceReferences: (context.nextTask?.files || []).map(filename => sourceReference(root, filename)),

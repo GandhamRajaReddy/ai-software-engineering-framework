@@ -72,11 +72,13 @@ const IGNORED_DIRS = new Set([
 /**
  * Computes deterministic SHA-256 tree hash of all project source code files
  */
-function getBuildInputManifest(projectDir = process.cwd()) {
+function getBuildInputManifest(projectDir = process.cwd(), { bounded = false } = {}) {
   const root = path.resolve(projectDir);
   const fileHashes = [];
+  let bytes = 0, count = 0;
 
-  function walk(dir) {
+  function walk(dir, depth = 0) {
+    if (bounded && depth > 32) throw new Error('Isolated build inputs exceed the maximum directory depth.');
     if (!fs.existsSync(dir)) return;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
 
@@ -87,11 +89,19 @@ function getBuildInputManifest(projectDir = process.cwd()) {
 
       const fullPath = path.join(dir, entry.name);
       const relPath = path.relative(root, fullPath).split(path.sep).join('/');
+      if (bounded && ++count > 20000) throw new Error('Isolated build inputs exceed the maximum entry count.');
       if (entry.isDirectory()) {
-        walk(fullPath);
+        walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
+        const stat = fs.lstatSync(fullPath);
+        if (bounded) {
+          bytes += stat.size;
+          if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024 * 1024 || bytes > 256 * 1024 * 1024) {
+            throw new Error('Isolated build inputs must be bounded, unlinked files.');
+          }
+        }
         const hash = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
-        const executable = Boolean(fs.statSync(fullPath).mode & 0o100);
+        const executable = Boolean(stat.mode & 0o100);
         fileHashes.push([relPath, 'file', executable, hash]);
       } else if (entry.isSymbolicLink()) {
         fileHashes.push([relPath, 'symlink', fs.readlinkSync(fullPath)]);
@@ -106,8 +116,8 @@ function getBuildInputManifest(projectDir = process.cwd()) {
   return fileHashes;
 }
 
-function computeSourceTreeHash(projectDir = process.cwd()) {
-  return crypto.createHash('sha256').update(JSON.stringify(getBuildInputManifest(projectDir))).digest('hex');
+function computeSourceTreeHash(projectDir = process.cwd(), options = {}) {
+  return crypto.createHash('sha256').update(JSON.stringify(getBuildInputManifest(projectDir, options))).digest('hex');
 }
 
 /**
