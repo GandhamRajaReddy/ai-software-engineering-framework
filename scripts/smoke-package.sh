@@ -44,4 +44,11 @@ sha256sum "$archive"
 if [[ "${1:-}" == "--production" ]]; then
   cd "$repo_dir"
   ASEF_INSTALLED_CLI="$asef" node --test tests/production-release.integration.js
+  cd "$scratch_dir"
+fi
+
+if [[ -n "${ASEF_PACKAGE_EVIDENCE_DIR:-}" ]]; then
+  mkdir -p -- "$ASEF_PACKAGE_EVIDENCE_DIR"
+  cp -- "$archive" "$ASEF_PACKAGE_EVIDENCE_DIR/"
+  sha256sum "$archive" > "$ASEF_PACKAGE_EVIDENCE_DIR/SHA256SUMS"
 fi

@@ -8,6 +8,7 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
     [--problem-file <text-file> instead of --problem] [--max-rework-cycles 3]
   asef editor context --dir <projectDir> [--skills name,another-name] [--budget-bytes 24000]
   asef editor status --dir <projectDir>
+  asef editor observe-deployment --dir <projectDir> --contract <absolute-reviewer-contract.json>
   asef editor check --dir <projectDir> --kind build|test|browser|accessibility|security
     --host-observation [--timeout-ms 120000]
     [--report-format node-test-tap|playwright-json|axe-json|npm-audit-json|build-files]
@@ -50,6 +51,7 @@ async function handleEditor(args = []) {
     start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles'],
     context: ['--dir', '--skills', '--budget-bytes'], status: ['--dir'],
     checkpoint: ['--dir', '--record'], reopen: ['--dir', '--stage', '--reason'],
+    'observe-deployment': ['--dir', '--contract'],
     check: ['--dir', '--kind', '--timeout-ms', '--report-format', '--report']
   };
   if (!schemas[command]) throw new Error(`Unknown editor command: ${command}. Run asef editor --help.`);
@@ -59,19 +61,24 @@ async function handleEditor(args = []) {
   const flags = parseFlags(args.slice(1, delimiter < 0 ? undefined : delimiter), schemas[command], command === 'check' ? ['--host-observation'] : []);
   const projectDir = path.resolve(flags['--dir'] || '.');
   let result;
-  if (command === 'check') {
-    const { observeEditorCommand } = require('./observations');
+  if (command === 'check' || command === 'observe-deployment') {
     const abortController = new AbortController();
     const abort = () => abortController.abort();
     process.once('SIGINT', abort);
     process.once('SIGTERM', abort);
     try {
-      result = await observeEditorCommand(projectDir, {
-        kind: flags['--kind'], hostObservation: flags['--host-observation'] === true,
-        argv: args.slice(delimiter + 1), timeoutMs: flags['--timeout-ms'] === undefined ? undefined : Number(flags['--timeout-ms']),
-        reportFormat: flags['--report-format'], report: flags['--report'],
-        abortSignal: abortController.signal
-      });
+      if (command === 'observe-deployment') {
+        result = await require('./workflow').observeEditorDeployment(projectDir, {
+          contractFile: flags['--contract'], signal: abortController.signal
+        });
+      } else {
+        result = await require('./observations').observeEditorCommand(projectDir, {
+          kind: flags['--kind'], hostObservation: flags['--host-observation'] === true,
+          argv: args.slice(delimiter + 1), timeoutMs: flags['--timeout-ms'] === undefined ? undefined : Number(flags['--timeout-ms']),
+          reportFormat: flags['--report-format'], report: flags['--report'],
+          abortSignal: abortController.signal
+        });
+      }
     } finally { process.removeListener('SIGINT', abort); process.removeListener('SIGTERM', abort); }
     if (!result.passed) process.exitCode = 1;
   } else {

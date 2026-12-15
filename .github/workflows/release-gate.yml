@@ -26,4 +26,15 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
-      - run: npm run test:package
+      - name: Qualify and retain the exact installed archive
+        run: |
+          export ASEF_PACKAGE_EVIDENCE_DIR="$RUNNER_TEMP/asef-package-evidence"
+          npm run test:package
+          cd "$ASEF_PACKAGE_EVIDENCE_DIR"
+          sha256sum --check SHA256SUMS
+      - name: Upload the qualified archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: framework-package-${{ github.sha }}-node-${{ matrix.node-version }}
+          path: ${{ runner.temp }}/asef-package-evidence/
+          if-no-files-found: error
