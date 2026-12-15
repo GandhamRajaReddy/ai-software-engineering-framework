@@ -25,14 +25,17 @@ async function witness(t, { moduleRoot = path.resolve(__dirname, '../..'), fault
   const tlsArgs = ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
     '-nodes', '-keyout', tlsKey, '-out', tlsCert, '-days', '2', '-subj', '/CN=localhost',
     '-addext', 'subjectAltName=IP:127.0.0.1'];
-  let tls = spawnSync('openssl', tlsArgs, { encoding: 'utf8', timeout: 5000 });
+  // Allow for cold OpenSSL startup on busy hosted Windows runners.
+  const tlsOptions = { encoding: 'utf8', timeout: 30000 };
+  let tls = spawnSync('openssl', tlsArgs, tlsOptions);
   if (tls.error?.code === 'ENOENT' && process.platform === 'win32') {
     const candidates = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)
       .map(base => path.join(base, 'Git', 'usr', 'bin', 'openssl.exe'));
     const executable = candidates.find(file => fs.existsSync(file));
-    if (executable) tls = spawnSync(executable, tlsArgs, { encoding: 'utf8', timeout: 5000 });
+    if (executable) tls = spawnSync(executable, tlsArgs, tlsOptions);
   }
-  assert.equal(tls.status, 0, tls.stderr || String(tls.error));
+  assert.ifError(tls.error);
+  assert.equal(tls.status, 0, tls.stderr);
   fs.writeFileSync(tokenFile, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
   for (const args of [
     ['init', '--state-dir', stateDir, '--signing-key', signingKey],
