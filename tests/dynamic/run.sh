@@ -33,7 +33,7 @@ npm install --prefix .data/tooling --offline --no-audit --no-fund --ignore-scrip
 cli=(node .asef/framework/bin/asef.js editor)
 "${cli[@]}" start --acceptance-contract "$root/tests/dynamic/reviewer.json" --problem "Add to cart using Django and PostgreSQL" >/dev/null
 cp "$root/tests/dynamic/architecture.json" .asef/editor/artifacts/
-npm install --no-audit --no-fund react@19.3.1 react-dom@19.3.1 esbuild@0.28.2 @playwright/test@1.62.1 axe-core@4.14.1
+npm install --no-audit --no-fund react@19.3.1 react-dom@19.3.1 esbuild@0.28.2 @playwright/test@1.66.0 axe-core@4.14.1
 node "$root/tests/dynamic/checkpoints.js" plan
 check() {
   local kind=$1 format=$2 report=$3

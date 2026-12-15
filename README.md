@@ -41,7 +41,7 @@ To reproduce the local trial on Linux with Docker, Node 22+ and Python 3.12, act
 ```bash
 python -m pip install -r tests/dynamic/requirements.txt
 python -m playwright install chromium
-npx --yes playwright@1.62.1 install chromium
+npx --yes playwright@1.66.0 install chromium
 npm run test:dynamic
 ```
 
