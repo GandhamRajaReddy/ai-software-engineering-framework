@@ -65,3 +65,33 @@ test('IDE bridge wakes waiting workers when a run finishes and cancels leased wo
   controller.abort(new Error('cancelled by test'));
   await assert.rejects(pending, /cancelled by test/);
 });
+
+test('bounded IDE queue rejects excess assignments and checks expiry before the timer fires', async t => {
+  const bridge = new IdeAgentBridge({ maxPending: 1, timeoutMs: 5000 });
+  bridge.beginRun();
+  const pending = bridge.request({ prompt: 'Implement the task' });
+  await assert.rejects(bridge.request({ prompt: 'Overflow' }), /queue is full/);
+  const { work } = await bridge.nextWork({ waitMs: 0 });
+  assert.throws(() => bridge.submitWork({ ...work, leaseToken: 'wrong', content: 'x' }), /invalid/);
+  t.mock.method(Date, 'now', () => Date.parse(work.deadline));
+  assert.throws(() => bridge.submitWork({ ...work, content: 'late' }), /expired/);
+  await assert.rejects(pending, /expired/);
+  assert.equal(bridge.getStatus().pendingWork, 0);
+});
+
+test('editor batch dispatches only ready tasks and never marks them verified', async t => {
+  const { createEditorBatch } = require('../engine/runtime/ide-agent-bridge');
+  const context = { goal: 'Implement cart', status: 'ACTIVE', currentStage: 4, stage: { index: 4 }, stale: [],
+    readyBatch: [{ id: 'TASK-001', files: ['cart.js'] }, { id: 'TASK-002', files: ['api.py'] }] };
+  t.mock.method(require('../engine/editor/workflow'), 'getEditorContext', () => context);
+  const { bridge, completion } = createEditorBatch('.');
+  const { work } = await bridge.nextWork();
+  assert.deepEqual(work.task.targetFiles, ['cart.js']);
+  bridge.submitWork({ ...work, content: 'ready for review' });
+  bridge.close('Host disconnected');
+  const results = await completion;
+  assert.deepEqual(results.map(item => item.result.status), ['fulfilled', 'rejected']);
+  assert.equal(results[0].result.value.usage, null);
+  context.stale.push({ stage: 2 });
+  assert.throws(() => createEditorBatch('.'), /No current/);
+});

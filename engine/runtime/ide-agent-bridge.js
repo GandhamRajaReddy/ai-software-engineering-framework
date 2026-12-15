@@ -18,6 +18,10 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 class IdeAgentBridge {
   constructor(options = {}) {
     this.host = String(options.host || 'ide-host');
+    this.maxPending = options.maxPending ?? 4;
+    if (!Number.isSafeInteger(this.maxPending) || this.maxPending < 1 || this.maxPending > 16) {
+      throw new Error('IDE pending assignment limit must be between 1 and 16.');
+    }
     this.maxInvocations = options.maxInvocations ?? DEFAULT_MAX_INVOCATIONS;
     this.maxPromptBytes = options.maxPromptBytes ?? DEFAULT_MAX_PROMPT_BYTES;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
@@ -83,12 +87,13 @@ class IdeAgentBridge {
     if (this.invocationCount >= this.maxInvocations) {
       return Promise.reject(new Error(`IDE host invocation limit exceeded (${this.maxInvocations}).`));
     }
+    if (this.pending.size >= this.maxPending) return Promise.reject(new Error('IDE assignment queue is full.'));
     if (signal?.aborted) return Promise.reject(signal.reason || new Error('IDE work cancelled.'));
 
     const workId = crypto.randomUUID();
     const leaseToken = crypto.randomBytes(32).toString('base64url');
     const limit = timeoutMs ?? this.defaultTimeoutMs;
-    if (!Number.isSafeInteger(limit) || limit < 1) return Promise.reject(new Error('Invalid IDE work timeout.'));
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 3600000) return Promise.reject(new Error('Invalid IDE work timeout.'));
     this.invocationCount += 1;
 
     return new Promise((resolve, reject) => {
@@ -139,6 +144,7 @@ class IdeAgentBridge {
     if (this.run.status !== 'RUNNING') return { status: this.run.status, run: this.getStatus() };
     if (waitMs === 0) return { status: 'NO_WORK', run: this.getStatus() };
 
+    if (this.waiters.length >= this.maxPending) throw new Error('Too many waiting IDE workers.');
     return new Promise(resolve => {
       const waiter = { resolve, timer: null };
       waiter.timer = setTimeout(() => {
@@ -165,6 +171,10 @@ class IdeAgentBridge {
     if (!content.trim()) throw new Error('IDE work output cannot be empty.');
     const item = this.pending.get(workId);
     if (!item || item.status !== 'DELIVERED') throw new Error('IDE work is unknown, expired, or already submitted.');
+    if (Date.now() >= item.deadline) {
+      this._reject(item, new Error('IDE assignment expired.'));
+      throw new Error('IDE assignment expired.');
+    }
     const supplied = Buffer.from(leaseToken);
     const expected = Buffer.from(item.leaseToken);
     if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
@@ -197,6 +207,10 @@ class IdeAgentBridge {
     if (typeof workId !== 'string' || typeof leaseToken !== 'string') throw new Error('workId and leaseToken are required.');
     const item = this.pending.get(workId);
     if (!item || item.status !== 'DELIVERED') throw new Error('IDE work is unknown, expired, or already submitted.');
+    if (Date.now() >= item.deadline) {
+      this._reject(item, new Error('IDE assignment expired.'));
+      throw new Error('IDE assignment expired.');
+    }
     const supplied = Buffer.from(leaseToken);
     const expected = Buffer.from(item.leaseToken);
     if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
@@ -233,6 +247,10 @@ class IdeAgentBridge {
     while (this.queue.length) {
       const item = this.queue.shift();
       if (item.status !== 'QUEUED' || !this.pending.has(item.workId)) continue;
+      if (Date.now() >= item.deadline) {
+        this._reject(item, new Error('IDE assignment expired.'), false);
+        continue;
+      }
       item.status = 'DELIVERED';
       return {
         status: 'WORK',
@@ -265,13 +283,14 @@ class IdeAgentBridge {
     if (item.abortSignal && item.abortHandler) item.abortSignal.removeEventListener('abort', item.abortHandler);
   }
 
-  _reject(item, error) {
+  _reject(item, error, notify = true) {
     if (!this.pending.has(item.workId)) return;
     this._cleanup(item);
     item.status = 'FAILED';
     this.pending.delete(item.workId);
+    this.queue = this.queue.filter(queued => queued !== item);
     item.reject(error);
-    this._wakeWaiters();
+    if (notify) this._wakeWaiters();
   }
 
   close(reason = 'IDE host bridge closed') {
@@ -279,4 +298,26 @@ class IdeAgentBridge {
   }
 }
 
-module.exports = { IdeAgentBridge };
+// One process, one current native-editor batch. A receipt is a worker reply
+// only. The caller must still inspect files, run checks and checkpoint.
+function createEditorBatch(projectDir, options = {}) {
+  const context = require('../editor/workflow').getEditorContext(projectDir);
+  if (context.status !== 'ACTIVE' || context.currentStage !== 4 || context.stale.length || !context.readyBatch.length) {
+    throw new Error('No current editor implementation batch.');
+  }
+  const bridge = new IdeAgentBridge({ host: options.host, timeoutMs: options.timeoutMs,
+    maxInvocations: context.readyBatch.length, maxPending: context.readyBatch.length });
+  bridge.beginRun();
+  const tasks = context.readyBatch.map(task => bridge.request({
+    prompt: JSON.stringify({ goal: context.goal, requirements: task.requirementIds, skills: task.skills,
+      checks: task.checks, files: task.files }),
+    stage: context.stage, task: { id: task.id, targetFiles: task.files }, signal: options.signal
+  }));
+  const completion = Promise.allSettled(tasks).then(results => {
+    bridge.finishRun({ success: results.every(item => item.status === 'fulfilled') });
+    return results.map((result, index) => ({ taskId: context.readyBatch[index].id, result }));
+  });
+  return { bridge, completion };
+}
+
+module.exports = { IdeAgentBridge, createEditorBatch };

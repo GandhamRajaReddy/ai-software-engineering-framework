@@ -51,3 +51,16 @@ Start with the workshop/static case in each client. Expand into existing-app cha
 The project bridges for Codex, Claude Code, Antigravity and GitHub Copilot all refer to the same entry point, lifecycle, skill registry and CLI. Specialist personas are responsibilities the native agent may follow; they are not a claim that independent processes or reviewers were spawned.
 
 The competing IDE-host MCP proposals in PR #7 and PR #8 are superseded by the native-editor direction. Their branches/diffs preserve useful future ideas: bounded transports, synchronous request expiry, lease-scoped submissions, explicit production denial, and honest unmetered usage. Any future adapter must use one reviewed protocol, reject expired/stale submissions before acceptance, validate configuration paths, and pass a real client startup/assignment canary. It must not create a third competing lifecycle or require another model API for ordinary editor use.
+
+### Consolidated in-process handoff
+
+The integration of the two historical IDE branches keeps one optional work queue in
+`engine/runtime/ide-agent-bridge.js`. A trusted host can call
+`createEditorBatch(projectDir, { host, timeoutMs, signal })` for the current stage 4
+batch. Consume `bridge.nextWork()`, reply through `submitWork` or `failWork` with
+the supplied work ID and lease token, and await `completion`. Call `close` on
+disconnect. The queue bounds pending work and rejects expired and duplicate
+replies. Leases are in-memory and do not survive process exit. Use the normal
+editor context to resume. The coordinator must inspect the joined files and
+checkpoint results separately. No MCP server, host configuration writes, new
+controller backend or release authority is enabled by this integration.
