@@ -1,6 +1,6 @@
 # Multi-stage production container build
 # Stage 1: Build & Dependency Resolution
-FROM python:3.12.7-slim-bookworm AS builder
+FROM python:3.15.3-slim-bookworm AS builder
 
 WORKDIR /build
 
@@ -18,7 +18,7 @@ COPY requirements.txt .
 RUN pip install --prefix=/install -r requirements.txt
 
 # Stage 2: Hardened Runtime Container
-FROM python:3.12.7-slim-bookworm AS runtime
+FROM python:3.15.3-slim-bookworm AS runtime
 
 WORKDIR /app
 
