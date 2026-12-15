@@ -101,6 +101,8 @@ test('installed editor CLI preserves instructions and completes a resumable obse
       if (name === 'tasks.json') continue;
       writeArtifact(name, `# Protocol fixture stage ${stage}\nREQ-001: The static page greets the visitor.\n`);
     }
+    if (stage === 2) writeArtifact('architecture.json', { schemaVersion: 1, stack: 'static', profile: 'static-site-v1', capabilities: ['browser'],
+      requiredStack: null, existingStack: null, rationale: 'A greeting needs only static HTML.', operations: 'Serve the page from static hosting.' });
     if (stage === 3) writeArtifact('tasks.json', { schemaVersion: 1, requirements: ['REQ-001'], tasks: [{
       id: 'TASK-001', requirementIds: ['REQ-001'], dependsOn: [], files: ['index.html', 'check.cjs', 'behavior.test.cjs'],
       checks: ['node --test --test-reporter=tap behavior.test.cjs'], skills: ['frontend-design'], status: 'pending'

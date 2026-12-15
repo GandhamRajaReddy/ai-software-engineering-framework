@@ -1,0 +1,78 @@
+"""Disposable integration fixture for the editor observer."""
+import os
+import secrets
+from pathlib import Path
+from wsgiref.simple_server import make_server
+
+import django
+from django.conf import settings
+
+settings.configure(
+    SECRET_KEY=secrets.token_hex(32), ROOT_URLCONF=__name__, ALLOWED_HOSTS=["127.0.0.1"],
+    INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions", "rest_framework"],
+    MIDDLEWARE=["django.contrib.sessions.middleware.SessionMiddleware", "django.contrib.auth.middleware.AuthenticationMiddleware"],
+    DATABASES={"default": dict(ENGINE="django.db.backends.postgresql", NAME="asef_test",
+                               USER="postgres", HOST="127.0.0.1", PORT=os.environ["DB_PORT"],
+                               PASSWORD=os.environ["POSTGRES_PASSWORD"])},
+)
+django.setup()
+
+from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.wsgi import get_wsgi_application
+from django.db import connection
+from django.http import HttpResponse
+from django.test import Client
+from django.urls import path
+from django.views.decorators.csrf import ensure_csrf_cookie
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+
+@ensure_csrf_cookie
+def home(request):
+    return HttpResponse('<!doctype html><html lang="en"><title>Cart</title><main id="app"></main><script src="/app.js"></script></html>')
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def cart(request):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT quantity FROM cart WHERE owner_id=%s", [request.user.pk])
+        count = cursor.fetchone()[0]
+        if request.method == "POST":
+            count += 1
+            if Path(".data/wrong-owner").exists():
+                cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id<>%s", [request.user.pk])
+            elif not Path(".data/fake").exists():
+                cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id=%s RETURNING quantity",
+                               [request.user.pk])
+                count = cursor.fetchone()[0]
+    return Response({"quantity": count})
+
+
+urlpatterns = [path("", home), path("api/cart/", cart),
+               path("app.js", lambda request: HttpResponse(Path("dist/app.js").read_bytes(), content_type="text/javascript"))]
+
+call_command("migrate", verbosity=0)
+user = User.objects.create_user("buyer")
+client = Client()
+client.force_login(user)
+other = User.objects.create_user("other_buyer")
+other_client = Client()
+other_client.force_login(other)
+reader = secrets.token_hex(24)
+with connection.cursor() as cursor:
+    cursor.execute("CREATE TABLE cart (owner_id integer PRIMARY KEY, quantity integer NOT NULL)")
+    cursor.execute("INSERT INTO cart VALUES (%s, 0)", [user.pk])
+    cursor.execute("INSERT INTO cart VALUES (%s, 91)", [other.pk])
+    cursor.execute("CREATE ROLE asef_reader LOGIN PASSWORD '" + reader + "'")
+    cursor.execute("GRANT SELECT ON cart TO asef_reader")
+
+with make_server("127.0.0.1", 0, get_wsgi_application()) as server:
+    with open(".env.asef-test", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as config:
+        config.write(f"HTTP_PORT={server.server_port}\nDB_PORT={os.environ['DB_PORT']}\n"
+                     f"OTHER_OWNER_ID={other.pk}\nOTHER_SESSION_ID={other_client.cookies['sessionid'].value}\n"
+                     f"OWNER_ID={user.pk}\nSESSION_ID={client.cookies['sessionid'].value}\nDB_PASSWORD={reader}\n")
+    server.serve_forever()

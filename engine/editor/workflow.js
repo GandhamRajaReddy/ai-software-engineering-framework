@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const architecture = require('./architecture');
 const installer = require('./installer');
 const observations = require('./observations');
 const deployment = require('./deployment-observation');
@@ -13,7 +14,7 @@ const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const CHECK_KINDS = ['build', 'test', 'browser', 'accessibility', 'security'];
 const ARTIFACTS = [
   ['00_problem_statement.md'], ['01_requirements_spec.md'],
-  ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md'],
+  ['02_tech_decision_record.md', '02_architecture_spec.md', '02_design_brief.md', 'architecture.json'],
   ['03_implementation_plan.md', 'tasks.json'], ['04_patch_contract.md'],
   ['05_verification_report.md', 'verification.json'], ['06_deployment_plan.md'], ['07_delivery_report.md']
 ];
@@ -203,16 +204,22 @@ function readPlan(p, { initial = false, checkRequirements = true } = {}) {
   if (initial) resolveSkills(p, [...new Set(plan.tasks.flatMap(task => task.skills))]);
   return plan;
 }
-function staticPolicy(p, state) {
+function loadContract(root, filename) {
+  const loaded = require('./reviewer-contract').readReviewerFile(root, filename);
+  if (loaded.contract?.profile === staticAcceptance.PROFILE) return staticAcceptance.validateStaticContract(loaded);
+  architecture.validateDynamicContract(loaded.contract);
+  return loaded;
+}
+function reviewerPolicy(p, state) {
   const policy = state.acceptancePolicy;
   if (!policy) return null;
-  const { contract, sha256: digest } = staticAcceptance.loadStaticContract(p.projectDir, policy.path);
-  if (digest !== policy.sha256) fail('The predeclared reviewer contract changed. Restore the reviewed file.');
+  const { contract, sha256: digest } = loadContract(p.projectDir, policy.path);
+  if (digest !== policy.sha256 || contract.profile !== policy.profile) fail('The predeclared reviewer contract changed. Restore the reviewed file.');
   return contract;
 }
 function staleInputs(p, state) {
   const stale = [];
-  try { staticPolicy(p, state); } catch (error) { stale.push({ stage: 0, reason: error.message }); }
+  try { reviewerPolicy(p, state); } catch (error) { stale.push({ stage: 0, reason: error.message }); }
   for (const stage of state.stages) if (stage.status === 'COMPLETED') {
     for (const [name, digest] of Object.entries(stage.artifacts)) {
       try { if (artifact(p, name).sha256 !== digest) stale.push({ stage: stage.index, reason: `Changed artifact: ${name}` }); }
@@ -246,6 +253,7 @@ function staleInputs(p, state) {
   return stale.sort((a, b) => a.stage - b.stage);
 }
 function deploymentInputs(p, state) {
+  if (architectureDecision(p, state).stack !== 'static') fail('Static deployment observation cannot qualify dynamic services.');
   const records = observations.readEditorObservations(p.projectDir);
   const build = records.filter(item => item.kind === 'build' && state.stages[5].observationIds.includes(item.id))
     .sort((a, b) => b.sequence - a.sequence)[0];
@@ -327,7 +335,7 @@ function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3
       const prior = readState(p);
       if (prior.goal !== problemStatement || prior.limits.maxReworkCycles !== maxReworkCycles) fail('An existing workflow retains its original goal and limits. Use context to resume it.');
       if (acceptanceContractFile !== undefined) {
-        const candidate = staticAcceptance.loadStaticContract(p.projectDir, acceptanceContractFile);
+        const candidate = loadContract(p.projectDir, acceptanceContractFile);
         if (candidate.path !== prior.acceptancePolicy?.path || candidate.sha256 !== prior.acceptancePolicy.sha256) {
           fail('An existing workflow retains its original reviewer contract and profile.');
         }
@@ -336,8 +344,8 @@ function startEditorWorkflow(projectDir, { problemStatement, maxReworkCycles = 3
     }
     let acceptancePolicy;
     if (acceptanceContractFile !== undefined) {
-      const { path, sha256, contract } = staticAcceptance.loadStaticContract(p.projectDir, acceptanceContractFile);
-      staticAcceptance.preflightStaticRunner(contract.runnerImage);
+      const { path, sha256, contract } = loadContract(p.projectDir, acceptanceContractFile);
+      if (contract.profile === staticAcceptance.PROFILE) staticAcceptance.preflightStaticRunner(contract.runnerImage);
       acceptancePolicy = { path, sha256, profile: contract.profile, buildDirectory: contract.buildDirectory,
         requirementIds: contract.requirementIds, runnerImage: contract.runnerImage };
     }
@@ -366,8 +374,17 @@ function currentObservations(p, ids, { kind = null, records = null, sourceHash =
     return record;
   });
 }
+function architectureDecision(p, state) {
+  const input = readJson(artifact(p, 'architecture.json').path);
+  const scope = state.goal + '\n' + fs.readFileSync(artifact(p, '01_requirements_spec.md').path, 'utf8');
+  const contract = reviewerPolicy(p, state);
+  if (contract && contract.profile !== staticAcceptance.PROFILE) architecture.enforceReview(input, contract);
+  return { ...architecture.admit(input, scope, requirementIds(p), contract?.profile === staticAcceptance.PROFILE),
+    contractDigest: artifact(p, 'architecture.json').sha256, journeys: input.journeys, browserOnly: input.browserOnly };
+}
 function verifyCoverage(p, state) {
-  const profile = staticPolicy(p, state);
+  const contract = reviewerPolicy(p, state);
+  const profile = contract?.profile === staticAcceptance.PROFILE ? contract : null;
   function requireMatchingRunner(record) {
     if (profile && record.kind === 'test' && (record.authority !== observations.ISOLATED_OBSERVATION ||
         record.runnerImage !== profile.runnerImage)) fail('The reviewed static profile requires tests observed with the pinned isolated runner.');
@@ -433,6 +450,9 @@ function verifyCoverage(p, state) {
       fail('Acceptance checks must begin after the latest build has completed; rerun checks after a rebuild or overlapping execution.');
     }
   }
+  const decision = architectureDecision(p, state);
+  const build = decision.stack === 'static' ? null : readJson(contained(p.projectDir, latestBuild.report.path, { required: true }));
+  architecture.verifyArchitecture(decision, verification, records, build);
   let acceptance;
   if (profile) {
     sameIds(expected, profile.requirementIds, 'Reviewed static contract');
@@ -466,9 +486,10 @@ function checkpointEditorWorkflow(projectDir, record) {
     const artifacts = Object.fromEntries(ARTIFACTS[record.stage].map(name => [name, artifact(p, name).sha256]));
     if (record.stage === 1) {
       const ids = requirementIds(p);
-      const profile = staticPolicy(p, state);
+      const profile = reviewerPolicy(p, state);
       if (profile) sameIds(ids, profile.requirementIds, 'Approved requirements');
     }
+    if (record.stage === 2) stage.architecture = architectureDecision(p, state);
     if (record.stage === 3) readPlan(p, { initial: true });
     let complete = true;
     if (record.stage === 4) {
@@ -552,9 +573,9 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
   return new FileLock(p.lockFile).withLock(() => {
     const state = readState(p); const status = statusOf(p, state); const stage = EDITOR_STAGES[state.currentStage];
     const plan = state.stages[3].status === 'COMPLETED' && !status.stale.some(item => item.stage <= 3) ? readPlan(p) : null;
-    const nextTask = state.currentStage === 4 && plan && !status.stale.length
-      ? plan.tasks.find(task => task.status === 'pending' && task.dependsOn.every(id => plan.tasks.find(item => item.id === id).status === 'completed')) || null : null;
-    const bundle = resolveSkills(p, [...new Set([...stage.skills, ...(nextTask?.skills || []), ...additionalSkills])]);
+    const readyBatch = state.currentStage === 4 && plan && !status.stale.length ? architecture.eligibleBatch(plan.tasks) : [];
+    const nextTask = readyBatch[0] || null;
+    const bundle = resolveSkills(p, [...new Set([...stage.skills, ...architecture.skillsFor(state.stages[2].architecture, state.currentStage), ...(nextTask?.skills || []), ...additionalSkills])]);
     const guidanceFile = relative => { const filename = contained(p.frameworkRoot, relative, { required: true }); return { path: filename, sha256: sha256(fs.readFileSync(filename)) }; };
     const guidance = { mode: 'native-editor', lifecycle: guidanceFile('lifecycle/EDITOR_WORKFLOW.md'),
       precedence: 'User and native project/editor instructions remain authoritative. Within ASEF guidance, this editor lifecycle and returned stage contract override standalone execution, artifact-location and completion instructions in personas, skills, templates and optional references.',
@@ -583,7 +604,7 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
       } } : {}),
       blockers: state.blockers, stale: status.stale, deploymentObservationStatus: status.deploymentObservationStatus, productionReady: false,
       artifacts: stage.artifacts.map(name => ({ name, path: contained(p.artifactDir, name), exists: fs.existsSync(path.join(p.artifactDir, name)) })),
-      guidance, nextTask,
+      guidance, nextTask, readyBatch, architecture: state.stages[2].architecture,
       handoff: { goal: state.goal, stage: stage.index, status: status.status, nextAction, blockers: state.blockers,
         authority: 'editor-progress', productionReady: false,
         evidenceBoundary: 'Native editor work and host observations are ordinary development evidence; they do not grant isolated execution, provider budget accounting, independent review or production release authority.' } };

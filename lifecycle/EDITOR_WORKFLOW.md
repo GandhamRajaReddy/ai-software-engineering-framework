@@ -79,7 +79,7 @@ Write these artifacts under `.asef/editor/artifacts/`:
 | --- | --- | --- |
 | 0 | `00_problem_statement.md` | Original objective, existing-project inventory, scope, constraints, assumptions, and open questions. |
 | 1 | `01_requirements_spec.md` | Stable `REQ-*` IDs, acceptance cases, user journeys, errors, and non-functional expectations. |
-| 2 | `02_tech_decision_record.md`, `02_architecture_spec.md`, `02_design_brief.md` | Justified stack, component/data boundaries, content and visual direction, responsive states, accessibility, and deployment assumptions. |
+| 2 | `02_tech_decision_record.md`, `02_architecture_spec.md`, `02_design_brief.md`, `architecture.json` | Justified stack, component/data boundaries, content and visual direction, responsive states, accessibility, and deployment assumptions. |
 | 3 | `03_implementation_plan.md`, `tasks.json` | Dependency-ordered tasks with requirement mappings, files, checks, and actual skill IDs. |
 | 4 | `04_patch_contract.md` | Implemented tasks, concrete changes, checks, and remaining issues. Application source lives in normal product paths. |
 | 5 | `05_verification_report.md`, `verification.json` | Fresh recorded checks and explicit requirement mappings; failed and missing checks remain visible. |
@@ -88,7 +88,93 @@ Write these artifacts under `.asef/editor/artifacts/`:
 
 The requirement and design documents should drive implementation. For a website, specify important routes, empty/loading/error states, content, breakpoints, keyboard behavior, validation, authentication boundaries where relevant, and the expected server/client behavior.
 
+### Architecture admission and dynamic verification
+
+Write `architecture.json` alongside the three stage 2 Markdown files. Record the user's exact constraints in the requirements first. Set `requiredStack` from a hard requirement, `existingStack` from the inspected manifests, and use JSON null for absent constraints. Pause on conflicts. Document preferences, rejected options, sources, migration approval and operational cost in the decision record. The CLI checks declared constraints and a limited set of dynamic keywords. Human review still matters for omissions and ambiguous language.
+
+For a read-only public page, use a decision such as
+
+```json
+{
+  "schemaVersion": 1, "profile": "static-site-v1", "stack": "static",
+  "existingStack": null, "requiredStack": null, "capabilities": ["browser"],
+  "rationale": "Public read-only pages need no server mutations.",
+  "operations": "Serve the generated files from the existing static host."
+}
+```
+
+A reviewer contract remains a separate option at workflow start. A static declaration alone supplies no reviewer evidence.
+
+For a dynamic project, compare at least two of `mern`, `modern-ts-fullstack`, `django-drf`, `fastapi-postgres`, `springboot-enterprise` and `go-microservice`. The stage 2 checkpoint records the evaluator's heuristic ranking. Supply explicit constraints and explain assumptions. A higher score does not authorize changing a required stack. Use `development-only` for a supported candidate without a matching verification profile. This permits implementation and exploratory checks but blocks stage 5. Never omit a capability to fit a profile.
+
+The first local dynamic profile covers a single authenticated quantity increment per journey. Example decision
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "python-react-postgres-single-host-v1",
+  "stack": "django-drf",
+  "existingStack": null,
+  "requiredStack": "django-drf",
+  "alternative": "fastapi-postgres",
+  "rationale": "Django sessions and relational transactions fit this authenticated cart.",
+  "tradeoff": "FastAPI fits Python inference too, but would require separate session integration.",
+  "operations": "One Django service serves the React build and owns PostgreSQL migrations.",
+  "constraints": {
+    "needsAcid": true, "needsSeo": false, "needsStrictTypes": false,
+    "expectedRps": 50, "hasComplexRelations": true, "aiIntegration": false, "teamSkills": ["python"]
+  },
+  "capabilities": ["browser", "api", "authentication", "postgres"],
+  "journeys": [
+    { "id": "REQ-001", "page": "/", "api": "/api/cart/", "table": "cart",
+      "owner": "owner_id", "quantity": "quantity", "button": "add", "display": "count" }
+  ]
+}
+```
+
+Classify each remaining purely visual requirement in a `browserOnly` array and map it to a selected Playwright browser case. For each persistent requirement, declare a unique journey. The observer expects a same-origin page and GET/POST API, numeric JSON `quantity`, a button and output identified by `data-testid`, and at most one integer quantity row per owner in a public PostgreSQL table. Additional business rules need their own tests. Use development-only for incompatible contracts, multi-item carts, workers, payments or other unsupported operations.
+
+For external review, the reviewer saves a separate JSON file outside the product tree before starting. The following contract binds the example above
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "python-react-postgres-single-host-v1",
+  "requirementIds": ["REQ-001"],
+  "journeys": [
+    { "id": "REQ-001", "page": "/", "api": "/api/cart/", "table": "cart",
+      "owner": "owner_id", "quantity": "quantity", "button": "add", "display": "count" }
+  ]
+}
+```
+
+Supply it on the first invocation
+
+```bash
+node .asef/framework/bin/asef.js editor start --problem-file problem.md --acceptance-contract /absolute/path/to/reviewed.json
+```
+
+Declare every requirement ID and include the same optional `browserOnly` list as in the decision. The CLI pins the contract path and digest. Stage 1 checks the exact ID set. Stage 2 and verification compare the profile, ordered journey declarations and browser-only assignments. Reopening a stage retains the original review contract. A changed external file invalidates the run. Use a separate reviewed run for an intentional change. Reviewers should protect their contract with separate filesystem permissions. The path and digest check cannot authenticate the author or prevent a workspace writer from forging local history. Without a reviewer, record self-review explicitly.
+
+Run migrations and serve the tested build and API on loopback using disposable fixtures. Use two different test owners with separate authenticated Django sessions. Seed the second quantity to a value distinct from the first and its expected increment. Give the separate PostgreSQL role `asef_reader` SELECT only on the fixture table in `asef_test`. Write a private, unlinked `.env.asef-test` (POSIX mode 0600) using a local fixture provisioner. Use one unquoted KEY=value per line for `HTTP_PORT`, `DB_PORT`, `OWNER_ID`, `SESSION_ID`, `OTHER_OWNER_ID`, `OTHER_SESSION_ID` and the reader's `DB_PASSWORD`. Never supply production data. The check changes the test owner's quantity. Reset fixtures between independent trials.
+
+At stage 5, activate a trusted Python environment with pytest, pytest-json-report, Bandit, psycopg and Playwright Chromium. After the build, run the usual Playwright, axe and npm audit checks plus these checks, adapting the test and backend paths
+
+```bash
+mkdir -p test-results
+node .asef/framework/bin/asef.js editor check --host-observation --kind test --report-format pytest-json --report test-results/pytest.json -- python -m pytest --json-report --json-report-file=test-results/pytest.json tests
+node .asef/framework/bin/asef.js editor check --host-observation --kind security --report-format bandit-json -- python -m bandit -q -f json -r backend
+node .asef/framework/bin/asef.js editor check --host-observation --kind browser --report-format postgres-journey-json -- python -I .asef/framework/engine/editor/postgres_journey.py
+```
+
+Select all seven reports in the five check categories. Each persistent requirement needs passing pytest, Playwright browser and `postgres:REQ-...` references in its case list. The observer compares the other account’s authenticated GET and committed quantity before and after the mutation. It checks anonymous rejection, browser POST, a committed database delta, then a fresh browser context using the same authenticated session with a GET and rendered value. Both pages must load external scripts. Each observed successful script response must match a JavaScript digest from the latest build manifest. This supplies local host observations. The host, interpreter, application and operator remain trusted. This does not establish independent deployment identity, exhaustive tenant isolation, concurrency safety, recovery, HTTPS staging or production authorization.
+
+Request configuration by key and local destination only. Never request password values in chat. Use a secret manager for hosted services. Initialization appends Git and Docker exclusions. The editor checks the Git index for tracked environment files and selected staged credential patterns. Check nested ignore overrides, Dockerfile-specific contexts, templates, history, logs, screenshots and image contents separately. Rotate exposed values. Host checks can read local files.
+
 ### Task plan
+
+Use `readyBatch` from full context for up to four eligible tasks. Each worker reads the task's own skills via `editor context --skills`. The bounded packet carries IDs and the serial `nextTask`. Use a single coordinator to assign each task once and checkpoint after joining workers. Serialize migrations. The scheduler checks declared paths, it cannot lock an editor's filesystem. Keep shared contracts fixed and run integrated checks on the joined tree. Use serial execution when the editor cannot isolate work.
+
 
 A minimal `tasks.json` shape is:
 
@@ -155,7 +241,7 @@ Use only observation IDs returned by actual checks. A partial task checkpoint re
 
 ## 5. Execute and record checks
 
-The agent inspects the product manifest and creates meaningful tests appropriate to the product before final verification. The recorded website gate now requires supported machine-readable tool reports, as well as command success and source freshness. The initial adapters qualify the Node/JavaScript website toolchain below; other stacks need adapters for their real report formats. Do not substitute a fabricated JSON file or a no-op command for an unsupported tool.
+The agent inspects the product manifest and creates meaningful tests appropriate to the product before final verification. The recorded website gate now requires supported machine-readable tool reports, as well as command success and source freshness. The base website adapters below combine with the dynamic checks described above. Do not substitute a fabricated JSON file or a no-op command for an unsupported tool.
 
 | Kind | Report adapter | What ASEF validates |
 | --- | --- | --- |

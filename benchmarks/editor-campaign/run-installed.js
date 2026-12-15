@@ -183,6 +183,8 @@ async function main() {
   writeArtifact('01_requirements_spec.md', goal); await checkpoint(1);
   writeArtifact('02_tech_decision_record.md', '# Stack\nStatic HTML/CSS/JavaScript and built-in Node HTTP meet the no-database, no-external-integration problem. Dev-only Playwright and axe provide real browser/accessibility tests.\n');
   writeArtifact('02_architecture_spec.md', '# Architecture\nA pure event-filter module feeds semantic UI controls. Build copies only public assets to dist. A minimal server exposes only an explicit URL-to-file allowlist plus health. Tests cover source behavior and the built HTTP/browser product.\n');
+  writeArtifact('architecture.json', { schemaVersion: 1, stack: 'static', profile: 'static-site-v1', capabilities: ['browser'],
+      requiredStack: null, existingStack: null, rationale: 'All content is public and read only.', operations: 'Serve immutable files without a database.' });
   writeArtifact('02_design_brief.md', goal.slice(goal.indexOf('## Design brief'))); await checkpoint(2);
   // The copy happens only after the task/file plan is declared.
   const enumerate = (directory, relative = '') => fs.readdirSync(directory, { withFileTypes: true }).flatMap(item => {

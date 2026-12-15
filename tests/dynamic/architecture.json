@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "profile": "python-react-postgres-single-host-v1",
+  "stack": "django-drf",
+  "existingStack": null,
+  "requiredStack": "django-drf",
+  "alternative": "fastapi-postgres",
+  "rationale": "Django sessions and relational transactions fit this authenticated cart.",
+  "tradeoff": "FastAPI fits Python inference too, but would require separate session integration.",
+  "operations": "One Django service serves the React build and owns PostgreSQL migrations.",
+  "constraints": {
+    "needsAcid": true, "needsSeo": false, "needsStrictTypes": false,
+    "expectedRps": 50, "hasComplexRelations": true, "aiIntegration": false, "teamSkills": ["python"]
+  },
+  "capabilities": ["browser", "api", "authentication", "postgres"],
+  "journeys": [
+    { "id": "REQ-001", "page": "/", "api": "/api/cart/", "table": "cart",
+      "owner": "owner_id", "quantity": "quantity", "button": "add", "display": "count" }
+  ]
+}

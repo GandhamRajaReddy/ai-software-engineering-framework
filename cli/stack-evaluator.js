@@ -294,7 +294,7 @@ function evaluateStack(requirements, userProposedStackKey = 'mern') {
     score += stack.suitability.devVelocity * 1.5;
 
     // 6. AI/ML Integration bonus (10%)
-    if (req.aiIntegration && key === 'fastapi-postgres') {
+    if (req.aiIntegration && ['fastapi-postgres', 'django-drf'].includes(key)) {
       score += 10;
       notes.push('Advantage: Native Python AI ecosystem (NumPy, PyTorch, LangChain, Transformers).');
     }
@@ -333,7 +333,7 @@ function generateMarkdownReport(req, userKey, userEval, bestKey, bestEval, ranke
   const isMatch = userKey === bestKey;
   let md = `# Architecture & Technology Selection Record\n\n`;
   md += `> **Evaluation Date:** ${new Date().toISOString().split('T')[0]}\n`;
-  md += `> **Status:** ${isMatch ? 'APPROVED (User Stack Aligns with NFRs)' : 'OVERRIDDEN / OPTIMIZED (Alternative Stack Recommended)'}\n\n`;
+  md += `> **Status:** ${isMatch ? 'APPROVED BY HEURISTIC ONLY' : 'REVIEW (Alternative Stack Recommended)'}\n\n`;
 
   md += `## 1. Requirements Profile Evaluated\n\n`;
   md += `| Constraint / Metric | Specified Value | Architectural Significance |\n`;
@@ -367,15 +367,15 @@ function generateMarkdownReport(req, userKey, userEval, bestKey, bestEval, ranke
 
   md += `\n## 4. Final Architectural Recommendation\n\n`;
   if (isMatch) {
-    md += `✅ **The user-proposed stack (${userEval.stack.name}) is fully validated.** It achieves the highest suitability score for the stated functional and non-functional requirements.\n`;
+    md += `✅ **The proposed stack (${userEval.stack.name}) ranks first in this heuristic.** It achieves the highest suitability score for the stated functional and non-functional requirements.\n`;
   } else {
     md += `🎯 **Recommended Stack: ${bestEval.stack.name}** (Score: ${bestEval.score} vs Proposed: ${userEval.score})\n\n`;
-    md += `### Why this change is necessary for production readiness:\n`;
+    md += `### Factors to review before considering a change\n`;
     for (const strength of bestEval.stack.strengths) {
       md += `* **${strength}**\n`;
     }
-    md += `\n### Explicit Migration Strategy from Proposed Stack:\n`;
-    md += `If the user explicitly requested \`${userEval.stack.name}\`, we retain common layers (e.g. React ecosystem and TypeScript) while upgrading the database layer to PostgreSQL and utilizing Server-Side Rendering to satisfy the non-functional performance and data integrity constraints.\n`;
+    md += `\n### User constraints\n`;
+    md += `Retain hard requirements and existing stacks. Resolve conflicts with the user before changing them.\n`;
   }
 
   return md;

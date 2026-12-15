@@ -1,3 +1,4 @@
+const { checkProjectSecrets } = require('./secret-policy');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -13,6 +14,7 @@ const REQUIRED_FILES = ['package.json', 'AI_ENTRYPOINT.md', 'SYSTEM_PROMPT.md', 
   'cli/index.js', 'cli/stages-config.js', 'engine/editor/installer.js', 'engine/registries/skill-registry.js',
   'engine/editor/cli.js', 'engine/editor/workflow.js', 'engine/editor/observations.js',
   'engine/editor/reports.js', 'engine/editor/context-packet.js',
+  'engine/editor/architecture.js', 'engine/editor/reviewer-contract.js', 'engine/editor/secret-policy.js', 'engine/editor/postgres_journey.py',
   'lifecycle/EDITOR_WORKFLOW.md', 'lifecycle/00_PROBLEM_INGESTION.md', 'skills/frontend-design/SKILL.md'];
 const OMIT_DIRS = new Set(['.git', '.asef', 'node_modules', '.venv', '__pycache__', '.cache', '.pytest_cache']);
 const CONTROLLER_AUTHORITY = ['pipeline-state.json', 'events.jsonl', 'execution-budget.jsonl', 'execution-budget.key',
@@ -150,6 +152,7 @@ function verifyEditorInstallation(targetDir) {
   const projectDir = path.resolve(targetDir);
   assertSafePath(projectDir, { missing: false, directory: true });
   assertNoControllerAuthority(projectDir);
+  checkProjectSecrets(projectDir);
   const manifestPath = path.join(projectDir, MANIFEST_PATH);
   const stat = assertSafePath(manifestPath, { missing: false, directory: false });
   if (stat.size > 2 * 1024 * 1024) throw new Error('Editor installation manifest is too large.');
@@ -227,7 +230,7 @@ function preflightTarget(projectDir) {
     if (residue) throw new Error(`Interrupted editor installation retained at ${path.join(controlDir, residue)}; inspect it before retrying.`);
   }
   const prior = new Map();
-  for (const filename of BRIDGE_FILES) {
+  for (const filename of [...BRIDGE_FILES, '.gitignore', '.dockerignore']) {
     const full = path.join(projectDir, filename);
     const stat = assertSafePath(full, { directory: false });
     if (stat?.size > 1024 * 1024) throw new Error(`Project instruction file is too large: ${full}`);
@@ -249,6 +252,7 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
   }
   assertSafePath(projectDir, { directory: true });
   assertNoControllerAuthority(projectDir);
+  checkProjectSecrets(projectDir);
   assertSafePath(path.join(projectDir, MANIFEST_PATH), { directory: false });
   if (fs.existsSync(path.join(projectDir, MANIFEST_PATH))) {
     const installed = verifyEditorInstallation(projectDir);
@@ -288,6 +292,14 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       }
       const stagedBridges = new Map([['AI_ENTRYPOINT.md', { bytes: Buffer.from(ENTRYPOINT), mode: 0o644 }]]);
       for (const [filename, { bytes, mode }] of prior) {
+        if (filename === '.gitignore' || filename === '.dockerignore') {
+          const rules = filename === '.gitignore'
+            ? '.env\n.env.*\n!.env.example\n!.env.sample\n.asef/'
+            : '.env\n.env.*\n**/.env\n**/.env.*\n.asef/\n.git/';
+          stagedBridges.set(filename, { bytes: Buffer.concat([bytes || Buffer.alloc(0),
+            Buffer.from('\n# ASEF local configuration and evidence\n' + rules + '\n')]), mode });
+          continue;
+        }
         stagedBridges.set(filename, { bytes: Buffer.concat([bytes || Buffer.alloc(0), Buffer.from(`${bytes?.length ? '\n\n' : ''}${bridge(filename)}`)]), mode });
       }
       for (const [filename, { bytes, mode }] of stagedBridges) {

@@ -32,10 +32,26 @@ The agent can perform initialization itself when you attach the checkout's entry
 
 [Complete editor workflow and command reference](lifecycle/EDITOR_WORKFLOW.md)
 
+### Dynamic applications
+
+The [architecture gate and local dynamic profile](lifecycle/EDITOR_WORKFLOW.md#architecture-admission-and-dynamic-verification) require a stack decision before implementation. A disposable React, Django REST Framework and PostgreSQL cart replay exercises one authenticated increment, rejects both a simulated write and a write credited to another buyer, and checks persistence after reload. A predeclared external contract pins the fixture requirements. Other stack candidates can be developed with explicit verification limits. Dynamic deployment qualification remains open.
+
+To reproduce the local trial on Linux with Docker, Node 22+ and Python 3.12, activate a clean virtual environment outside the checkout and run
+
+```bash
+python -m pip install -r tests/dynamic/requirements.txt
+python -m playwright install chromium
+npx --yes playwright@1.62.1 install chromium
+npm run test:dynamic
+```
+
+The trial installs fixture packages in a temporary directory, starts a disposable PostgreSQL 16 container on loopback and removes the runtime on exit. It uses system Chromium when available. No real database credentials are needed. The trial runs API tests, Bandit and npm audit concurrently. It retains attempt identities, outcomes and observed check overlap under `editor-qualification-results/cart-*.json`. This replay does not exercise concurrent native editor agents.
+
 ## What gets installed
 
 | Product path | Purpose |
 | --- | --- |
+| `.gitignore`, `.dockerignore` | Preserve previous rules and append exclusions for local configuration and ASEF state. |
 | `AI_ENTRYPOINT.md` | Project entry point pointing to the pinned ASEF snapshot. |
 | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md` | Small project instruction bridges. Existing instructions are preserved; conflicts are reported. |
 | `.asef/framework/` | Pinned framework tools, lifecycle, contracts, skills, and resources. |

@@ -12,7 +12,7 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
   asef editor observe-deployment --dir <projectDir> --contract <absolute-reviewer-contract.json>
   asef editor check --dir <projectDir> --kind build|test|browser|accessibility|security
     --host-observation|--isolated [--timeout-ms 120000]
-    [--report-format node-test-tap|playwright-json|axe-json|npm-audit-json|build-files]
+    [--report-format node-test-tap|pytest-json|bandit-json|postgres-journey-json|playwright-json|axe-json|npm-audit-json|build-files]
     [--report stdout|<relative-report-file-or-build-directory>] -- <executable> <arguments...>
   asef editor checkpoint --dir <projectDir> --record <json-file>
   asef editor reopen --dir <projectDir> --stage <0-7> --reason "..."

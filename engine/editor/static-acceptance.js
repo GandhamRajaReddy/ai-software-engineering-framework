@@ -1,3 +1,4 @@
+const { readReviewerFile } = require('./reviewer-contract');
 // Reviewer-owned checks over public build contents. Generated code is never
 // evaluated by these assertions, and the result carries no promotion authority.
 const fs = require('node:fs');
@@ -22,19 +23,12 @@ function exact(value, keys) {
 }
 
 function loadStaticContract(projectDir, filename) {
-  if (typeof filename !== 'string' || !path.isAbsolute(filename)) fail('Use an absolute path to the reviewer contract.');
-  const canonical = fs.realpathSync(filename);
-  const relative = path.relative(fs.realpathSync(projectDir), canonical);
-  if (!relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
-    fail('The reviewer contract must remain outside the product workspace.');
-  }
-  const stat = fs.lstatSync(filename);
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) fail('The reviewer contract must be a bounded, unlinked file.');
-  const bytes = fs.readFileSync(canonical);
-  if (bytes.length > 128 * 1024) fail('The reviewer contract exceeds its size limit.');
-  let contract;
-  try { contract = JSON.parse(bytes.toString('utf8')); } catch { fail('Malformed JSON reviewer contract.'); }
+  const loaded = readReviewerFile(projectDir, filename);
+  return validateStaticContract(loaded);
+}
 
+function validateStaticContract(loaded) {
+  const { contract } = loaded;
   if (!exact(contract, ['schemaVersion', 'profile', 'buildDirectory', 'runnerImage', 'requirementIds', 'cases']) ||
       contract.schemaVersion !== 1 || contract.profile !== PROFILE || !BUILD_DIRECTORIES.includes(contract.buildDirectory)) {
     fail(`Only ${PROFILE} with a dist, build, or out directory is supported.`);
@@ -66,7 +60,7 @@ function loadStaticContract(projectDir, filename) {
   if (!hasNegative || requirementIds.some(id => !positive.has(id))) {
     fail('Each requirement needs a positive content assertion, and the contract needs at least one negative assertion.');
   }
-  return { contract, path: canonical, sha256: sha256(bytes) };
+  return loaded;
 }
 
 function preflightStaticRunner(image) {
@@ -116,4 +110,4 @@ function evaluateStaticAcceptance(projectDir, policy, build, manifest) {
     contractDigest, buildId: build.id, buildDigest: build.report.sha256, sourceHash: build.sourceHash, results };
 }
 
-module.exports = { PROFILE, loadStaticContract, preflightStaticRunner, evaluateStaticAcceptance };
+module.exports = { PROFILE, validateStaticContract, loadStaticContract, preflightStaticRunner, evaluateStaticAcceptance };

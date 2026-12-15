@@ -34,6 +34,7 @@ function fixture(t, { reviewed = false } = {}) {
         { id: 'AC-PRIVATE', requirementId: 'REQ-002', file: 'private.txt', assertion: 'absent' }
       ]
     };
+    if (reviewed === 'dynamic') contract = structuredClone(require('./dynamic/reviewer.json'));
     fs.writeFileSync(contractFile, JSON.stringify(contract));
     t.mock.method(require('../engine/editor/static-acceptance'), 'preflightStaticRunner', () => {});
   }
@@ -53,6 +54,8 @@ function fixture(t, { reviewed = false } = {}) {
   const artifacts = stage => {
     for (const name of api.EDITOR_STAGES[stage].artifacts) write(name, `# Stage ${stage}\nConcrete project information for ${name}.\n`);
     if (stage === 1) write('01_requirements_spec.md', '# Requirements\nREQ-001: Show the greeting.\nREQ-002: Keyboard menu works.\n');
+    if (stage === 2) write('architecture.json', { schemaVersion: 1, stack: 'static', profile: 'static-site-v1', capabilities: ['browser'],
+      requiredStack: null, existingStack: null, rationale: 'All content is public and read only.', operations: 'Serve immutable files without a database.' });
     if (stage === 3) write('tasks.json', plan);
   };
   const advance = until => {
@@ -377,4 +380,34 @@ test('static profile rejects unsupported runtime and missing independent coverag
   const inside = path.join(f.projectDir, '.asef/editor/reviewer.json');
   fs.writeFileSync(inside, JSON.stringify(original));
   assert.throws(() => loadStaticContract(f.projectDir, inside), /outside the product workspace/);
+});
+
+test('reviewed dynamic workflow pins the requirement set and journey across rework', t => {
+  const f = fixture(t, { reviewed: 'dynamic' });
+  const architecture = require('./dynamic/architecture.json');
+  f.advance(1);
+  f.artifacts(1);
+  assert.throws(() => f.checkpoint(1), /exactly cover/);
+  f.write('01_requirements_spec.md', 'REQ-001: Persist the authenticated cart.');
+  f.checkpoint(1);
+  f.artifacts(2);
+  for (const patch of [
+    { profile: 'development-only' },
+    { journeys: [], browserOnly: ['REQ-001'] },
+    { journeys: [{ ...architecture.journeys[0], api: '/api/fake/' }] }
+  ]) {
+    f.write('architecture.json', { ...architecture, ...patch });
+    assert.throws(() => f.checkpoint(2), /predeclared reviewer journeys/);
+  }
+  f.write('architecture.json', architecture);
+  f.checkpoint(2);
+  f.api.reopenEditorWorkflow(f.projectDir, { stage: 2, reason: 'Change the architecture' });
+  f.write('architecture.json', { ...architecture, journeys: [] });
+  assert.throws(() => f.checkpoint(2), /predeclared reviewer journeys/);
+  f.contract.journeys[0].table = 'alternate';
+  fs.writeFileSync(f.contractFile, JSON.stringify(f.contract));
+  const status = f.api.getEditorStatus(f.projectDir);
+  assert.equal(status.status, 'REWORK_REQUIRED');
+  assert.equal(status.stale[0].stage, 0);
+  assert.match(status.stale[0].reason, /predeclared reviewer contract changed/);
 });
