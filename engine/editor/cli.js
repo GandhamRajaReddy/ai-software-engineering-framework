@@ -5,6 +5,7 @@ const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
 
   asef init <projectDir> --editor
   asef editor capabilities
+  asef editor audit-history --dir <repository>
   asef editor start --dir <projectDir> --problem "..."
     [--problem-file <text-file> instead of --problem] [--max-rework-cycles 3]
     [--acceptance-contract <absolute-reviewer-contract.json>]
@@ -53,6 +54,7 @@ async function handleEditor(args = []) {
   const command = args[0];
   const schemas = {
     capabilities: [],
+    'audit-history': ['--dir'],
     start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles', '--acceptance-contract'],
     context: ['--dir', '--skills', '--budget-bytes'], status: ['--dir'],
     checkpoint: ['--dir', '--record'], reopen: ['--dir', '--stage', '--reason'],
@@ -68,6 +70,9 @@ async function handleEditor(args = []) {
   let result;
   if (command === 'capabilities') {
     result = require('../registries/editor-capabilities').registry;
+  } else if (command === 'audit-history') {
+    result = require('./secret-policy').auditHistory(projectDir);
+    if (!result.passed) process.exitCode = 1;
   } else if (command === 'check' || command === 'observe-deployment') {
     const abortController = new AbortController();
     const abort = () => abortController.abort();

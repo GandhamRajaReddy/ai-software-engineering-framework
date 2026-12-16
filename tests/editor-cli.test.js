@@ -245,3 +245,34 @@ test('installed editor CLI preserves instructions and completes a resumable obse
     assert.equal(fs.existsSync(path.join(root, '.asef', name)), false);
   }
 });
+
+test('installed history audit detects deleted binary credentials on other branches without disclosing matches', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-history-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      '-c', 'commit.gpgsign=false', ...args], { cwd: root });
+    assert.equal(result.status, 0);
+  };
+  json(sourceCli, root, ['init', '.', '--editor']);
+  const cli = path.join(root, '.asef/framework/bin/asef.js');
+  const audit = ['editor', 'audit-history'];
+  assert.match(run(cli, root, audit, 1).stderr, /Incomplete/);
+  git('init', '-b', 'main');
+  git('commit', '--allow-empty', '-m', 'clean');
+  assert.equal(json(cli, root, audit).passed, true);
+  git('switch', '-c', 'old');
+  const marker = 'ghp_' + 'q'.repeat(32);
+  const filename = 'private-name.bin';
+  fs.writeFileSync(path.join(root, filename), '\0' + marker);
+  git('add', '-f', filename);
+  git('commit', '-m', 'binary fixture');
+  git('rm', filename);
+  git('commit', '-m', 'remove fixture');
+  git('switch', 'main');
+  const result = run(cli, root, audit, 1);
+  assert.equal(JSON.parse(result.stdout).matchingObjects, 1);
+  for (const text of [marker, filename]) assert.ok(!(result.stderr + result.stdout).includes(text));
+  git('clone', '--depth=1', '--no-local', '.', 'shallow');
+  assert.match(run(cli, root, [...audit, '--dir', 'shallow'], 1).stderr, /Incomplete/);
+});
