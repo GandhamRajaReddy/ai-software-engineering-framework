@@ -34,6 +34,7 @@ function summarize(manifest, attempts) {
   const trials = [];
   const logs = new Set();
   const sessions = new Set();
+  const receipts = new Set();
   for (const a of attempts) {
     const trial = pending.get(a?.id);
     if (!trial || a.campaign !== campaign || !validDigest(a.log) || logs.has(a.log)) {
@@ -47,6 +48,11 @@ function summarize(manifest, attempts) {
     }
     const usage = a.usage == null ? null : summarizeUsage(a.usage);
     if (usage && a.usage.some(r => r.client && r.client !== trial.client)) throw new Error('Client mismatch.');
+    for (const sample of a.usage || []) {
+      if (!sample.receiptDigest) continue;
+      if (receipts.has(sample.receiptDigest)) throw new Error('Repeated client invocation across trials.');
+      receipts.add(sample.receiptDigest);
+    }
     let outcome = a.status;
     if (a.status === 'passed') {
       const evidence = ['clientVersion', 'session', 'source', 'acceptance', 'security', 'build'];
@@ -56,7 +62,7 @@ function summarize(manifest, attempts) {
       if (a.interventions) evidence.push('interventionLog');
       if (!a.elapsedMs || a.elapsedMs > expected.maxMinutes * 60000 || a.repairs > expected.maxRepairs ||
           evidence.some(key => !validDigest(a[key])) ||
-          new Set(evidence.map(key => a[key])).size !== evidence.length) {
+          new Set([a.log, ...evidence.map(key => a[key])]).size !== evidence.length + 1) {
         throw new Error('Incomplete evidence or exceeded trial budget.');
       }
       if (sessions.has(a.session)) throw new Error('Reused client session.');
@@ -70,6 +76,72 @@ function summarize(manifest, attempts) {
   for (const id of pending.keys()) trials.push({ id, outcome: 'not-run', usage: null });
   counts['not-run'] = pending.size;
   return { campaign, counts, trials, authority: 'inventory-only', productionQualified: false };
+}
+
+// Retain just the inputs needed to repeat validation. Adapter-defined fields,
+// prompts, raw logs and invocation IDs must never reach the inventory.
+function safeAttempt(a) {
+  const { campaign, id, status, log, repairs, interventions, elapsedMs } = a;
+  const record = { campaign, id, status, log, repairs, interventions, elapsedMs };
+  for (const key of ['clientVersion', 'session', 'source', 'acceptance', 'security', 'build',
+    'interruption', 'resume', 'staging', 'rollback', 'failures', 'interventionLog']) {
+    if (validDigest(a[key])) record[key] = a[key];
+  }
+  if (a.usage != null && (!Array.isArray(a.usage) || a.usage.length > 10000)) throw new Error('Invalid usage sample.');
+  if (a.usage != null) record.usage = a.usage.map(sample => Object.fromEntries(
+    ['schemaVersion', 'authority', 'payloadDigest', 'payloadBytes', 'client', 'receiptDigest',
+      'inputTokens', 'outputTokens', 'costMicrosUsd'].map(key => [key, sample[key]])));
+  return record;
+}
+
+// Replay after all clients have stopped. A reserved slot cannot be counted
+// as unrun just because its client or supervisor crashed.
+function inventory(manifest, directory) {
+  const { campaign } = summarize(manifest, []);
+  const attempts = [];
+  const interrupted = new Map();
+  function read(name) {
+    const filename = path.join(directory, name);
+    const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4194304) throw new Error('Unsafe trial record.');
+    try { return JSON.parse(fs.readFileSync(filename, 'utf8')); }
+    catch { throw new Error('Invalid trial record.'); }
+  }
+  if (!fs.lstatSync(directory).isDirectory()) throw new Error('Expected trial directory.');
+  for (const { id } of manifest.trials) {
+    const base = campaign + '-' + id;
+    const start = read(base + '.start.json');
+    const end = read(base + '.outcome.json');
+    if (start === undefined && end === undefined) continue;
+    if (start?.campaign !== campaign || start.id !== id || !Number.isSafeInteger(start.started) || start.started < 0) {
+      throw new Error('Missing or inconsistent trial reservation.');
+    }
+    if (end === undefined) {
+      interrupted.set(id, 'missing-outcome');
+      continue;
+    }
+    if (end?.id !== id || end.campaign !== campaign || end.started !== start.started) {
+      throw new Error('Unbound or legacy trial outcome.');
+    }
+    if (end.outcome === 'failed' && end.attempt === undefined) {
+      interrupted.set(id, 'client-error');
+      continue;
+    }
+    if (end.attempt?.id !== id || end.attempt.campaign !== campaign ||
+        summarize(manifest, [end.attempt]).trials[0].outcome !== end.outcome) {
+      throw new Error('Inconsistent trial outcome.');
+    }
+    attempts.push(end.attempt);
+  }
+  const result = summarize(manifest, attempts);
+  for (const item of result.trials) if (interrupted.has(item.id)) {
+    item.outcome = 'failed';
+    item.reason = interrupted.get(item.id);
+    result.counts.failed++;
+    result.counts['not-run']--;
+  }
+  return result;
 }
 
 // Trusted campaign supervisor only. The client owns its process and must
@@ -90,13 +162,13 @@ async function executeTrial({ archive, id, directory, start }) {
     if (hash(problem) !== trial.problemDigest) throw new Error();
     const response = await start({ ...trial, problem: problem.toString(), campaign,
       archiveDigest: manifest.archiveDigest, maxRepairs: manifest.maxRepairs }, signal);
-    const attempt = { ...response, campaign, id, elapsedMs: Date.now() - started };
+    const attempt = safeAttempt({ ...response, campaign, id, elapsedMs: Date.now() - started });
     if (signal.aborted || hash(fs.readFileSync(archive)) !== manifest.archiveDigest) throw new Error();
     const result = summarize(manifest, [attempt]).trials[0];
-    write('.outcome.json', result);
+    write('.outcome.json', { campaign, started, id, outcome: result.outcome, attempt });
     return result;
   } catch {
-    write('.outcome.json', { id, outcome: 'failed', elapsedMs: Date.now() - started });
+    write('.outcome.json', { campaign, started, id, outcome: 'failed', elapsedMs: Date.now() - started });
     throw new Error('Trial failed. Review protected client logs.');
   }
 }
@@ -104,7 +176,8 @@ async function executeTrial({ archive, id, directory, start }) {
 if (require.main === module) {
   const [digest, filename] = process.argv.slice(2);
   const manifest = plan(digest);
-  const attempts = filename ? JSON.parse(fs.readFileSync(filename, 'utf8')) : [];
-  console.log(JSON.stringify({ manifest, ...summarize(manifest, attempts) }, null, 2));
+  const report = filename === '--records' ? inventory(manifest, process.argv[4])
+    : summarize(manifest, filename ? JSON.parse(fs.readFileSync(filename, 'utf8')) : []);
+  console.log(JSON.stringify({ manifest, ...report }, null, 2));
 }
-module.exports = { plan, summarize, executeTrial };
+module.exports = { plan, summarize, inventory, executeTrial };

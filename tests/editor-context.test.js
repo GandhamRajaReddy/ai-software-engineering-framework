@@ -169,3 +169,58 @@ test('campaign reserves a slot before dispatch and retains failed client exits w
   } });
   assert.equal(blocked.outcome, 'blocked');
 });
+
+test('campaign inventory recovers evidence across restarts and counts interrupted reservations', async t => {
+  const { executeTrial, inventory, plan } = require('../benchmarks/editor-campaign/trials');
+  const { meter } = require('../engine/editor/native-usage');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-recovery-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const archive = path.join(directory, 'archive');
+  fs.writeFileSync(archive, 'trial');
+  const manifest = plan(crypto.createHash('sha256').update('trial').digest('hex'));
+  const { campaign } = inventory(manifest, directory);
+  const id = 'workshops-codex-1';
+  const digest = () => crypto.randomBytes(32).toString('hex');
+  const usage = meter({ input: 'private' });
+  usage.report({ client: 'codex', invocationId: 'private', outputTokens: 17 });
+  const sample = { ...usage.finish(), prompt: 'private' };
+  const start = async () => {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    return { status: 'passed', log: digest(), repairs: 0, interventions: 0, session: digest(),
+      source: digest(), acceptance: digest(), clientVersion: digest(), build: digest(),
+      security: digest(), usage: [sample], notes: 'private' };
+  };
+  await executeTrial({ directory, archive, id, start });
+  const file = path.join(directory, campaign + '-' + id + '.outcome.json');
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(raw, /private/);
+  const result = JSON.parse(raw);
+  assert.match(result.attempt.acceptance, /^[a-f0-9]{64}$/);
+  assert.equal(inventory(manifest, directory).trials[0].usage.outputTokens, 17);
+  await assert.rejects(executeTrial({ directory, archive, id: 'workshops-codex-3', start() { throw Error(); } }));
+  fs.writeFileSync(path.join(directory, campaign + '-agrimart-codex-1.start.json'),
+    JSON.stringify({ campaign, id: 'agrimart-codex-1', started: Date.now() }));
+  const report = inventory(manifest, directory);
+  const replay = require('node:child_process').execFileSync(process.execPath, [
+    require.resolve('../benchmarks/editor-campaign/trials'), manifest.archiveDigest, '--records', directory
+  ]);
+  assert.deepEqual(JSON.parse(replay), { manifest, ...report });
+  assert.equal(report.counts['first-pass'], 1);
+  assert.equal(report.counts.failed, 2);
+  assert.equal(report.counts['not-run'], 33);
+  assert.equal(report.trials.find(x => x.id === 'agrimart-codex-1').reason, 'missing-outcome');
+  assert.equal(report.productionQualified, false);
+  const altered = change => {
+    const copy = structuredClone(result);
+    change(copy);
+    fs.writeFileSync(file, JSON.stringify(copy));
+    assert.throws(() => inventory(manifest, directory));
+  };
+  altered(v => { delete v.attempt.security; });
+  altered(v => { v.started++; });
+  altered(v => { v.id = 'workshops-codex-2'; });
+  altered(v => { v.outcome = 'assisted'; });
+  fs.writeFileSync(file, raw);
+  await executeTrial({ directory, archive, id: 'workshops-codex-2', start });
+  assert.throws(() => inventory(manifest, directory), /Repeated client invocation/);
+});
