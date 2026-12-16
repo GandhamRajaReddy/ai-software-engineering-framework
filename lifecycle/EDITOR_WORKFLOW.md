@@ -489,3 +489,41 @@ The helper removes temporary files on completion or exception. Restrict same-use
 access, clean up after host termination and revoke credentials at the provider.
 Deleting a file cannot invalidate a copied value or open handle. The helper
 does not grant approval or implement vault administration.
+
+### Optional native batch adapter (ASEF-110)
+
+At stage 4, a trusted client can import `dispatchEditorBatch` from the pinned
+`engine/editor/workflow.js`. Use the ordinary `nextTask` flow when there is no
+adapter. The API dispatches the current DAG batch serially unless the adapter
+explicitly supports parallel execution and separate workspaces.
+
+```js
+const proposal = await dispatchEditorBatch(projectDir, {
+  client: { parallel: supportsParallel, isolatedWorkspaces: supportsIsolation },
+  timeoutMs: 300000,
+  async run({ lease, binding, task, contract, files }, signal) {
+    // Resolve task.skills against the pinned bundle. Send only approved inputs.
+    const updated = await isolatedClient.edit({ task, contract, files }, signal)
+    return { lease, binding, id: task.id, files: updated }
+  }
+})
+```
+
+Each worker gets a separate virtual workspace of declared UTF-8 files. Null
+means a new file. Return the complete map of owned files as text. No extra
+paths, binary data, hidden files or deletions are accepted. The batch allows
+128 files, 1 MiB per file and 8 MiB total per direction. Keep shared API
+definitions in the versioned architecture spec. Its bytes, the workflow,
+source and task skill bundles contribute to the binding. The adapter must
+isolate native tools from the real checkout, restrict their network access
+and terminate workers on abort. A JavaScript callback alone provides no OS sandbox.
+
+A single dispatch lock covers proposal generation. The coordinator checks for
+staleness before returning a deterministic merged proposal. Under exclusive
+checkout ownership, review and apply it only against the same unchanged base.
+Discard it if the checkout changed. Run task checks, checkpoint the outputs
+and repeat integrated verification. The dispatch record in
+`.asef/editor/dispatch-<lease>.json` records timing, outcomes and hashes only.
+An interrupted process may leave a lock without a result. Inspect ownership
+before recovery. A proposal grants no checkpoint, acceptance or release status.
+Live client concurrency and skill adherence still require client trials.
