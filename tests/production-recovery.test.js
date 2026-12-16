@@ -765,3 +765,54 @@ test('release lock loss fences a suspended callback after a successor acquires o
   assert.equal(controller.readState().successor, true);
   assert.equal(fs.existsSync(path.join(controller.root, 'release-events.jsonl')), false);
 });
+
+test('Linux controllers exclude competitors, recover a killed broker and commit once',
+  { skip: process.platform !== 'linux', timeout: 20000 }, async t => {
+    const f = fixture(t);
+    const first = (await f.promote('stable')).release;
+    const candidate = f.pending('next');
+    const approval = await f.authorize();
+    const owner = f.controller;
+    delete owner.locked;
+    // Same authenticated store and synthetic host, independent async lock scopes.
+    const successor = Object.assign(Object.create(ProductionRelease.prototype), owner);
+    let broker;
+    owner._spawnLockBroker = () => (broker = ProductionRelease.prototype._spawnLockBroker.call(owner));
+    const start = owner.startCandidate.bind(owner);
+    const entered = Promise.withResolvers();
+    const paused = Promise.withResolvers();
+    owner.startCandidate = async (...args) => {
+      const runtime = await start(...args);
+      entered.resolve();
+      await paused.promise;
+      owner.assertLockOwned();
+      return runtime;
+    };
+    const attempt = owner.release();
+    try {
+      await Promise.race([entered.promise, attempt.then(() => assert.fail('promotion did not pause'))]);
+      const interrupted = successor.readState().promotion;
+      assert.equal(interrupted.cutoverStarted, false);
+      await assert.rejects(successor.release(), /lock is unavailable/);
+      assert.equal(f.route().artifactDigest, first.artifactDigest);
+      const exited = require('node:events').once(broker, 'exit');
+      assert.ok(broker.kill('SIGKILL'));
+      await exited;
+      assert.equal((await successor.recover()).artifactDigest, first.artifactDigest);
+      assert.equal(f.containers.has(interrupted.container), false);
+      assert.equal(successor.readState().promotion, null);
+      const committed = (await successor.release()).release;
+      assert.equal(committed.approvalId, approval.approvalId);
+      assert.equal(committed.artifactDigest, candidate.artifactDigest);
+      assert.equal((await successor.release()).release.containerId, committed.containerId);
+      // A retry probes the route again, but must never commit another promotion.
+      const events = fs.readFileSync(path.join(owner.root, 'release-events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(events.filter(e => e.type === 'RELEASE_ACTIVE' && e.artifactDigest === candidate.artifactDigest).length, 1);
+    } finally {
+      paused.resolve();
+      await assert.rejects(attempt, /lock.*lost/i);
+    }
+    assert.equal(owner.readState().active.artifactDigest, candidate.artifactDigest);
+    assert.equal(owner.readState().previous.artifactDigest, first.artifactDigest);
+    assert.equal(f.route().artifactDigest, candidate.artifactDigest);
+  });
