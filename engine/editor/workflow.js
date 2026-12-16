@@ -253,7 +253,7 @@ function staleInputs(p, state) {
   return stale.sort((a, b) => a.stage - b.stage);
 }
 function deploymentInputs(p, state) {
-  if (architectureDecision(p, state).stack !== 'static') fail('Static deployment observation cannot qualify dynamic services.');
+  if (architectureDecision(p, state).deploymentObservation !== 'static-staging') fail('Static deployment observation cannot qualify dynamic services.');
   const records = observations.readEditorObservations(p.projectDir);
   const build = records.filter(item => item.kind === 'build' && state.stages[5].observationIds.includes(item.id))
     .sort((a, b) => b.sequence - a.sequence)[0];

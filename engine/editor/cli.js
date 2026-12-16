@@ -4,6 +4,7 @@ const path = require('node:path');
 const HELP = `ASEF editor workflow — use your IDE's model and authorized tools
 
   asef init <projectDir> --editor
+  asef editor capabilities
   asef editor start --dir <projectDir> --problem "..."
     [--problem-file <text-file> instead of --problem] [--max-rework-cycles 3]
     [--acceptance-contract <absolute-reviewer-contract.json>]
@@ -51,6 +52,7 @@ async function handleEditor(args = []) {
   if (args.length === 0 || ['help', '--help', '-h'].includes(args[0])) { console.log(HELP); return { help: true }; }
   const command = args[0];
   const schemas = {
+    capabilities: [],
     start: ['--dir', '--problem', '--problem-file', '--max-rework-cycles', '--acceptance-contract'],
     context: ['--dir', '--skills', '--budget-bytes'], status: ['--dir'],
     checkpoint: ['--dir', '--record'], reopen: ['--dir', '--stage', '--reason'],
@@ -64,7 +66,9 @@ async function handleEditor(args = []) {
   const flags = parseFlags(args.slice(1, delimiter < 0 ? undefined : delimiter), schemas[command], command === 'check' ? ['--host-observation', '--isolated'] : []);
   const projectDir = path.resolve(flags['--dir'] || '.');
   let result;
-  if (command === 'check' || command === 'observe-deployment') {
+  if (command === 'capabilities') {
+    result = require('../registries/editor-capabilities').registry;
+  } else if (command === 'check' || command === 'observe-deployment') {
     const abortController = new AbortController();
     const abort = () => abortController.abort();
     process.once('SIGINT', abort);

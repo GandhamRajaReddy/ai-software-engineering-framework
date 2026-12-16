@@ -1,14 +1,7 @@
 const { evaluateStack, PRESET_STACKS } = require('../../cli/stack-evaluator');
 const { TaskDagScheduler } = require('../../cli/task-dag-scheduler');
 
-// Development profiles. No entry here confers deployment authority.
-const profiles = {
-  'static-site-v1': { stack: 'static', capabilities: ['browser'], evidence: [] },
-  'python-react-postgres-single-host-v1': {
-    stack: 'django-drf', capabilities: ['browser', 'api', 'authentication', 'postgres'],
-    evidence: ['pytest-json', 'bandit-json', 'postgres-journey-json', 'playwright-json', 'npm-audit-json']
-  }
-};
+const registry = require('../registries/editor-capabilities');
 const stackSkills = {
   'django-drf': 'django-drf-engineering', 'fastapi-postgres': 'fastapi-engineering',
   mern: 'nodejs-backend-engineering', 'modern-ts-fullstack': 'nodejs-backend-engineering',
@@ -33,22 +26,13 @@ function admit(decision, scope, ids, reviewedStatic) {
     'record the selection rationale and operating trade-offs.');
   requireCondition(requiredStack === null || requiredStack === stack, 'required stack conflict needs user review.');
   requireCondition(existingStack === null || existingStack === stack, 'existing stack conflict needs an approved migration.');
-  requireCondition(Array.isArray(capabilities) && capabilities.includes('browser') &&
-    new Set(capabilities).size === capabilities.length && capabilities.every(c => typeof c === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(c)),
-    'declare distinct application capabilities.');
   requireCondition(typeof profile === 'string' && typeof stack === 'string', 'invalid profile or stack.');
-  const adapter = Object.hasOwn(profiles, profile) && profiles[profile];
   requireCondition(!reviewedStatic || profile === 'static-site-v1', 'reviewed static contract requires static profile.');
-  if (adapter) {
-    requireCondition(adapter.stack === stack && capabilities.length === adapter.capabilities.length &&
-      adapter.capabilities.every(c => capabilities.includes(c)), 'unsupported stack or capability for profile.');
-  } else {
-    requireCondition(profile === 'development-only', 'unknown profile.');
-  }
+  const support = registry.resolveProfile(decision, scope);
   if (stack === 'static') {
-    requireCondition(adapter && !/\b(?:postgres(?:ql)?|django|mongodb|spring boot|mern|add to (?:the )?cart|database[- ]backed|backend persistence|persist(?:ent)? (?:cart|orders))\b/i.test(scope),
+    requireCondition(support.evidence && !/\b(?:postgres(?:ql)?|django|mongodb|spring boot|mern|add to (?:the )?cart|database[- ]backed|backend persistence|persist(?:ent)? (?:cart|orders))\b/i.test(scope),
       'dynamic requirements need a backend decision.');
-    return { stack, profile, capabilities, evidence: [] };
+    return { stack, profile, capabilities, ...support };
   }
   requireCondition(Object.hasOwn(PRESET_STACKS, stack) && Object.hasOwn(PRESET_STACKS, decision.alternative) &&
     decision.alternative !== stack && rationale(decision.tradeoff), 'compare a different supported candidate.');
@@ -58,10 +42,10 @@ function admit(decision, scope, ids, reviewedStatic) {
     constraints.teamSkills.every(skill => typeof skill === 'string' && skill.trim()), 'supply explicit workload and team constraints.');
   const { rankedStacks } = evaluateStack(constraints, stack);
   const ranking = rankedStacks.map(([key, value]) => ({ key, score: value.score, notes: value.notes }));
-  if (adapter) {
+  if (support.evidence) {
     validateJourneys(decision, ids);
   }
-  return { stack, profile, capabilities, ranking, evidence: adapter?.evidence ?? null };
+  return { stack, profile, capabilities, ranking, ...support };
 }
 
 const identifier = value => typeof value === 'string' && /^[a-z_][a-z0-9_]{0,62}$/.test(value);
@@ -131,7 +115,7 @@ function validateJourneys(decision, ids) {
 function validateDynamicContract(contract) {
   requireCondition(contract && typeof contract === 'object', 'invalid dynamic reviewer contract.');
   const { requirementIds } = contract;
-  requireCondition([1,2].includes(contract.schemaVersion) && contract.profile === 'python-react-postgres-single-host-v1' &&
+  requireCondition([1,2].includes(contract.schemaVersion) && registry.lookup(contract.profile)?.adapters.includes('postgres-session-v1') &&
     Object.keys(contract).every(key => ['schemaVersion','profile','requirementIds','journeys','browserOnly'].includes(key)) &&
     Array.isArray(requirementIds) && requirementIds.length > 0 && requirementIds.length <= 256 &&
     requirementIds.every(id => typeof id === 'string' && /^REQ-\d{3,}$/.test(id)) &&
@@ -149,9 +133,9 @@ function enforceReview(input, contract) {
 
 function verifyArchitecture(decision, verification, records, build) {
   requireCondition(decision.evidence, 'development-only stack has no integrated verification adapter.');
-  if (!decision.evidence.length) return;
   const selected = verification.checks.flatMap(check => check.observationIds).map(id => records.find(r => r.id === id));
-  for (const format of decision.evidence) requireCondition(selected.some(r => r.report.format === format), 'missing ' + format);
+  registry.verifyReports(decision.profile, selected);
+  if (!registry.lookup(decision.profile).adapters.includes('postgres-session-v1')) return;
   for (const r of selected) {
     if (r.report.format !== 'postgres-journey-json') continue;
     requireCondition(r.report.summary.contractDigest === decision.contractDigest, 'journey contract changed since observation.');

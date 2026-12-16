@@ -12,6 +12,7 @@ const SOURCE_ROOTS = ['package.json', 'package-lock.json', 'AI_ENTRYPOINT.md', '
   'operations', 'resources', 'skills'];
 const REQUIRED_FILES = ['package.json', 'AI_ENTRYPOINT.md', 'SYSTEM_PROMPT.md', 'bin/asef.js',
   'cli/index.js', 'cli/stages-config.js', 'engine/editor/installer.js', 'engine/registries/skill-registry.js',
+  'engine/registries/editor-capabilities.js',
   'engine/editor/cli.js', 'engine/editor/workflow.js', 'engine/editor/observations.js',
   'engine/editor/reports.js', 'engine/editor/context-packet.js',
   'engine/editor/architecture.js', 'engine/editor/reviewer-contract.js', 'engine/editor/secret-policy.js', 'engine/editor/postgres_journey.py',

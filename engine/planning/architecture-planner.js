@@ -5,6 +5,7 @@
  */
 
 const { evaluateStack, PRESET_STACKS } = require('../../cli/stack-evaluator');
+const { editorSupport } = require('../registries/editor-capabilities');
 const { RequirementsPlanner } = require('./requirements-planner');
 const { assessProductionCapabilities } = require('./production-capability-admission');
 
@@ -76,6 +77,7 @@ class ArchitecturePlanner {
       hardConstraints: profile.hardConstraints,
       proposedStack: defaultProposal,
       selectedStack,
+      editorSupport: editorSupport(selectedStack, problemStatement),
       productionProfile,
       productionCapabilityAdmission,
       supportedByIsolatedProfile,
