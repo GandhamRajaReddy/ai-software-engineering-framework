@@ -9,6 +9,7 @@ const MAX_CASES = 2000;
 const MAX_BUILD_ENTRIES = 4000;
 const MAX_BUILD_DEPTH = 32;
 const FORMATS = Object.freeze({
+  'junit-xml': ['test'], 'django-runtime-json': ['test'],
   'pytest-json': ['test'], 'bandit-json': ['security'], 'postgres-journey-json': ['browser'],
   'node-test-tap': ['test'], 'playwright-json': ['test', 'browser'],
   'axe-json': ['accessibility'], 'npm-audit-json': ['security'], 'build-files': ['build']
@@ -227,11 +228,28 @@ function parseJourney(value, kind) {
   }), { contractDigest: value.contractDigest, ...(reviewed ? { reviewerDigest: value.reviewerDigest } : {}) });
 }
 
+function parseRuntime(value, kind) {
+  if (value?.schemaVersion !== 1 || typeof value.contractDigest !== 'string' || !/^[a-f0-9]{64}$/.test(value.contractDigest) ||
+      !Number.isFinite(Date.parse(value.generated_at)) ||
+      JSON.stringify(value.migrations) !== JSON.stringify(['auth.0001_initial', 'sessions.0001_initial'])) {
+    fail('Invalid Django runtime or missing migrations.');
+  }
+  const results = array(value.results, 'API reads');
+  if (!results.length || results.length > 32) fail('Missing or oversized API reads.');
+  return finish('django-runtime-json', kind, results.map(item => {
+    if (typeof item?.id !== 'string' || !/^REQ-\d{3,}$/.test(item.id)) fail('Invalid runtime requirement.');
+    return { id: 'api:' + item.id, title: item.id,
+      status: item.status === 200 && [401,403].includes(item.denied) && item.matches === true ? 'passed' : 'failed' };
+  }), { migrations: value.migrations, contractDigest: value.contractDigest });
+}
+
 function parseEditorReport(format, kind, raw) {
   validateReportFormat(format, kind);
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_REPORT_BYTES || !raw.trim()) fail('Report must be nonempty and bounded.');
+  if (format === 'junit-xml') return finish(format, kind, require('./junit').parseJUnit(raw).cases);
   if (format === 'node-test-tap') return parseTap(raw, kind);
   let value; try { value = JSON.parse(raw); } catch { fail('Malformed JSON report.'); }
+  if (format === 'django-runtime-json') return parseRuntime(value, kind);
   if (format === 'pytest-json') return parsePytest(value, kind);
   if (format === 'bandit-json') return parseBandit(value, kind);
   if (format === 'postgres-journey-json') return parseJourney(value, kind);
@@ -336,10 +354,12 @@ function collectEditorReport(root, prepared, { kind, stdout, startedAt }) {
   return { raw, summary };
 }
 function validateReportTimes(format, raw, startedAt, finishedAt) {
-  if (!['playwright-json', 'axe-json', 'bandit-json', 'pytest-json', 'postgres-journey-json'].includes(format)) return;
+  if (!['junit-xml', 'django-runtime-json', 'playwright-json', 'axe-json', 'bandit-json', 'pytest-json', 'postgres-journey-json'].includes(format)) return;
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_REPORT_BYTES) fail('Timestamp report exceeds its input bound.');
-  const value = JSON.parse(raw); const times = [];
-  if (format === 'pytest-json') times.push(new Date(value.created * 1000).toISOString());
+  const value = format === 'junit-xml' ? require('./junit').parseJUnit(raw) : JSON.parse(raw); const times = [];
+  if (format === 'junit-xml') times.push(...value.timestamps);
+  else if (format === 'django-runtime-json') times.push(value.generated_at);
+  else if (format === 'pytest-json') times.push(new Date(value.created * 1000).toISOString());
   else if (format === 'bandit-json' || format === 'postgres-journey-json') times.push(value.generated_at);
   else if (format === 'axe-json') times.push(...(Array.isArray(value) ? value : [value]).map(report => report.timestamp));
   else {

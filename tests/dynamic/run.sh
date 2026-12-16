@@ -95,7 +95,9 @@ docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE ca
 node -e "const r=require('./.data/passed.json'); if(!r.passed || !r.report.summary.cases.some(c=>c.id==='postgres:REQ-001')) throw Error('missing evidence')"
 echo 'Rejected simulated write and verified persisted authenticated cart in a fresh browser context.'
 
+check test django-runtime-json stdout python -I .asef/framework/engine/editor/postgres_journey.py --runtime
 mkdir -p test-results
+check test junit-xml test-results/junit.xml python -m pytest -q --junitxml=test-results/junit.xml test_cart.py
 check test pytest-json test-results/pytest.json python -m pytest -q --json-report --json-report-file=test-results/pytest.json test_cart.py &
 api_pid=$!
 check security npm-audit-json stdout npm audit --json &
@@ -110,4 +112,4 @@ if ((failed)); then exit 1; fi
 # Both browser passes own test-results, so execute them serially.
 check browser playwright-json stdout npx --no-install playwright test cart.spec.js --reporter=json
 check accessibility axe-json test-results/axe.json npx --no-install playwright test cart.spec.js --reporter=line
-node "$root/tests/dynamic/checkpoints.js" .data/{build-files,passed,pytest-json,playwright-json,axe-json,npm-audit-json,bandit-json}.json
+node "$root/tests/dynamic/checkpoints.js" .data/{build-files,passed,django-runtime-json,junit-xml,pytest-json,playwright-json,axe-json,npm-audit-json,bandit-json}.json

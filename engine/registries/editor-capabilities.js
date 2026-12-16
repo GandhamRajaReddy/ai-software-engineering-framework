@@ -18,7 +18,7 @@ const adapters = {
   },
   'static-checks-v1': {
     runtime: ['node'], capabilities: [], services: [],
-    checks: { test: ['node-test-tap', 'playwright-json', 'pytest-json'], security: ['npm-audit-json', 'bandit-json'] }
+    checks: { test: ['node-test-tap', 'playwright-json', 'pytest-json', 'junit-xml'], security: ['npm-audit-json', 'bandit-json'] }
   },
   'react-django-v1': {
     runtime: ['python', 'django-drf', 'react'], capabilities: ['api'], services: ['django'],
@@ -27,6 +27,10 @@ const adapters = {
   'npm-security-v1': {
     runtime: ['npm'], capabilities: [], services: [],
     checks: { security: ['npm-audit-json'] }
+  },
+  'django-runtime-v1': {
+    runtime: ['python', 'playwright', 'psycopg'], capabilities: [], services: ['django', 'postgres'],
+    checks: { test: ['django-runtime-json'] }
   },
   'postgres-session-v1': {
     runtime: ['psycopg', 'playwright'], capabilities: ['authentication', 'postgres'], services: ['postgres'],
@@ -49,7 +53,7 @@ const profiles = {
   'static-site-v1': profile('static', ['web-build-v1', 'static-checks-v1'], 'static-files',
     ['server-rendering', 'api', 'database'], 'static-staging'),
   'python-react-postgres-single-host-v1': profile('django-drf',
-    ['react-django-v1', 'postgres-session-v1', 'web-build-v1', 'npm-security-v1'], 'disposable-loopback',
+    ['react-django-v1', 'postgres-session-v1', 'django-runtime-v1', 'web-build-v1', 'npm-security-v1'], 'disposable-loopback',
     ['multi-row-transactions', 'external-services', 'hosted-deployment'])
 };
 

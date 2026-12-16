@@ -14,7 +14,7 @@ const REQUIRED_FILES = ['package.json', 'AI_ENTRYPOINT.md', 'SYSTEM_PROMPT.md', 
   'cli/index.js', 'cli/stages-config.js', 'engine/editor/installer.js', 'engine/registries/skill-registry.js',
   'engine/registries/editor-capabilities.js',
   'engine/editor/cli.js', 'engine/editor/workflow.js', 'engine/editor/observations.js',
-  'engine/editor/reports.js', 'engine/editor/context-packet.js',
+  'engine/editor/reports.js', 'engine/editor/junit.js', 'engine/editor/context-packet.js',
   'engine/editor/architecture.js', 'engine/editor/reviewer-contract.js', 'engine/editor/secret-policy.js', 'engine/editor/postgres_journey.py',
   'lifecycle/EDITOR_WORKFLOW.md', 'lifecycle/00_PROBLEM_INGESTION.md', 'skills/frontend-design/SKILL.md'];
 const OMIT_DIRS = new Set(['.git', '.asef', 'node_modules', '.venv', '__pycache__', '.cache', '.pytest_cache']);

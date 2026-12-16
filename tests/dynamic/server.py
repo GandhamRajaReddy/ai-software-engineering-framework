@@ -88,6 +88,7 @@ with connection.cursor() as cursor:
     cursor.execute("INSERT INTO cart VALUES (%s, 0)", [user.pk])
     cursor.execute("INSERT INTO cart VALUES (%s, 91)", [other.pk])
     cursor.execute("CREATE ROLE asef_reader LOGIN PASSWORD '" + reader + "'")
+    cursor.execute("GRANT SELECT (app, name, applied) ON django_migrations TO asef_reader")
     cursor.execute("GRANT SELECT ON cart, booking TO asef_reader")
 
 with make_server("127.0.0.1", 0, get_wsgi_application()) as server:

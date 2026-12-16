@@ -197,6 +197,38 @@ def transition(browser, db, settings, case):
     return dict(id=case["id"], steps=passed, scripts=sorted(set(scripts)))
 
 
+def runtime(playwright, db, settings, cases, raw):
+    """Cross-check fresh authenticated reads against committed rows, without writes."""
+    migrations = ["auth.0001_initial", "sessions.0001_initial"]
+    for migration in migrations:
+        rows = db.execute("SELECT applied FROM public.django_migrations WHERE app=%s AND name=%s",
+                          migration.split(".")).fetchmany(2)
+        require(len(rows) == 1 and rows[0][0] is not None)
+    origin = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
+    results = []
+    for case in cases:
+        last = case["steps"][-1] if "steps" in case else case
+        url = origin + last["api"]
+        query = sql.SQL("SELECT {} FROM public.{} WHERE {} = %s").format(
+            sql.Identifier(case.get("column", "quantity")), sql.Identifier(case["table"]),
+            sql.Identifier(case["owner"]))
+        rows = db.execute(query, (int(settings["OWNER_ID"]),)).fetchmany(2)
+        require(len(rows) == 1)
+        client = playwright.request.new_context()
+        denied = client.get(url, timeout=5000, max_redirects=0)
+        require(denied.status in (401, 403))
+        result = client.get(url, headers={"Cookie": "sessionid=" + settings["SESSION_ID"]},
+                            timeout=5000, max_redirects=0)
+        require(result.status == 200)
+        actual = result.json()[last.get("field", "quantity")]
+        require(type(actual) is type(rows[0][0]) and actual == rows[0][0])
+        client.dispose()
+        results.append(dict(id=case["id"], status=result.status, denied=denied.status, matches=True))
+    print(json.dumps(dict(schemaVersion=1, contractDigest=hashlib.sha256(raw).hexdigest(),
+                          migrations=migrations, generated_at=datetime.now(timezone.utc).isoformat(),
+                          results=results)))
+
+
 def main():
     settings = config()
     raw = Path(".asef/editor/artifacts/architecture.json").read_bytes()
@@ -220,6 +252,9 @@ def main():
                          connect_timeout=5, autocommit=True,
                          options="-c default_transaction_read_only=on -c statement_timeout=5000") as db:
         with sync_playwright() as playwright:
+            if sys.argv[1:] == ["--runtime"]:
+                return runtime(playwright, db, settings, cases, raw)
+            require(not sys.argv[1:])
             browser = playwright.chromium.launch(executable_path="/usr/bin/chromium" if Path("/usr/bin/chromium").is_file() else None)
             results = [(transition if "steps" in case else observe)(browser, db, settings, case)
                        for case in cases]

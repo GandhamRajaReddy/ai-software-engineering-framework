@@ -103,7 +103,7 @@ This read-only command prints schema version 1. Each profile lists its stack, ad
 | Profile | Scope | Required checks |
 | --- | --- | --- |
 | `static-site-v1` | Static files, browser, optional local or HTTPS static staging observation | Build manifest, functional tests, Playwright browser, axe, security |
-| `python-react-postgres-single-host-v1` | Disposable loopback Django/DRF, React and PostgreSQL with authenticated sessions | Build manifest, pytest, Bandit, PostgreSQL journey, Playwright browser, axe and npm audit |
+| `python-react-postgres-single-host-v1` | Disposable loopback Django/DRF, React and PostgreSQL with authenticated sessions | Build manifest, pytest, Bandit, PostgreSQL journey, Django runtime, Playwright browser, axe and npm audit |
 | `development-only` | A candidate stack with no matching integrated adapter set | Exploratory checks only. Stage 5 remains blocked |
 
 At stage 1, translate hard dependencies from the problem into explicit lines in `01_requirements_spec.md`. Use comma-separated lowercase IDs. Keep the ordinary REQ identifiers and business descriptions.
@@ -198,7 +198,7 @@ Include both anonymous and second-user denials (401 or 403), a successful change
 
 ### Disposable service setup
 
-Run migrations and serve the tested build and API on loopback using disposable fixtures. Use two different test owners with separate authenticated Django sessions. Seed the second quantity to a value distinct from the first and its expected increment. Give the separate PostgreSQL role `asef_reader` SELECT only on the fixture table in `asef_test`. Write a private, unlinked `.env.asef-test` (POSIX mode 0600) using a local fixture provisioner. Use one unquoted KEY=value per line for `HTTP_PORT`, `DB_PORT`, `OWNER_ID`, `SESSION_ID`, `OTHER_OWNER_ID`, `OTHER_SESSION_ID` and the reader's `DB_PASSWORD`. Never supply production data. The check changes the test owner's quantity. Reset fixtures between independent trials.
+Run migrations and serve the tested build and API on loopback using disposable fixtures. Use two different test owners with separate authenticated Django sessions. Seed the second quantity to a value distinct from the first and its expected increment. Give the separate PostgreSQL role `asef_reader` SELECT only on the fixture tables and columns `app, name, applied` of `public.django_migrations` in `asef_test`. Write a private, unlinked `.env.asef-test` (POSIX mode 0600) using a local fixture provisioner. Use one unquoted KEY=value per line for `HTTP_PORT`, `DB_PORT`, `OWNER_ID`, `SESSION_ID`, `OTHER_OWNER_ID`, `OTHER_SESSION_ID` and the reader's `DB_PASSWORD`. Never supply production data. The check changes the test owner's quantity. Reset fixtures between independent trials.
 
 At stage 5, activate a trusted Python environment with pytest, pytest-json-report, Bandit, psycopg and Playwright Chromium. After the build, run the usual Playwright, axe and npm audit checks plus these checks, adapting the test and backend paths
 
@@ -207,9 +207,22 @@ mkdir -p test-results
 node .asef/framework/bin/asef.js editor check --host-observation --kind test --report-format pytest-json --report test-results/pytest.json -- python -m pytest --json-report --json-report-file=test-results/pytest.json tests
 node .asef/framework/bin/asef.js editor check --host-observation --kind security --report-format bandit-json -- python -m bandit -q -f json -r backend
 node .asef/framework/bin/asef.js editor check --host-observation --kind browser --report-format postgres-journey-json -- python -I .asef/framework/engine/editor/postgres_journey.py
+node .asef/framework/bin/asef.js editor check --host-observation --kind test --report-format django-runtime-json -- python -I .asef/framework/engine/editor/postgres_journey.py --runtime
 ```
 
-Select all seven reports in the five check categories. Each persistent requirement needs passing pytest, Playwright browser and `postgres:REQ-...` references in its case list. The observer compares the other account’s authenticated GET and committed quantity before and after the mutation. It checks anonymous rejection, browser POST, a committed database delta, then a fresh browser context using the same authenticated session with a GET and rendered value. Both pages must load external scripts. Each observed successful script response must match a JavaScript digest from the latest build manifest. This supplies local host observations. The host, interpreter, application and operator remain trusted. This does not establish independent deployment identity, exhaustive tenant isolation, concurrency safety, recovery, HTTPS staging or production authorization.
+Select all eight reports in the five check categories. Each persistent requirement needs passing pytest, Playwright browser, `api:REQ-...` and `postgres:REQ-...` references in its case list. The observer compares the other account’s authenticated GET and committed quantity before and after the mutation. It checks anonymous rejection, browser POST, a committed database delta, then a fresh browser context using the same authenticated session with a GET and rendered value. Both pages must load external scripts. Each observed successful script response must match a JavaScript digest from the latest build manifest. This supplies local host observations. The host, interpreter, application and operator remain trusted. This does not establish independent deployment identity, exhaustive tenant isolation, concurrency safety, recovery, HTTPS staging or production authorization.
+
+New snapshots require the Django runtime check after the write probe. It checks the initial auth and sessions migration receipts, anonymous denial, and an authenticated GET against the committed owner row for every journey. This covers the two baseline migrations only. It cannot establish migration graph completeness or hosted runtime identity. Upgrading needs the reader grants above and a fresh verification mapping.
+
+### JUnit XML observations
+
+Use a direct pytest invocation with a fresh report under test-results. For example, from an activated environment run
+
+```bash
+node .asef/framework/bin/asef.js editor check --host-observation --kind test --report-format junit-xml --report test-results/junit.xml -- python -m pytest -q --junitxml=test-results/junit.xml tests
+```
+
+The bounded pytest xUnit2 subset requires timestamped suites with zero errors, failures and skips, exact counts, and unique self-closing cases with classname, name and duration. Case IDs use `junit:classname::name`. Extra XML elements, entity references and untimed suites fail closed. JUnit is supplemental for Django and an available functional format for unreviewed static checks. It does not replace the isolated runner for reviewed static profiles or qualify Java execution.
 
 Request configuration by key and local destination only. Never request password values in chat. Use a secret manager for hosted services. Initialization appends Git and Docker exclusions. The editor checks the Git index for tracked environment files and selected staged credential patterns. Check nested ignore overrides, Dockerfile-specific contexts, templates, history, logs, screenshots and image contents separately. Rotate exposed values. Host checks can read local files.
 

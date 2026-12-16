@@ -307,3 +307,12 @@ test('build output traversal bounds empty-directory nesting and rejects private 
   assert.equal(privateOutput.passed, false);
   assert.match(privateOutput.reportError, /private|credential/i);
 });
+
+test('JUnit must bind the direct pytest output path and runtime probes must use the pinned invocation', async t => {
+  const dir = project(t);
+  const config = { kind: 'test', hostObservation: true, reportFormat: 'junit-xml', report: 'test-results/check.xml' };
+  await assert.rejects(observeEditorCommand(dir, { ...config, argv: ['python', '-m', 'pytest', '--junitxml=test-results/other.xml'] }), /Bind/);
+  await assert.rejects(observeEditorCommand(dir, { ...config, argv: ['node', 'convert.js'] }), /direct Python/);
+  await assert.rejects(observeEditorCommand(dir, { ...config, reportFormat: 'django-runtime-json',
+    argv: ['python', '-I', 'fake.py', '--runtime'] }), /direct Python/);
+});
