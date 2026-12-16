@@ -51,3 +51,12 @@ this policy require source review; do not regenerate approvals blindly.
 Action dependencies use full commit SHAs. Dependabot proposes weekly updates for
 Actions, npm, Python requirements, and reference-container definitions. Updates
 must receive the same review and applicable CI qualification as other changes.
+
+## Retired manifest identities
+
+Manifest key retirement takes precedence over registration, explicit trust lists
+and environment configuration. On a retirement error, remove the affected
+identity from every trust store, provision a fresh operator-controlled Ed25519
+key and independently revalidate the source and evidence before signing again.
+Review prior manifests and any separate service that accepted the same identity.
+An updated verifier cannot revoke keys on older installations or other systems.

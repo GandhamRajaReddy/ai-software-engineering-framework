@@ -20,6 +20,20 @@ const TRUSTED_RELEASE_KEYS = new Set([
   'MCowBQYDK2VwAyEAJExf+487Ug1RDMpnd4memQVvWneZftlLzrpVEz2Ax9g='
 ]);
 
+// Retirement overrides every source of manifest trust. Hash canonical SPKI
+// so whitespace and alternate encodings cannot change a key's identity.
+function retired(key) {
+  const der = key.export({ format: 'der', type: 'spki' });
+  return crypto.createHash('sha256').update(der).digest('hex') ===
+    '9bfc8049c5792d2db6fb36559c5a2d165090360725e232eeb3f5f4e6a6f123e3';
+}
+
+function checkIdentity(compact) {
+  const key = crypto.createPublicKey({ key: Buffer.from(compact, 'base64'), format: 'der', type: 'spki' });
+  if (key.asymmetricKeyType !== 'ed25519' || retired(key)) throw new Error('Retired or unsupported manifest identity.');
+  return key;
+}
+
 class ManifestSigner {
   /**
    * Helper to strip PEM headers and whitespace to get compact key
@@ -37,6 +51,7 @@ class ManifestSigner {
    */
   static registerTrustedKey(publicKeyPemOrCompact) {
     const compact = this.compactKey(publicKeyPemOrCompact);
+    checkIdentity(compact);
     TRUSTED_RELEASE_KEYS.add(compact);
   }
 
@@ -95,7 +110,11 @@ class ManifestSigner {
     const payloadDigest = crypto.createHash('sha256').update(canonicalBytes).digest('hex');
     
     // Sign canonical bytes with Ed25519
-    const signature = crypto.sign(null, canonicalBytes, privateKeyPem);
+    const privateKey = privateKeyPem instanceof crypto.KeyObject ? privateKeyPem : crypto.createPrivateKey(privateKeyPem);
+    if (privateKey.asymmetricKeyType !== 'ed25519' || retired(crypto.createPublicKey(privateKey))) {
+      throw new Error('Retired or unsupported manifest identity.');
+    }
+    const signature = crypto.sign(null, canonicalBytes, privateKey);
     const signatureBase64 = signature.toString('base64');
 
     return {
@@ -182,6 +201,13 @@ class ManifestSigner {
       };
     }
 
+    let verifiedKey;
+    try {
+      verifiedKey = checkIdentity(meta.PublicKey);
+    } catch {
+      return { valid: false, reason: 'Retired or invalid manifest identity.' };
+    }
+
     // Verify source tree hash binding if provided
     if (expectedSourceTreeHash && meta.SourceTreeHash && meta.SourceTreeHash !== expectedSourceTreeHash) {
       return {
@@ -223,12 +249,9 @@ class ManifestSigner {
       };
     }
 
-    // Format PEM from compact public key
-    const pem = `-----BEGIN PUBLIC KEY-----\n${meta.PublicKey}\n-----END PUBLIC KEY-----`;
-
     try {
       const sigBuffer = Buffer.from(meta.Signature, 'base64');
-      const isValid = crypto.verify(null, canonicalBytes, pem, sigBuffer);
+      const isValid = crypto.verify(null, canonicalBytes, verifiedKey, sigBuffer);
 
       if (!isValid) {
         return { valid: false, reason: 'Cryptographic signature is mathematically invalid. Data or key has been modified.' };
