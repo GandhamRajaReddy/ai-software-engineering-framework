@@ -337,3 +337,22 @@ test('observation preflight waits for atomic lock publication but refuses persis
   assert.equal((await pending).passed, true);
   assert.equal(readEditorObservations(dir).length, 1);
 });
+
+test('credential markers in logs, reports and binary build outputs block evidence without leaking', async t => {
+  const dir = project(t);
+  const marker = 'redis://user:' + 'synthetic-value@localhost';
+  const run = args => observeEditorCommand(dir, { hostObservation: true, argv: ['node', 'probe.js'], ...args });
+  fs.writeFileSync(path.join(dir, 'probe.js'), `console.error('${marker}'); console.log('${marker}');`);
+  const record = await run({ kind: 'test', reportFormat: 'node-test-tap', report: 'stdout' });
+  assert.equal(record.passed, false);
+  assert.equal(record.error, 'sensitive-output');
+  assert.match(record.reportError, /sensitive/);
+  for (const file of [record.stdoutPath, record.stderrPath]) {
+    assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), '[REDACTED]');
+  }
+  fs.writeFileSync(path.join(dir, 'probe.js'), `require('fs').mkdirSync('dist'); require('fs').writeFileSync('dist/data.bin', '\\0${marker}');`);
+  const build = await run({ kind: 'build', reportFormat: 'build-files', report: 'dist' });
+  assert.equal(build.passed, false);
+  assert.match(build.reportError, /credential/);
+  assert.ok(!JSON.stringify([record, build]).includes(marker));
+});

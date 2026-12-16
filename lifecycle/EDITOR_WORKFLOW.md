@@ -456,3 +456,36 @@ The initializer uses project instruction bridges rather than assuming a reposito
 If automatic loading is unavailable in a specific client/version, explicitly attach the root `AI_ENTRYPOINT.md` and ask the coding agent to read it and follow the editor workflow. Confirm what the client actually loaded; attaching a file does not grant terminal or deployment access.
 
 CLI/bootstrap tests establish the generated files and local workflow behavior. They do not establish that a real Codex, Claude Code, Antigravity, or GitHub Copilot session has completed a website. That requires a retained trial in the actual editor, including its real browser/tool behavior and the generated product's acceptance results. Use the [native-editor qualification procedure](EDITOR_QUALIFICATION.md); a local coding-tool specimen does not establish a vendor-wide reliability rate.
+
+### Credential boundaries (ASEF-108)
+
+Installation and subsequent verification inspect current Git index blobs, including
+binary-marked files. Verification also blocks unignored local environment and
+ASEF state files exposed by nested Git rules. The scanner recognizes private key
+headers, common credential-bearing database and broker URLs, GitHub tokens and
+AWS access key IDs. Matching build paths or bytes and raw reports fail collection.
+Matching retained output streams are discarded and the observation fails. Remove
+the original tool output securely and rotate any exposed secret at its provider.
+Encoded content, arbitrary passwords, Git history, external transcripts, image
+layers, ignored files and secrets written directly by product code remain outside
+this pattern check. Use a restricted build context and separate history and image scans.
+
+A trusted POSIX supervisor can use `withServiceSecrets` from
+`engine/qualification/service-secrets.js`. Give each service a private 0700
+directory outside the product on an ephemeral filesystem under a separate account.
+Pass the service's exact key names, a trusted resolver returning Buffers, and a
+trusted runner. The runner receives only the corresponding file paths. Mount only
+those files read-only and await service shutdown before returning.
+
+```js
+await withServiceSecrets({
+  directory, projectDir, names: ['DB_PASSWORD'],
+  resolve: name => vault.readBytes(name),
+  run: files => superviseDatabaseClient(files.DB_PASSWORD)
+})
+```
+
+The helper removes temporary files on completion or exception. Restrict same-user
+access, clean up after host termination and revoke credentials at the provider.
+Deleting a file cannot invalidate a copied value or open handle. The helper
+does not grant approval or implement vault administration.

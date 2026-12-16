@@ -92,6 +92,11 @@ test('project exclusions preserve existing rules and forced staging blocks crede
   fs.writeFileSync(path.join(root, '.gitignore'), 'keep-me');
   require('../engine/editor/installer').installEditorProject(root);
   assert.equal(git('check-ignore', 'keep-me', '.env.production', 'api/.env.qa', '.env.example').trim().split('\n').length, 3);
+  fs.mkdirSync(path.join(root, 'api'));
+  fs.writeFileSync(path.join(root, 'api/.gitignore'), '!.env.qa\n');
+  fs.writeFileSync(path.join(root, 'api/.env.qa'), 'fixture');
+  assert.throws(() => require('../engine/editor/installer').verifyEditorInstallation(root), /nested ignore/);
+  fs.unlinkSync(path.join(root, 'api/.env.qa'));
   fs.writeFileSync(path.join(root, '.env.production'), 'fixture');
   git('add', '-f', '.env.production');
   assert.throws(() => checkProjectSecrets(root), /Git index/);
@@ -285,3 +290,49 @@ test('v2 replay requires a restarted image identity and retains no arbitrary mar
   assert.equal(records.find(r => r.status === 'EDITOR_CHECKS_PASSED').restartedWebImage, digest);
   assert.ok(!JSON.stringify(records).includes('untrusted fixture text'));
 });
+
+test('index scanning covers binary-marked blobs even after commit and worktree replacement', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-index-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root });
+  git('init', '-q');
+  const marker = 'github_pat_' + 'x'.repeat(50);
+  fs.writeFileSync(path.join(root, 'seed.bin'), '\0' + marker);
+  git('add', 'seed.bin');
+  fs.writeFileSync(path.join(root, 'seed.bin'), 'clean');
+  const blocked = () => assert.throws(() => checkProjectSecrets(root),
+    e => /staged/.test(e.message) && !e.message.includes(marker));
+  blocked();
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'synthetic');
+  blocked();
+  git('add', 'seed.bin');
+  checkProjectSecrets(root);
+});
+
+test('private service files are scoped and removed on rotation, failure and partial provision',
+  { skip: process.platform === 'win32' }, async t => {
+    const { withServiceSecrets } = require('../engine/qualification/service-secrets');
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'asef-private-')));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const projectDir = path.join(directory, 'product');
+    fs.mkdirSync(projectDir, { mode: 0o700 });
+    let prior;
+    for (const marker of ['first', 'second']) {
+      const options = { directory, projectDir, names: ['DB_PASSWORD'], resolve: () => Buffer.from(marker),
+        run(files) {
+          assert.deepEqual(Object.keys(files), ['DB_PASSWORD']);
+          assert.notEqual(files.DB_PASSWORD, prior);
+          prior = files.DB_PASSWORD;
+          assert.equal(fs.statSync(prior).mode & 0o777, 0o400);
+          assert.equal(fs.readFileSync(prior, 'utf8'), marker);
+        } };
+      await withServiceSecrets(options);
+      assert.equal(fs.existsSync(prior), false);
+      await assert.rejects(withServiceSecrets({ ...options, directory: projectDir }), /outside/);
+      await assert.rejects(withServiceSecrets({ ...options, run() { throw Error(marker); } }),
+        e => /execution failed/.test(e.message) && !e.message.includes(marker));
+      await assert.rejects(withServiceSecrets({ ...options, names: ['DB_PASSWORD', 'OTHER'],
+        resolve: name => name === 'OTHER' ? null : Buffer.from(marker) }), /provisioning/);
+      assert.deepEqual(fs.readdirSync(directory), ['product']);
+    }
+  });
