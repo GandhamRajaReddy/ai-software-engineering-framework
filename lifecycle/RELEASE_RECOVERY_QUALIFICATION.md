@@ -162,3 +162,12 @@ activation record and the same runtime identity on retry. Docker and routing
 are simulated in this test. The result covers a single local filesystem and
 observed broker exit. It does not establish distributed consensus or cancellation
 of operations already accepted by a remote daemon.
+
+The separate installed-package integration in `npm run test:production`
+runs on a disposable Docker host with the pinned runner image. During a real
+route switch it starts a competing CLI process against the same controller
+directory. That process must explicitly report lock contention before the
+original process is killed. Recovery must restore the old artifact over HTTP.
+A new promotion and retry must produce one authenticated activation for the
+approved replacement and preserve its container identity. Only the dedicated
+CI runner opts into restarting its own Docker daemon.

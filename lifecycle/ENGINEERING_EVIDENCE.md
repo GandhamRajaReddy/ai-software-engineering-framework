@@ -54,7 +54,7 @@ on an unchanged rerun after cancellation. Its cause remains unconfirmed.
 |108|Exercise restricted accounts, provider rotation and revocation. Audit history, images, logs and external tool retention before supplying real secrets.|
 |111, 115, 116|Build and independently qualify product adapters for async services, MERN, TypeScript and Spring. Require actual provider recovery, generated applications and hosted verification before widening admission.|
 |114|Obtain release approval, provenance and tag qualification, then verify a clean installation from the published bytes under the [release process](RELEASE_PROCESS.md).|
-|117|Repeat the contention fault with a live Docker host and independent controller processes before claiming end-to-end takeover. Multi-host leadership remains outside the single-host profile.|
+|117|The installed-package Docker rehearsal now tests competing processes at cutover. Require the corresponding Production Release Trust & Recovery job to pass on each revision. Multi-host leadership remains outside the single-host profile.|
 
 ## Evidence score for the future dynamic release
 

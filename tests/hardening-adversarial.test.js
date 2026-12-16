@@ -85,23 +85,26 @@ test('Adversarial Persistence: Empty Provenance Rejected, Mid-Stream Corruption 
   }
 });
 
-test('Worker Lease Fencing: Atomic Claim Contention and Stale-Worker Write/Completion Rejection', async () => {
+test('Worker Lease Fencing: Atomic Claim Contention and Stale-Worker Write/Completion Rejection', async t => {
   const dir = makeTmpDir('asef-adv-fence-');
   try {
     const taskRepo = new TaskRepository(dir);
     taskRepo.upsertTask({ id: 'TASK-FENCE', status: 'READY', title: 'Write Core Module' });
 
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
     // Worker A claims with 120ms TTL (fenceToken = 1)
     const claimA = taskRepo.claimLease('TASK-FENCE', 'worker-a', 120);
     assert.equal(claimA.acquired, true);
     assert.equal(claimA.fenceToken, 1);
 
-    // Worker B cannot claim while lease active
+    // Check both sides of expiry independently of filesystem latency.
+    now = claimA.lease.expiresAtMs - 1;
     const contentionB = taskRepo.claimLease('TASK-FENCE', 'worker-b', 5000);
     assert.equal(contentionB.acquired, false);
 
-    // Wait for Worker A lease expiration and let Worker B reclaim (fenceToken = 2)
-    await new Promise(r => setTimeout(r, 150));
+    // At the exact deadline worker B can reclaim (fenceToken = 2).
+    now = claimA.lease.expiresAtMs;
     taskRepo.reclaimExpiredLeases();
     const claimB = taskRepo.claimLease('TASK-FENCE', 'worker-b', 5000);
     assert.equal(claimB.acquired, true);
