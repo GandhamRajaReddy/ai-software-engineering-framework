@@ -179,11 +179,19 @@ test('installed production CLI authenticates operators and recovers immutable re
     const switchRoute = release.switchRoute.bind(release);
     release.switchRoute = value => {
       switchRoute(value);
-      if (value?.artifactDigest === process.argv[3]) process.kill(process.pid, 'SIGKILL');
+      if (value?.artifactDigest !== process.argv[3]) return;
+      // Freeze this controller at cutover while another installed CLI attempts promotion.
+      const contender = require('node:child_process').spawnSync(process.execPath,
+        [process.argv[4], 'deploy', 'promote', '--dir', process.argv[2]],
+        { encoding: 'utf8', timeout: 15000 });
+      if (contender.error || !contender.status || !/Production lock is unavailable/.test(contender.stderr)) {
+        throw new Error('Competing CLI did not report lock contention');
+      }
+      process.kill(process.pid, 'SIGKILL');
     };
     release.release().catch(error => { console.error(error.message); process.exitCode = 1; });
   `;
-  await assert.rejects(run(process.execPath, ['-e', interrupted, modulePath, work, secondArtifact], {
+  await assert.rejects(run(process.execPath, ['-e', interrupted, modulePath, work, secondArtifact, cli], {
     env: { ...process.env, ASEF_RELEASE_DIR: root }, timeout: 70000
   }), error => error.signal === 'SIGKILL');
   assert.ok(controller.readState().promotion, 'Interrupted cutover must remain recoverable in durable state.');
@@ -193,6 +201,15 @@ test('installed production CLI authenticates operators and recovers immutable re
   assert.equal(controller.readState().promotion, null);
   await command('promote');
   assert.equal((await fetch(url)).headers.get('x-asef-artifact'), secondArtifact);
+
+  const committed = controller.readState().active;
+  await command('promote');
+  assert.equal(controller.readState().active.containerId, committed.containerId);
+  const events = fs.readFileSync(path.join(root, 'release-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const activations = events.filter(event => event.type === 'RELEASE_ACTIVE' && event.artifactDigest === secondArtifact);
+  assert.equal(activations.length, 1);
+  assert.equal(verifyEnvelope(activations[0], evidenceKey), true);
+  assert.equal(activations[0].evidenceHmac, committed.authorityHmac);
 
   if (process.env.ASEF_TEST_DOCKER_RESTART === '1') {
     // Opt in only on the dedicated disposable CI host, never an ordinary developer Docker daemon.
