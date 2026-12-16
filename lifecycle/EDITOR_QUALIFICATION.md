@@ -141,3 +141,47 @@ must never be uploaded. The subsequent signed journey starts from a reset fixtur
 This covers same-cluster logical restore with existing roles and a duplicate
 reservation by one owner. Cross-host recovery, competing rental intervals,
 off-site backups and measured production recovery objectives require separate trials.
+
+## Supervised HTTPS staging (ASEF-106, experimental)
+
+Use only a separately authorized, disposable deployment of the Django profile.
+The verifier mutates real test data. A trusted operator must pin the canonical DNS
+origin, deployment ID, immutable image digest and distinct Ed25519 host and review
+keys outside the product. Configure network egress to that origin only. Supply
+synthetic sessions on that host, a trusted TLS chain for Node and Playwright, and
+a protected loopback tunnel to the read-only observer database on the same
+deployment. Never give the product the host signing key or trust its self-report.
+
+```js
+// Both parties independently pin the same staging configuration.
+const staging = { origin, image, rollout, hostKey }
+const pending = issueReview({ projectDir, reviewerFile, staging }, publicKey)
+// On the protected verifier, after receiving the challenge
+const envelope = await runStagingReview({
+  projectDir, reviewerFile, fixtureDir, python, privateKey, staging,
+  challenge: pending.challenge
+})
+// On the relying side
+const observed = pending.consume(envelope)
+```
+
+The independent host agent handles GET at
+`/.well-known/asef-runtime?nonce=<64 lowercase hex>`. Inspect the actual serving
+image, health and rollout, and resolve source and build hashes from verified build
+provenance. Refuse unknown mappings. Return HTTP 200 with only the 128 lowercase
+hex characters of the Ed25519 signature over UTF-8 JSON.stringify of these
+ordered fields. The host fingerprint is SHA-256 of the DER SPKI in lowercase hex.
+
+```js
+({ schemaVersion: 1, purpose: 'asef-serving-host', nonce,
+   origin, image, rollout, host, source, build, healthy: true })
+```
+
+The verifier checks different nonces before and after the reviewed browser, API
+and database operations. The relying process verifies both signatures. For a
+rollback drill restore the prior deployment under a fresh rollout ID, provision
+clean test accounts and repeat with the prior pinned inputs and a fresh challenge.
+Retain both verdicts and the operator recovery log. The editor static observer
+cannot assert this state. Production approval stays separate. CI covers a local
+TLS agent and disposable journeys separately. No public host, external rollback
+or provider integration is qualified by these tests.

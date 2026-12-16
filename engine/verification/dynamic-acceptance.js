@@ -10,6 +10,8 @@ const { validateDynamicContract } = require('../editor/architecture');
 const { computeEditorSourceHash } = require('../editor/observations');
 const { prepareEditorReport, parseEditorReport, validateReportTimes } = require('../editor/reports');
 
+const { stagingBinding, verifyServingHost, checkHostSignature } = require('../deployment/dynamic-staging');
+
 const probe = path.resolve(__dirname, '../editor/postgres_journey.py');
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
 const encode = value => Buffer.from(JSON.stringify(value));
@@ -17,7 +19,7 @@ function check(value, reason) {
   if (!value) throw new Error('Dynamic verifier: ' + reason);
 }
 
-function inputs({ projectDir, reviewerFile }) {
+function inputs({ projectDir, reviewerFile, staging }) {
   const root = fs.realpathSync(projectDir);
   const review = readReviewerFile(root, reviewerFile);
   validateDynamicContract(review.contract);
@@ -31,6 +33,10 @@ function inputs({ projectDir, reviewerFile }) {
     probe: hash(fs.readFileSync(probe)), cases: review.contract.journeys.map(j => ({
       id: j.id, operations: j.steps?.map(s => s.id) || ['increment']
     })) };
+  if (staging !== undefined) {
+    identity.authority = 'asef-https-staging-review';
+    identity.staging = stagingBinding(staging);
+  }
   return { review, scripts, identity };
 }
 
@@ -39,6 +45,7 @@ function inputs({ projectDir, reviewerFile }) {
 function issueReview(options, publicKey) {
   check(publicKey?.type === 'public' && publicKey.asymmetricKeyType === 'ed25519', 'expected Ed25519 public key');
   const expected = { ...inputs(options).identity, nonce: crypto.randomBytes(32).toString('hex') };
+  if (expected.staging) check(!publicKey.equals(options.staging.hostKey), 'use separate host and review keys');
   const expires = Date.now() + 300000;
   let used = false;
   return {
@@ -50,14 +57,37 @@ function issueReview(options, publicKey) {
         crypto.verify(null, encode(verdict), publicKey, Buffer.from(signature, 'hex')), 'invalid signature');
       check(isDeepStrictEqual(verdict.challenge, expected) && verdict.passed === true &&
         isDeepStrictEqual({ ...inputs(options).identity, nonce: expected.nonce }, expected), 'stale or substituted inputs');
+      if (expected.staging) {
+        const hosts = ['before', 'after'].map((phase, i) =>
+          checkHostSignature(options.staging, expected, phase, verdict.hosts?.[i]?.signature));
+        check(isDeepStrictEqual(hosts, verdict.hosts), 'invalid host evidence');
+      }
       used = true;
       return verdict;
     }
   };
 }
 
-function runReview({ projectDir, reviewerFile, fixtureDir, python, privateKey, challenge }) {
-  const options = { projectDir, reviewerFile };
+function runReview(options) {
+  check(options.staging === undefined, 'use runStagingReview for HTTPS');
+  return executeReview(options);
+}
+
+async function runStagingReview(options) {
+  const { staging, challenge, privateKey } = options;
+  const expected = inputs(options).identity;
+  check(staging &&
+    isDeepStrictEqual({ ...expected, nonce: challenge.nonce }, challenge), 'staging challenge mismatch');
+  check(privateKey?.type === 'private' && privateKey.asymmetricKeyType === 'ed25519' &&
+    !crypto.createPublicKey(privateKey).equals(staging.hostKey), 'use separate host and review keys');
+  const before = await verifyServingHost(staging, challenge, 'before');
+  const verdict = executeReview(options);
+  const after = await verifyServingHost(staging, challenge, 'after');
+  return sign({ ...verdict, hosts: [before, after] }, privateKey);
+}
+
+function executeReview(options) {
+  const { projectDir, reviewerFile, fixtureDir, python, privateKey, challenge, staging } = options;
   const { review, scripts, identity } = inputs(options);
   check(privateKey?.type === 'private' && privateKey.asymmetricKeyType === 'ed25519', 'expected dedicated signing key');
   check(/^[a-f0-9]{64}$/.test(challenge.nonce) &&
@@ -70,7 +100,7 @@ function runReview({ projectDir, reviewerFile, fixtureDir, python, privateKey, c
   const dir = fs.statSync(cwd);
   check(dir.isDirectory() && dir.uid === process.getuid() && !(dir.mode & 0o077), 'private fixture directory required');
   const started = new Date().toISOString();
-  const result = spawnSync(python, ['-I', probe, '--reviewed'], {
+  const result = spawnSync(python, ['-I', probe, '--reviewed', ...(staging ? [identity.staging.origin] : [])], {
     cwd, input: review.bytes, timeout: 180000, killSignal: 'SIGKILL', maxBuffer: 2097152,
     env: { PATH: '/usr/bin:/bin', HOME: cwd, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ||
       path.join(require('node:os').homedir(), '.cache/ms-playwright') }
@@ -98,7 +128,11 @@ function runReview({ projectDir, reviewerFile, fixtureDir, python, privateKey, c
   }
   check(isDeepStrictEqual(inputs(options).identity, identity), 'inputs changed during execution');
   const verdict = { challenge, started, finished, passed: true, reportDigest: hash(result.stdout) };
+  return staging ? verdict : sign(verdict, privateKey);
+}
+
+function sign(verdict, privateKey) {
   return { verdict, signature: crypto.sign(null, encode(verdict), privateKey).toString('hex') };
 }
 
-module.exports = { issueReview, runReview };
+module.exports = { issueReview, runReview, runStagingReview };

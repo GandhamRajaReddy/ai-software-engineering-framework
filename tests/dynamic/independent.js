@@ -18,6 +18,15 @@ try {
     console.log('External verifier rejected a rolled-back write.');
   } else {
     const envelope = run();
+    const staging = { origin: 'https://stage.example.test', image: 'sha256:' + 'a'.repeat(64),
+      rollout: 'trial', hostKey: publicKey };
+    assert.throws(() => issueReview({ ...options, staging }, publicKey), /separate host/);
+    staging.hostKey = generateKeyPairSync('ed25519').publicKey;
+    const remote = issueReview({ ...options, staging }, publicKey);
+    const verdict = { ...envelope.verdict, challenge: remote.challenge };
+    const signature = require('node:crypto').sign(null, Buffer.from(JSON.stringify(verdict)), privateKey).toString('hex');
+    assert.throws(() => remote.consume({ verdict, signature }), /host identity/);
+    assert.throws(() => runReview({ ...options, staging }), /runStagingReview/);
     assert.throws(() => consume({ ...envelope, verdict: { ...envelope.verdict, passed: false } }), /signature/);
     assert.throws(() => issueReview(options, publicKey).consume(envelope), /substituted/);
     assert.throws(() => issueReview(options, generateKeyPairSync('ed25519').publicKey).consume(envelope), /signature/);

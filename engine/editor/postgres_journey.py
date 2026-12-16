@@ -1,4 +1,4 @@
-"""Local disposable fixture only. Never emit fixture values or browser logs."""
+"""Disposable local or supervisor-authorized HTTPS fixture only. Never emit fixture values or browser logs."""
 import hashlib
 import json
 import os
@@ -35,7 +35,7 @@ def config():
 
 
 def observe(browser, db, settings, case):
-    origin = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
+    origin = settings["origin"]
     endpoint = origin + case["api"]
     query = sql.SQL("SELECT {} FROM public.{} WHERE {} = %s").format(
         *(sql.Identifier(case[key]) for key in ("quantity", "table", "owner"))
@@ -123,7 +123,7 @@ class TransitionMismatch(Exception):
 
 def transition(browser, db, settings, case):
     """Assert the targeted row and the other account after every API operation."""
-    origin = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
+    origin = settings["origin"]
     owner, other = int(settings["OWNER_ID"]), int(settings["OTHER_OWNER_ID"])
     require(owner != other and settings["SESSION_ID"] != settings["OTHER_SESSION_ID"])
     query = sql.SQL("SELECT {} FROM public.{} WHERE {} = %s").format(
@@ -160,7 +160,7 @@ def transition(browser, db, settings, case):
         csrf = next((c["value"] for c in context.cookies() if c["name"] == "csrftoken"), "")
         check(step["before"])
         result = context.request.fetch(origin + step["api"], method=step["method"],
-                                       headers={"X-CSRFToken": csrf}, max_redirects=0, timeout=5000,
+                                       headers={"X-CSRFToken": csrf, "Origin": origin}, max_redirects=0, timeout=5000,
                                        data=None if step["method"] == "GET" else step["body"])
         require(result.status == step["status"])
         actual = result.json()[step["field"]]
@@ -204,7 +204,7 @@ def runtime(playwright, db, settings, cases, raw):
         rows = db.execute("SELECT applied FROM public.django_migrations WHERE app=%s AND name=%s",
                           migration.split(".")).fetchmany(2)
         require(len(rows) == 1 and rows[0][0] is not None)
-    origin = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
+    origin = settings["origin"]
     results = []
     for case in cases:
         last = case["steps"][-1] if "steps" in case else case
@@ -249,7 +249,15 @@ def editor_input():
 
 def main():
     settings = config()
-    external = sys.argv[1:] == ["--reviewed"]
+    external = sys.argv[1:2] == ["--reviewed"] and len(sys.argv) in (2, 3)
+    if external and len(sys.argv) == 3:
+        from urllib.parse import urlsplit
+        target = urlsplit(sys.argv[2])
+        require(target.scheme == "https" and target.hostname and not target.username
+                and sys.argv[2] == "https://" + target.netloc)
+        settings["origin"] = sys.argv[2]
+    else:
+        settings["origin"] = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
     if external:
         raw = sys.stdin.buffer.read(131073)
         require(0 < len(raw) <= 131072)
