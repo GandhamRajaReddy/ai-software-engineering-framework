@@ -64,6 +64,49 @@ function admit(decision, scope, ids, reviewedStatic) {
   return { stack, profile, capabilities, ranking, evidence: adapter?.evidence ?? null };
 }
 
+const identifier = value => typeof value === 'string' && /^[a-z_][a-z0-9_]{0,62}$/.test(value);
+const route = value => typeof value === 'string' && /^\/[a-zA-Z0-9_/-]{0,255}$/.test(value) && !value.includes('//');
+const scalar = value => Number.isSafeInteger(value) || typeof value === 'boolean' ||
+  (typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(value));
+function exact(value, keys) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function validateTransition(j) {
+  requireCondition(exact(j, ['id','page','table','owner','column','display','steps']) &&
+    route(j.page) && [j.table,j.owner,j.column,j.display].every(identifier) && j.column !== j.owner &&
+    Array.isArray(j.steps) && j.steps.length >= 4 && j.steps.length <= 32, 'invalid transition journey.');
+  const seen = new Set();
+  const denials = new Set();
+  let changed = false;
+  let previous;
+  for (const step of j.steps) {
+    requireCondition(exact(step, ['id','actor','method','api','body','status','field','equals','before','after']) &&
+      typeof step.id === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(step.id) && !seen.has(step.id) &&
+      ['owner','other','anonymous'].includes(step.actor) && ['GET','POST','PATCH','PUT','DELETE'].includes(step.method) &&
+      route(step.api) && identifier(step.field) && [step.equals,step.before,step.after].every(scalar) &&
+      step.body && typeof step.body === 'object' && !Array.isArray(step.body) &&
+      Object.keys(step.body).length <= (step.method === 'GET' ? 0 : 16) &&
+      Object.entries(step.body).every(([key,value]) => identifier(key) && scalar(value)) &&
+      Number.isInteger(step.status) && (step.status >= 200 && step.status < 300 || step.status >= 400 && step.status < 500) &&
+      (previous === undefined || step.before === previous), 'invalid step or discontinuous state.');
+    seen.add(step.id);
+    previous = step.after;
+    if (step.actor !== 'owner') {
+      requireCondition([401,403].includes(step.status), 'non-owner operation must be denied.');
+      denials.add(step.actor);
+    }
+    if (step.before !== step.after) {
+      requireCondition(step.method !== 'GET' && step.status < 300, 'reads and rejected requests must preserve state.');
+      changed = true;
+    }
+  }
+  const last = j.steps.at(-1);
+  requireCondition(denials.size === 2 && changed && last.method === 'GET' && last.status === 200 &&
+    last.equals === last.after, 'require anonymous and other-user denials, a transition and fresh owner read.');
+}
+
 function validateJourneys(decision, ids) {
   const { journeys } = decision;
   requireCondition(Array.isArray(journeys) && journeys.length > 0 && journeys.length <= 32 &&
@@ -73,6 +116,11 @@ function validateJourneys(decision, ids) {
     ui.length + journeys.length === ids.length && ui.every(id => ids.includes(id) && !journeys.some(j => j.id === id)),
     'classify every requirement as a persistent journey or browserOnly.');
   for (const j of journeys) {
+    if (Object.hasOwn(j, 'steps')) {
+      requireCondition(ids.includes(j.id), 'unknown transition requirement.');
+      validateTransition(j);
+      continue;
+    }
     requireCondition(Object.keys(j).length === 8 && ids.includes(j.id) && [j.page, j.api].every(route => typeof route === 'string' &&
       /^\/[a-zA-Z0-9_/-]*$/.test(route) && !route.includes('//')) &&
       ['table','owner','quantity','button','display'].every(key => typeof j[key] === 'string' && /^[a-z_][a-z0-9_]{0,62}$/.test(j[key])),
@@ -83,12 +131,13 @@ function validateJourneys(decision, ids) {
 function validateDynamicContract(contract) {
   requireCondition(contract && typeof contract === 'object', 'invalid dynamic reviewer contract.');
   const { requirementIds } = contract;
-  requireCondition(contract.schemaVersion === 1 && contract.profile === 'python-react-postgres-single-host-v1' &&
+  requireCondition([1,2].includes(contract.schemaVersion) && contract.profile === 'python-react-postgres-single-host-v1' &&
     Object.keys(contract).every(key => ['schemaVersion','profile','requirementIds','journeys','browserOnly'].includes(key)) &&
     Array.isArray(requirementIds) && requirementIds.length > 0 && requirementIds.length <= 256 &&
     requirementIds.every(id => typeof id === 'string' && /^REQ-\d{3,}$/.test(id)) &&
     new Set(requirementIds).size === requirementIds.length, 'invalid dynamic reviewer contract.');
   validateJourneys(contract, requirementIds);
+  requireCondition(contract.journeys.some(j => j.steps) === (contract.schemaVersion === 2), 'transition journeys require reviewer schema v2.');
 }
 
 function enforceReview(input, contract) {
@@ -106,6 +155,17 @@ function verifyArchitecture(decision, verification, records, build) {
   for (const r of selected) {
     if (r.report.format !== 'postgres-journey-json') continue;
     requireCondition(r.report.summary.contractDigest === decision.contractDigest, 'journey contract changed since observation.');
+    const summary = r.report.summary;
+    if (decision.reviewerDigest || summary.reviewerDigest) {
+      requireCondition(decision.reviewerDigest && summary.reviewerDigest === decision.reviewerDigest &&
+        summary.cases.length === decision.journeys.length, 'reviewer identity or journey count mismatch.');
+      for (const [index, journey] of decision.journeys.entries()) {
+        const item = summary.cases[index];
+        requireCondition(item.id === 'postgres:' + journey.id && item.status === 'passed' &&
+          require('node:util').isDeepStrictEqual(item.steps, journey.steps?.map(step => step.id)),
+        'executed steps differ from reviewed cases.');
+      }
+    }
     const scripts = new Set(build.files.filter(file => /\.m?js$/i.test(file.path)).map(file => file.sha256));
     for (const item of r.report.summary.cases) {
       requireCondition(item.scripts.length && item.scripts.every(hash => scripts.has(hash)), 'served scripts differ from the latest build.');

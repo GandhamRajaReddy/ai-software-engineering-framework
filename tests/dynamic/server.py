@@ -20,7 +20,7 @@ django.setup()
 from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.wsgi import get_wsgi_application
-from django.db import connection
+from django.db import connection, transaction
 from django.http import HttpResponse
 from django.test import Client
 from django.urls import path
@@ -32,7 +32,8 @@ from rest_framework.response import Response
 
 @ensure_csrf_cookie
 def home(request):
-    return HttpResponse('<!doctype html><html lang="en"><title>Cart</title><main id="app"></main><script src="/app.js"></script></html>')
+    mode = 'local' if Path('.data/ui-only').exists() else 'server'
+    return HttpResponse(f'<!doctype html><html lang="en"><title>Cart</title><main id="app" data-mode="{mode}"></main><script src="/app.js"></script></html>')
 
 
 @api_view(["GET", "POST"])
@@ -52,7 +53,24 @@ def cart(request):
     return Response({"quantity": count})
 
 
-urlpatterns = [path("", home), path("api/cart/", cart),
+@api_view(["GET", "POST"])
+def book(request):
+    if not request.user.is_authenticated or request.user.pk != user.pk:
+        return Response({"code": "denied"}, status=403)
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute("SELECT state FROM booking WHERE owner_id=%s FOR UPDATE", [request.user.pk])
+        state = cursor.fetchone()[0]
+        if request.method == "POST":
+            if state != "open" or request.data.get("action") != "reserve":
+                return Response({"code": "conflict"}, status=409)
+            cursor.execute("UPDATE booking SET state='reserved' WHERE owner_id=%s", [request.user.pk])
+            state = "reserved"
+            if Path(".data/rollback").exists():
+                transaction.set_rollback(True)
+    return Response({"state": state})
+
+
+urlpatterns = [path("booking/", home), path("api/book/", book), path("", home), path("api/cart/", cart),
                path("app.js", lambda request: HttpResponse(Path("dist/app.js").read_bytes(), content_type="text/javascript"))]
 
 call_command("migrate", verbosity=0)
@@ -64,11 +82,13 @@ other_client = Client()
 other_client.force_login(other)
 reader = secrets.token_hex(24)
 with connection.cursor() as cursor:
+    cursor.execute("CREATE TABLE booking (owner_id integer PRIMARY KEY, state text NOT NULL)")
+    cursor.execute("INSERT INTO booking VALUES (%s, 'open'), (%s, 'unavailable')", [user.pk, other.pk])
     cursor.execute("CREATE TABLE cart (owner_id integer PRIMARY KEY, quantity integer NOT NULL)")
     cursor.execute("INSERT INTO cart VALUES (%s, 0)", [user.pk])
     cursor.execute("INSERT INTO cart VALUES (%s, 91)", [other.pk])
     cursor.execute("CREATE ROLE asef_reader LOGIN PASSWORD '" + reader + "'")
-    cursor.execute("GRANT SELECT ON cart TO asef_reader")
+    cursor.execute("GRANT SELECT ON cart, booking TO asef_reader")
 
 with make_server("127.0.0.1", 0, get_wsgi_application()) as server:
     with open(".env.asef-test", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as config:

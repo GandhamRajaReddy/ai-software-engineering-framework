@@ -117,6 +117,86 @@ def observe(browser, db, settings, case):
     return dict(id=case["id"], ownership=True, scripts=sorted(first_scripts.union(scripts)), denied=True, mutation=True, persisted=True, fresh=True)
 
 
+class TransitionMismatch(Exception):
+    pass
+
+
+def transition(browser, db, settings, case):
+    """Assert the targeted row and the other account after every API operation."""
+    origin = "http://127.0.0.1:" + str(int(settings["HTTP_PORT"]))
+    owner, other = int(settings["OWNER_ID"]), int(settings["OTHER_OWNER_ID"])
+    require(owner != other and settings["SESSION_ID"] != settings["OTHER_SESSION_ID"])
+    query = sql.SQL("SELECT {} FROM public.{} WHERE {} = %s").format(
+        *(sql.Identifier(case[key]) for key in ("column", "table", "owner"))
+    )
+
+    def read(account):
+        rows = db.execute(query, (account,)).fetchmany(2)
+        require(len(rows) == 1)
+        return rows[0][0]
+
+    sentinel = read(other)
+
+    def check(value):
+        if read(other) != sentinel:
+            raise OwnershipMismatch()
+        actual = read(owner)
+        if type(actual) is not type(value) or actual != value:
+            raise TransitionMismatch()
+
+    def session(actor):
+        context = browser.new_context(service_workers="block")
+        if actor != "anonymous":
+            key = "SESSION_ID" if actor == "owner" else "OTHER_SESSION_ID"
+            context.add_cookies([dict(name="sessionid", value=settings[key], url=origin, httpOnly=True)])
+        return context
+
+    passed = []
+    for step in case["steps"]:
+        check(step["before"])
+        context = session(step["actor"])
+        page_url = origin + case["page"]
+        require(context.request.get(page_url, max_redirects=0, timeout=5000).ok)
+        csrf = next((c["value"] for c in context.cookies() if c["name"] == "csrftoken"), "")
+        check(step["before"])
+        result = context.request.fetch(origin + step["api"], method=step["method"],
+                                       headers={"X-CSRFToken": csrf}, max_redirects=0, timeout=5000,
+                                       data=None if step["method"] == "GET" else step["body"])
+        require(result.status == step["status"])
+        actual = result.json()[step["field"]]
+        require(type(actual) is type(step["equals"]) and actual == step["equals"])
+        check(step["after"])
+        context.close()
+        passed.append(dict(id=step["id"], status="passed"))
+
+    # A clean browser must render the committed value from the reviewed read API.
+    from playwright.sync_api import expect
+    context = session("owner")
+    scripts = []
+
+    def capture(response):
+        if response.request.resource_type == "script" and response.ok:
+            require(len(scripts) < 128)
+            scripts.append(hashlib.sha256(response.body()).hexdigest())
+
+    context.route("**/*", lambda route: route.continue_()
+                  if route.request.url.startswith(origin + "/") else route.abort())
+    page = context.new_page()
+    page.on("response", capture)
+    page.set_default_timeout(8000)
+    last = case["steps"][-1]
+    with page.expect_response(lambda r: r.url == origin + last["api"] and r.request.method == "GET") as readback:
+        require(page.goto(page_url).ok)
+    require(readback.value.status == 200)
+    value = readback.value.json()[last["field"]]
+    require(type(value) is type(last["after"]) and value == last["after"])
+    expect(page.get_by_test_id(case["display"])).to_have_text(str(value).lower() if isinstance(value, bool) else str(value))
+    require(scripts)
+    context.close()
+    check(last["after"])
+    return dict(id=case["id"], steps=passed, scripts=sorted(set(scripts)))
+
+
 def main():
     settings = config()
     raw = Path(".asef/editor/artifacts/architecture.json").read_bytes()
@@ -124,6 +204,16 @@ def main():
     require(state["currentStage"] == 5)
     require(hashlib.sha256(raw).hexdigest() == state["stages"][2]["artifacts"]["architecture.json"])
     cases = json.loads(raw)["journeys"]
+    binding = dict(schemaVersion=1)
+    if any("steps" in case for case in cases):
+        policy = state["acceptancePolicy"]
+        reviewed = Path(policy["path"]).read_bytes()
+        digest = hashlib.sha256(reviewed).hexdigest()
+        require(digest == policy["sha256"] == state["stages"][2]["architecture"]["reviewerDigest"])
+        contract = json.loads(reviewed)
+        require(contract["schemaVersion"] == 2 and contract["journeys"] == cases)
+        cases = contract["journeys"]
+        binding = dict(schemaVersion=2, reviewerDigest=digest)
     require(0 < len(cases) <= 32)
     with psycopg.connect(host="127.0.0.1", port=int(settings["DB_PORT"]),
                          dbname="asef_test", user="asef_reader", password=settings["DB_PASSWORD"],
@@ -131,9 +221,10 @@ def main():
                          options="-c default_transaction_read_only=on -c statement_timeout=5000") as db:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path="/usr/bin/chromium" if Path("/usr/bin/chromium").is_file() else None)
-            results = [observe(browser, db, settings, case) for case in cases]
+            results = [(transition if "steps" in case else observe)(browser, db, settings, case)
+                       for case in cases]
             browser.close()
-    print(json.dumps(dict(schemaVersion=1, contractDigest=hashlib.sha256(raw).hexdigest(),
+    print(json.dumps(dict(**binding, contractDigest=hashlib.sha256(raw).hexdigest(),
                           generated_at=datetime.now(timezone.utc).isoformat(), results=results)))
 
 

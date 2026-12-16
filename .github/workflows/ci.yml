@@ -313,6 +313,8 @@ jobs:
           python -m pip install -r tests/dynamic/requirements.txt
           python -m playwright install chromium
           npm run test:dynamic
+      - name: Replay a protected v2 booking and cart contract
+        run: /usr/bin/python3 tests/dynamic/review.py
       - name: Retain complete specimen results, including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
