@@ -6,6 +6,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { FileLock } = require('../persistence/persistence-adapter');
 const { containsCredential } = require('./secret-policy');
 const { SOURCE_EXCLUSIONS } = require('./observations');
+const { meter } = require('./native-usage');
 const active = new Set();
 const digest = data => createHash('sha256').update(data).digest('hex');
 const excluded = new Set(SOURCE_EXCLUSIONS.map(name => name.toLowerCase()));
@@ -60,10 +61,12 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
       const item = { id: task.id, skillBundle: task.skillBundle, outcome: 'pending' };
       record.tasks.push(item);
       return async () => {
+        const payload = structuredClone({ lease, binding, task, contract, files });
+        const usage = meter(payload);
         item.startedAt = new Date().toISOString();
         try {
           const result = await Promise.race([
-            run(structuredClone({ lease, binding, task, contract, files }), controller.signal), deadline
+            run(payload, controller.signal, usage.report), deadline
           ]);
           if (result?.lease !== lease || result?.binding !== binding || result?.id !== task.id ||
               !result.files || Object.keys(result.files).length !== task.files.length ||
@@ -79,7 +82,10 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
         } catch {
           item.outcome = 'rejected';
           throw new Error('Task output rejected: ' + task.id);
-        } finally { item.finishedAt = new Date().toISOString(); }
+        } finally {
+          item.usage = usage.finish();
+          item.finishedAt = new Date().toISOString();
+        }
       };
     });
     let groups = [];

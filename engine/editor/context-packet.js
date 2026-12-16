@@ -136,4 +136,11 @@ function getEditorContextPacket(projectDir, { additionalSkills = [], budgetBytes
   return buildContextPacket(context, { budgetBytes });
 }
 
-module.exports = { buildContextPacket, getEditorContextPacket };
+function meterContextPacket(packet) {
+  if (packet?.mode !== 'native-editor-context-packet' || packet.usage?.packetBytes !== serializedBytes(packet)) {
+    throw new Error('Expected a measured native editor packet.');
+  }
+  return require('./native-usage').meter(packet, true);
+}
+
+module.exports = { buildContextPacket, getEditorContextPacket, meterContextPacket };

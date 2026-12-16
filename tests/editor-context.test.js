@@ -92,3 +92,31 @@ test('context packets refuse references outside the product and linked source in
   fs.linkSync(path.join(f.root, 'real.js'), path.join(f.root, 'gallery.js'));
   assert.throws(() => buildContextPacket(f.context), /link|regular/i);
 });
+
+test('native usage separates emitted bytes from client counters and rejects duplicate or late settlement', t => {
+  const { meterContextPacket } = require('../engine/editor/context-packet');
+  const { summarizeUsage } = require('../engine/editor/native-usage');
+  const packet = buildContextPacket(fixture(t).context);
+  const meter = meterContextPacket(packet);
+  const receipt = { client: 'codex', invocationId: 'private-synthetic-id', inputTokens: 12, outputTokens: 9, costMicrosUsd: 0 };
+  for (const patch of [{ client: 'model' }, { prompt: 'never store' }, { inputTokens: 1.5 }, { outputTokens: -1 }]) {
+    assert.throws(() => meter.report({ ...receipt, ...patch }));
+  }
+  meter.report(receipt);
+  assert.throws(() => meter.report(receipt));
+  const sample = meter.finish();
+  assert.equal(sample.payloadBytes, packet.usage.packetBytes);
+  assert.ok(!JSON.stringify(sample).includes(receipt.invocationId));
+  assert.equal(packet.usage.providerTokens, null);
+  const partial = meterContextPacket(packet);
+  partial.report({ client: 'codex', invocationId: 'next', inputTokens: 4 });
+  const observations = [sample, partial.finish()];
+  assert.deepEqual(summarizeUsage(observations), { calls: 2, receipts: 2, payloadBytes: 2 * sample.payloadBytes,
+    inputTokens: 16, outputTokens: null, costMicrosUsd: null });
+  const unknown = meterContextPacket(packet);
+  assert.equal(summarizeUsage([...observations, unknown.finish()]).inputTokens, null);
+  assert.throws(() => unknown.report(receipt));
+  assert.throws(() => summarizeUsage([sample, sample]));
+  assert.throws(() => summarizeUsage([sample, { ...observations[1], inputTokens: Number.MAX_SAFE_INTEGER }]));
+  assert.throws(() => meterContextPacket({ ...packet, goal: 'changed' }));
+});
