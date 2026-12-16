@@ -624,9 +624,14 @@ function dispatchEditorBatch(projectDir, options) {
     if (context.currentStage !== 4 || context.blockers.length || !context.readyBatch.length) {
       fail('Dispatch requires current unblocked stage 4 tasks.');
     }
+    const approved = new Map();
     const tasks = context.readyBatch.map(task => {
       const skills = [...new Set([...context.stage.skills, ...architecture.skillsFor(context.architecture, 4), ...task.skills])];
-      return { ...task, skills, skillBundle: resolveSkills(p, skills).skillBundleDigest };
+      const bundle = resolveSkills(p, skills);
+      // Keep the exact screened snapshot in the coordinator, never reopen client paths.
+      approved.set(task.id, new Map(bundle.skills.map(skill => [skill.dirName, skill.rawContent])));
+      const skillManifest = bundle.skills.map(skill => ({ dir: skill.dirName, sha256: skill.sha256 }));
+      return { ...task, skills, skillBundle: bundle.skillBundleDigest, skillManifest };
     });
     const contract = text(fs.readFileSync(artifact(p, '02_architecture_spec.md').path, 'utf8'));
     const binding = sha256(JSON.stringify([p.frameworkDigest, observations.computeEditorSourceHash(p.projectDir),
@@ -639,7 +644,7 @@ function dispatchEditorBatch(projectDir, options) {
       if (bytes > 8 * 1024 * 1024) fail('Dispatch input exceeds batch limit.');
       return text(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(filename)));
     };
-    return { tasks, contract, binding, read };
+    return { tasks, contract, binding, read, approved };
   });
   return dispatch(p, options, snapshot, binding => {
     if (snapshot().binding !== binding) fail('Stale task dispatch.');

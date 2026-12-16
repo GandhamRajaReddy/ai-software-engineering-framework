@@ -516,13 +516,24 @@ explicitly supports parallel execution and separate workspaces.
 const proposal = await dispatchEditorBatch(projectDir, {
   client: { parallel: supportsParallel, isolatedWorkspaces: supportsIsolation },
   timeoutMs: 300000,
-  async run({ lease, binding, task, contract, files }, signal) {
-    // Resolve task.skills against the pinned bundle. Send only approved inputs.
-    const updated = await isolatedClient.edit({ task, contract, files }, signal)
+  async run({ lease, binding, task, contract, files }, signal, report, readSkill) {
+    const guidance = task.skillManifest.map(({ dir }) => ({ id: dir, text: readSkill(dir) }))
+    const updated = await isolatedClient.edit({ task, contract, files, guidance }, signal)
     return { lease, binding, id: task.id, files: updated }
   }
 })
 ```
+
+The fourth callback argument resolves an exact skill ID from the screened
+snapshot for that task, including transitive dependencies. The manifest lists
+IDs in dependency order and binds their SHA-256 digests to the dispatch.
+Use the reader within the adapter call, before abort. Each task permits up to
+64 successful reads totaling at most 1 MiB. Repeated reads count again.
+Existing adapters can omit this argument. In the local dispatch record,
+`skillReads` lists IDs, digests and UTF-8 byte counts, including reads before
+a failed edit. An empty list means no retrieval through this API. Reading a
+skill does not prove the model followed it. These bytes are separate from
+the initial payload size and from client-reported token usage.
 
 Each worker gets a separate virtual workspace of declared UTF-8 files. Null
 means a new file. Return the complete map of owned files as text. No extra
