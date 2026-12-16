@@ -7,21 +7,27 @@ import { MongoClient } from 'mongodb';
 import { serve } from './build/server.js';
 import probe from '../../engine/qualification/cart-runtime.js';
 
-const token = randomBytes(32).toString('hex');
+const issue = () => randomBytes(32).toString('hex');
 const bundle = readFileSync('build/cart.js');
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 async function verify(store) {
+  let token = issue();
   const read = () => store.read();
   let web = await serve({ quantity: async increment => Number(increment) }, token);
   try {
     const restart = async () => {
       await web.close();
+      token = issue();
       web = await serve(store, token);
-      return web.origin;
+      return { origin: web.origin, token };
     };
     const run = () => probe.checkCart({ browser, origin: web.origin, read, token, restart, bundle });
     await assert.rejects(run, /durability mismatch/);
     await restart();
+    const stale = token;
+    await assert.rejects(() => probe.checkCart({ browser, origin: web.origin, read, token, bundle,
+      restart: async () => ({ origin: web.origin, token: stale }) }), /session was reused/);
+    await store.reset();
     return await run();
   } finally { await web.close(); }
 }
@@ -38,6 +44,7 @@ async function postgres(port) {
     await db.query("INSERT INTO cart VALUES ('buyer', 0), ('other', 91)");
     await observer.query('SET default_transaction_read_only = on');
     return await verify({
+      async reset() { await db.query("UPDATE cart SET quantity=0 WHERE owner='buyer'"); },
       async read() { return (await observer.query('SELECT quantity FROM cart ORDER BY owner')).rows.map(r => r.quantity); },
       async quantity(add) {
         const query = add ? "UPDATE cart SET quantity=quantity+1 WHERE owner='buyer' RETURNING quantity"
@@ -59,6 +66,7 @@ async function mongo(port) {
     await cart.createIndex({ owner: 1 }, { unique: true });
     await cart.insertMany([{ owner: 'buyer', quantity: 0 }, { owner: 'other', quantity: 91 }]);
     return await verify({
+      async reset() { await cart.updateOne({ owner: 'buyer' }, { $set: { quantity: 0 } }); },
       async read() {
         const rows = await observer.db('asef_test').collection('cart').find().sort({ owner: 1 }).toArray();
         return rows.map(r => r.quantity);
