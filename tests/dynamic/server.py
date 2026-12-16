@@ -1,19 +1,27 @@
 """Disposable integration fixture for the editor observer."""
 import os
 import secrets
+import socket
 from pathlib import Path
 from wsgiref.simple_server import make_server
 
 import django
 from django.conf import settings
 
+web = os.getenv("ASEF_FIXTURE_WEB") == "1"
+provision = os.getenv("ASEF_PROVISION") == "1"
+private = Path("/run/secrets") if web else Path(".data/graph/private")
+flags = Path(".data") if web else Path(".data/flags")
+bind_address = socket.gethostbyname(socket.gethostname()) if web else "127.0.0.1"
 settings.configure(
-    SECRET_KEY=secrets.token_hex(32), ROOT_URLCONF=__name__, ALLOWED_HOSTS=["127.0.0.1"],
+    SECRET_KEY=(private / "signing").read_text() if web or provision else secrets.token_hex(32), ROOT_URLCONF=__name__, ALLOWED_HOSTS=["127.0.0.1", bind_address],
     INSTALLED_APPS=["django.contrib.auth", "django.contrib.contenttypes", "django.contrib.sessions", "rest_framework"],
     MIDDLEWARE=["django.contrib.sessions.middleware.SessionMiddleware", "django.contrib.auth.middleware.AuthenticationMiddleware"],
     DATABASES={"default": dict(ENGINE="django.db.backends.postgresql", NAME="asef_test",
-                               USER="postgres", HOST="127.0.0.1", PORT=os.environ["DB_PORT"],
-                               PASSWORD=os.environ["POSTGRES_PASSWORD"])},
+                               USER="asef_web" if web else "postgres", HOST="db" if web else "127.0.0.1",
+                               PORT=5432 if web else os.environ["DB_PORT"],
+                               PASSWORD=(private / ("application" if web else "admin")).read_text()
+                               if web or provision else os.environ["POSTGRES_PASSWORD"])},
 )
 django.setup()
 
@@ -32,7 +40,7 @@ from rest_framework.response import Response
 
 @ensure_csrf_cookie
 def home(request):
-    mode = 'local' if Path('.data/ui-only').exists() else 'server'
+    mode = 'local' if (flags / 'ui-only').exists() else 'server'
     return HttpResponse(f'<!doctype html><html lang="en"><title>Cart</title><main id="app" data-mode="{mode}"></main><script src="/app.js"></script></html>')
 
 
@@ -44,9 +52,9 @@ def cart(request):
         count = cursor.fetchone()[0]
         if request.method == "POST":
             count += 1
-            if Path(".data/wrong-owner").exists():
+            if (flags / "wrong-owner").exists():
                 cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id<>%s", [request.user.pk])
-            elif not Path(".data/fake").exists():
+            elif not (flags / "fake").exists():
                 cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id=%s RETURNING quantity",
                                [request.user.pk])
                 count = cursor.fetchone()[0]
@@ -65,13 +73,19 @@ def book(request):
                 return Response({"code": "conflict"}, status=409)
             cursor.execute("UPDATE booking SET state='reserved' WHERE owner_id=%s", [request.user.pk])
             state = "reserved"
-            if Path(".data/rollback").exists():
+            if (flags / "rollback").exists():
                 transaction.set_rollback(True)
     return Response({"state": state})
 
 
 urlpatterns = [path("booking/", home), path("api/book/", book), path("", home), path("api/cart/", cart),
                path("app.js", lambda request: HttpResponse(Path("dist/app.js").read_bytes(), content_type="text/javascript"))]
+
+if web:
+    user = User.objects.get(username="buyer")
+    with make_server(bind_address, 8080, get_wsgi_application()) as server:
+        server.serve_forever()
+    raise SystemExit
 
 call_command("migrate", verbosity=0)
 user = User.objects.create_user("buyer")
@@ -87,6 +101,10 @@ with connection.cursor() as cursor:
     cursor.execute("CREATE TABLE cart (owner_id integer PRIMARY KEY, quantity integer NOT NULL)")
     cursor.execute("INSERT INTO cart VALUES (%s, 0)", [user.pk])
     cursor.execute("INSERT INTO cart VALUES (%s, 91)", [other.pk])
+    if provision:
+        cursor.execute("CREATE ROLE asef_web LOGIN PASSWORD '" + (private / "application").read_text() + "'")
+        cursor.execute("GRANT SELECT ON auth_user, django_session TO asef_web")
+        cursor.execute("GRANT SELECT, UPDATE ON cart, booking TO asef_web")
     cursor.execute("CREATE ROLE asef_reader LOGIN PASSWORD '" + reader + "'")
     cursor.execute("GRANT SELECT (app, name, applied) ON django_migrations TO asef_reader")
     cursor.execute("GRANT SELECT ON cart, booking TO asef_reader")
@@ -96,4 +114,5 @@ with make_server("127.0.0.1", 0, get_wsgi_application()) as server:
         config.write(f"HTTP_PORT={server.server_port}\nDB_PORT={os.environ['DB_PORT']}\n"
                      f"OTHER_OWNER_ID={other.pk}\nOTHER_SESSION_ID={other_client.cookies['sessionid'].value}\n"
                      f"OWNER_ID={user.pk}\nSESSION_ID={client.cookies['sessionid'].value}\nDB_PASSWORD={reader}\n")
-    server.serve_forever()
+    if not provision:
+        server.serve_forever()

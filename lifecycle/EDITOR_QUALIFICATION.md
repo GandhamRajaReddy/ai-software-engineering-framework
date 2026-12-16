@@ -86,3 +86,34 @@ const verified = pending.consume(envelope);
 Use an absolute trusted Python executable. Both processes read the same immutable inputs. The probe reads the contract via stdin and never reads the editor workflow or product tests. It checks the committed state, other owner, migrations, fresh reads and loaded script identities. The signed result binds the challenge nonce, source, dist manifest, reviewer and probe digests, ordered case IDs, operations and report digest. Refuse errors and issue a new challenge after a five-minute expiry or supervisor restart. A successful consume is single-use. Keep the signed result in supervisor storage.
 
 The installed replay runs this path against a real fixture with an ephemeral key and checks negative controls. The retained public key is for inspecting that trial only. A local replay does not prove independent human authorship, OS isolation between accounts, full server image identity or production authority. The standalone controller never accepts this verdict as operator approval.
+
+## Local Django service graph (ASEF-105)
+
+On a disposable Linux host with Docker Compose v2, Python 3.12, Node 22 or 24 and
+the repository dependencies, run the same protected v2 replay as CI from the checkout.
+
+```bash
+python -m pip install -r tests/dynamic/requirements.txt
+python -m playwright install chromium
+/usr/bin/python3 tests/dynamic/review.py
+```
+
+The installed graph under `engine/qualification/django` is limited to the trusted
+cart and booking fixture. It downloads pinned runtime wheels for the host platform
+(use Linux x86-64 with the same Python minor as the image). The offline Docker build
+receives only the Dockerfile, requirements, wheels, fixture server and built React bundle.
+The supervisor performs migrations and seeds disposable users. The web container
+runs as UID 65534 with a read-only root, a restricted application role and no database
+admin secret. PostgreSQL and HTTP use random loopback host ports. The observer
+uses a separate read-only role.
+
+The trial checks health, role privileges, anonymous denial and exact bundle bytes,
+exercises negative and successful journeys, restarts the same web image, then checks
+persisted state through API and browser reads. The exit trap removes the Compose
+project and checks for leftover containers, volumes and networks. On interruption
+inspect `docker compose ls -a` for the exact trial project before cleanup.
+Inspect `editor-qualification-results/cart-*.json` for status, attempts and
+`restartedWebImage` (local Docker image ID, null for the legacy host trial).
+Only trust a successful exit and completed record together. Replays use synthetic
+credentials, a test WSGI server and fault flags. They grant no hosted deployment,
+backup recovery or production approval.
