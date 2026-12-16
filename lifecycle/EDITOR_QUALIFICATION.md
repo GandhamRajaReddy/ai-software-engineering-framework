@@ -64,3 +64,25 @@ replies. Leases are in-memory and do not survive process exit. Use the normal
 editor context to resume. The coordinator must inspect the joined files and
 checkpoint results separately. No MCP server, host configuration writes, new
 controller backend or release authority is enabled by this integration.
+
+## Supervisor verification of dynamic journeys
+
+For Linux disposable v2 trials, a **trusted external supervisor** may require a separate Ed25519 verdict. Load `engine/verification/dynamic-acceptance.js` from an independently pinned installation outside the product. Keep the product and coding agent away from the verifier account, trusted interpreter and signing keys. Freeze the source and dist tree for the entire review. Provision the disposable application and a private mode-0700 fixture directory outside the product, with the read-only observer's mode-0600 .env.asef-test as described in [the workflow](EDITOR_WORKFLOW.md). Only reviewed v2 journeys are supported. Browser-only requirements need another verifier.
+
+The relying process pins the public key and the protected contract before issuing a challenge. A separate verifier process takes the challenge over a trusted channel and uses a dedicated Ed25519 private KeyObject. Do not pass key bytes through the CLI or load either key from product state.
+
+```js
+// Relying process
+const pending = issueReview({ projectDir, reviewerFile }, pinnedPublicKey);
+// Send only pending.challenge. Keep pending.consume in this process.
+
+// Verifier process, using its own trusted paths and key
+const envelope = runReview({ projectDir, reviewerFile, fixtureDir, python, privateKey, challenge });
+
+// Relying process, once the signed envelope arrives
+const verified = pending.consume(envelope);
+```
+
+Use an absolute trusted Python executable. Both processes read the same immutable inputs. The probe reads the contract via stdin and never reads the editor workflow or product tests. It checks the committed state, other owner, migrations, fresh reads and loaded script identities. The signed result binds the challenge nonce, source, dist manifest, reviewer and probe digests, ordered case IDs, operations and report digest. Refuse errors and issue a new challenge after a five-minute expiry or supervisor restart. A successful consume is single-use. Keep the signed result in supervisor storage.
+
+The installed replay runs this path against a real fixture with an ephemeral key and checks negative controls. The retained public key is for inspecting that trial only. A local replay does not prove independent human authorship, OS isolation between accounts, full server image identity or production authority. The standalone controller never accepts this verdict as operator approval.

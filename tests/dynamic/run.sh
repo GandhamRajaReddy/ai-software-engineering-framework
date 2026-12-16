@@ -67,9 +67,13 @@ reset_booking() {
 }
 if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
   touch .data/rollback
+  node "$root/tests/dynamic/independent.js" "$(command -v python)" broken
   if "${probe[@]}" >.data/rollback.json; then echo 'Rolled-back transaction accepted'; exit 1; fi
   node -e "const r=require('./.data/rollback.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TransitionMismatch')) throw Error('unexpected rollback failure')"
   rm .data/rollback
+  node "$root/tests/dynamic/independent.js" "$(command -v python)"
+  reset_booking
+  docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=0 WHERE quantity=1' >/dev/null
   echo 'Rejected a success response after database rollback.'
 fi
 touch .data/ui-only

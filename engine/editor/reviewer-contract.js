@@ -38,7 +38,7 @@ function readSealedReview(filename) {
     let contract;
     try { contract = JSON.parse(bytes.toString('utf8')); } catch { fail('Malformed JSON reviewer contract.'); }
     if (contract?.schemaVersion !== 2) fail('Sealed descriptors require reviewer schema v2.');
-    return { contract, path: filename, sha256: sha256(bytes) };
+    return { contract, path: filename, sha256: sha256(bytes), bytes };
   } finally {
     fs.closeSync(fd);
   }
@@ -66,7 +66,7 @@ function readReviewerFile(projectDir, filename) {
       fail('Reviewer input changed while loading.');
     }
   }
-  return { contract, path: canonical, sha256: sha256(bytes) };
+  return { contract, path: canonical, sha256: sha256(bytes), bytes };
 }
 
 module.exports = { readReviewerFile };

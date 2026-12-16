@@ -224,13 +224,11 @@ def runtime(playwright, db, settings, cases, raw):
         require(type(actual) is type(rows[0][0]) and actual == rows[0][0])
         client.dispose()
         results.append(dict(id=case["id"], status=result.status, denied=denied.status, matches=True))
-    print(json.dumps(dict(schemaVersion=1, contractDigest=hashlib.sha256(raw).hexdigest(),
-                          migrations=migrations, generated_at=datetime.now(timezone.utc).isoformat(),
-                          results=results)))
+    return dict(schemaVersion=1, contractDigest=hashlib.sha256(raw).hexdigest(),
+                          migrations=migrations, generated_at=datetime.now(timezone.utc).isoformat(), results=results)
 
 
-def main():
-    settings = config()
+def editor_input():
     raw = Path(".asef/editor/artifacts/architecture.json").read_bytes()
     state = json.loads(Path(".asef/editor/workflow.json").read_bytes())
     require(state["currentStage"] == 5)
@@ -246,6 +244,19 @@ def main():
         require(contract["schemaVersion"] == 2 and contract["journeys"] == cases)
         cases = contract["journeys"]
         binding = dict(schemaVersion=2, reviewerDigest=digest)
+    return raw, cases, binding
+
+
+def main():
+    settings = config()
+    external = sys.argv[1:] == ["--reviewed"]
+    if external:
+        raw = sys.stdin.buffer.read(131073)
+        require(0 < len(raw) <= 131072)
+        cases = json.loads(raw)["journeys"]
+        binding = dict(schemaVersion=2, reviewerDigest=hashlib.sha256(raw).hexdigest())
+    else:
+        raw, cases, binding = editor_input()
     require(0 < len(cases) <= 32)
     with psycopg.connect(host="127.0.0.1", port=int(settings["DB_PORT"]),
                          dbname="asef_test", user="asef_reader", password=settings["DB_PASSWORD"],
@@ -253,14 +264,18 @@ def main():
                          options="-c default_transaction_read_only=on -c statement_timeout=5000") as db:
         with sync_playwright() as playwright:
             if sys.argv[1:] == ["--runtime"]:
-                return runtime(playwright, db, settings, cases, raw)
-            require(not sys.argv[1:])
+                print(json.dumps(runtime(playwright, db, settings, cases, raw)))
+                return
+            require(external or not sys.argv[1:])
             browser = playwright.chromium.launch(executable_path="/usr/bin/chromium" if Path("/usr/bin/chromium").is_file() else None)
             results = [(transition if "steps" in case else observe)(browser, db, settings, case)
                        for case in cases]
             browser.close()
-    print(json.dumps(dict(**binding, contractDigest=hashlib.sha256(raw).hexdigest(),
-                          generated_at=datetime.now(timezone.utc).isoformat(), results=results)))
+            report = dict(**binding, contractDigest=hashlib.sha256(raw).hexdigest(),
+                          generated_at=datetime.now(timezone.utc).isoformat(), results=results)
+            if external:
+                report = dict(journey=report, runtime=runtime(playwright, db, settings, cases, raw))
+    print(json.dumps(report))
 
 
 if __name__ == "__main__":

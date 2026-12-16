@@ -1,0 +1,38 @@
+// Test-only supervisor. Its temporary key represents no deployed authority.
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const assert = require('node:assert/strict');
+const { generateKeyPairSync } = require('node:crypto');
+const { issueReview, runReview } = require('../../engine/verification/dynamic-acceptance');
+
+const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-supervisor-'));
+try {
+  fs.copyFileSync('.env.asef-test', path.join(fixtureDir, '.env.asef-test'));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const options = { projectDir: process.cwd(), reviewerFile: process.env.ASEF_BOOKING_REVIEW };
+  const { challenge, consume } = issueReview(options, publicKey);
+  const run = () => runReview({ ...options, fixtureDir, privateKey, challenge, python: process.argv[2] });
+  if (process.argv[3] === 'broken') {
+    assert.throws(run, /reviewed probe failed/);
+    console.log('External verifier rejected a rolled-back write.');
+  } else {
+    const envelope = run();
+    assert.throws(() => consume({ ...envelope, verdict: { ...envelope.verdict, passed: false } }), /signature/);
+    assert.throws(() => issueReview(options, publicKey).consume(envelope), /substituted/);
+    assert.throws(() => issueReview(options, generateKeyPairSync('ed25519').publicKey).consume(envelope), /signature/);
+    const original = fs.readFileSync('dist/app.js');
+    try {
+      fs.appendFileSync('dist/app.js', '\n// replaced');
+      assert.throws(() => consume(envelope), /stale/);
+    } finally { fs.writeFileSync('dist/app.js', original); }
+    assert.equal(consume(envelope).passed, true);
+    assert.throws(() => consume(envelope), /spent/);
+    const directory = path.resolve(__dirname, '../../editor-qualification-results');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'review-' + challenge.nonce + '.json'), JSON.stringify({
+      trial: 'temporary-fixture-key', envelope, publicKey: publicKey.export({ type: 'spki', format: 'pem' })
+    }), { flag: 'wx', mode: 0o600 });
+    console.log('Verified signed review and rejected substituted, stale and replayed results.');
+  }
+} finally { fs.rmSync(fixtureDir, { recursive: true }); }
