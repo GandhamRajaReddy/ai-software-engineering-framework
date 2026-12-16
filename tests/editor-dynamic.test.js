@@ -350,3 +350,59 @@ test('private service files are scoped and removed on rotation, failure and part
       assert.deepEqual(fs.readdirSync(directory), ['product']);
     }
   });
+
+test('HTTPS staging requires an exact origin, digest, rollout and verifier-owned host key', () => {
+  const { stagingBinding } = require('../engine/deployment/dynamic-staging');
+  const target = { origin: 'https://stage.example.test', image: 'sha256:' + 'a'.repeat(64),
+    rollout: 'deploy-1', hostKey: require('node:crypto').generateKeyPairSync('ed25519').publicKey };
+  assert.equal(stagingBinding(target).origin, target.origin);
+  for (const origin of ['https://user@stage.example.test', 'http://stage.example.test', 'https://127.0.0.1',
+    'https://stage.example.test/', 'https://stage.example.test?x', 'https://stage.localhost']) {
+    assert.throws(() => stagingBinding({ ...target, origin }));
+  }
+  for (const patch of [{ image: 'latest' }, { rollout: '' }, { hostKey: null }]) {
+    assert.throws(() => stagingBinding({ ...target, ...patch }));
+  }
+});
+
+test('TLS host agent rejects stale images, unhealthy services, redirects and replay across phases',
+  { skip: process.platform !== 'linux' }, async t => {
+    const crypto = require('node:crypto');
+    const tls = require('node:tls');
+    const dns = require('node:dns');
+    const { stagingBinding, verifyServingHost, checkHostSignature } = require('../engine/deployment/dynamic-staging');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-tls-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '1', '-subj', '/CN=stage.example.test', '-addext', 'subjectAltName=DNS:stage.example.test',
+      '-keyout', 'key', '-out', 'cert'], { cwd: dir, stdio: 'ignore' });
+    const cert = fs.readFileSync(path.join(dir, 'cert'));
+    const trust = tls.getCACertificates();
+    t.after(() => tls.setDefaultCACertificates(trust));
+    tls.setDefaultCACertificates([cert.toString()]);
+    const lookup = dns.lookup;
+    t.mock.method(dns, 'lookup', (name, options, done) => name === 'stage.example.test'
+      ? options.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4)
+      : lookup(name, options, done));
+    const keys = crypto.generateKeyPairSync('ed25519');
+    let change = {};
+    const server = require('node:https').createServer({ key: fs.readFileSync(path.join(dir, 'key')), cert },
+      (req, res) => {
+        if (change.redirect) return res.writeHead(302, { Location: '/' }).end();
+        const nonce = new URL(req.url, target.origin).searchParams.get('nonce');
+        const response = { schemaVersion: 1, purpose: 'asef-serving-host', nonce, ...challenge.staging,
+          source: challenge.source, build: challenge.build, healthy: true, ...change };
+        res.end(crypto.sign(null, Buffer.from(JSON.stringify(response)), keys.privateKey).toString('hex'));
+      });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const target = { origin: 'https://stage.example.test:' + server.address().port,
+      image: 'sha256:' + 'a'.repeat(64), rollout: 'release-1', hostKey: keys.publicKey };
+    const challenge = { nonce: 'a'.repeat(64), staging: stagingBinding(target), source: 'b'.repeat(64), build: 'c'.repeat(64) };
+    const first = await verifyServingHost(target, challenge, 'before');
+    assert.throws(() => checkHostSignature(target, challenge, 'after', first.signature), /mismatch/);
+    await verifyServingHost(target, challenge, 'after');
+    for (change of [{ image: 'old' }, { healthy: false }, { source: 'older' }, { rollout: 'rollback' }, { redirect: true }]) {
+      await assert.rejects(verifyServingHost(target, challenge, 'after'), /mismatch|unavailable/);
+    }
+  });
