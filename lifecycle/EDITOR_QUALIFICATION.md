@@ -122,3 +122,22 @@ Parallel observers may briefly see both names while the file lock publishes
 its owner atomically. Preflight waits up to 20 five-millisecond intervals for
 that two-link state to clear. Persistent links still block observation. Inspect
 the owner and running checks before attempting recovery. Never remove a live lock.
+
+### Database recovery and duplicate booking drill (ASEF-109)
+
+The v2 replay holds a PostgreSQL row lock while two authenticated requests from
+the same owner attempt the same reservation. It must observe both requests waiting
+in PostgreSQL before releasing the lock. Exactly one response must succeed and
+the other must report conflict. A serial test cannot satisfy this condition.
+
+The supervisor streams a custom-format dump into memory and restores it into
+a fresh database on the disposable server. It compares booking and cart rows,
+both users, sessions, migration history and selected role grants. It applies and
+reverses an additive column migration on the restored database and repeats the
+checks. Only an archive hash, contention count, response codes and verification
+flags enter the retained recovery record. The dump contains test sessions and
+must never be uploaded. The subsequent signed journey starts from a reset fixture.
+
+This covers same-cluster logical restore with existing roles and a duplicate
+reservation by one owner. Cross-host recovery, competing rental intervals,
+off-site backups and measured production recovery objectives require separate trials.

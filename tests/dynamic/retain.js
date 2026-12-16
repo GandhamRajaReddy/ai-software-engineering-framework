@@ -22,12 +22,25 @@ const state = fs.existsSync(workflow) ? JSON.parse(fs.readFileSync(workflow)) : 
 const checks = attempts.filter(a => ['pytest-json','npm-audit-json','bandit-json'].includes(a.format));
 const image = fs.existsSync('.data/graph-image') ? fs.readFileSync('.data/graph-image', 'utf8').trim() : '';
 const restartedWebImage = /^sha256:[0-9a-f]{64}$/.test(image) ? image : null;
-const incomplete = process.env.ASEF_BOOKING_REVIEW && !restartedWebImage;
+function readRecovery() {
+  try {
+    const { archiveDigest, statuses, lockedRequests, restored, migrationReversed } =
+      JSON.parse(fs.readFileSync('.data/recovery.json', 'utf8'));
+    if (typeof archiveDigest === 'string' && /^[a-f0-9]{64}$/.test(archiveDigest) &&
+        JSON.stringify(statuses) === '[200,409]' && lockedRequests === 2 &&
+        restored === true && migrationReversed === true) {
+      return { archiveDigest, statuses, lockedRequests, restored, migrationReversed };
+    }
+  } catch { /* Incomplete or malformed trials still get a failed record. */ }
+  return null;
+}
+const recovery = readRecovery();
+const incomplete = process.env.ASEF_BOOKING_REVIEW && (!restartedWebImage || !recovery);
 if (incomplete) process.exitCode = 1;
 const result = {
   observedCheckOverlap: checks.some(a => checks.some(b => a !== b &&
     Date.parse(a.startedAt) < Date.parse(b.finishedAt) && Date.parse(b.startedAt) < Date.parse(a.finishedAt))),
-  restartedWebImage,
+  restartedWebImage, recovery,
   trial: 'local-disposable-cart', productionQualified: false, vendorEditorQualified: false,
   reviewerDigest: state?.acceptancePolicy?.sha256,
   frameworkDigest: state?.frameworkDigest, contractDigest: state?.stages[2].artifacts['architecture.json'],

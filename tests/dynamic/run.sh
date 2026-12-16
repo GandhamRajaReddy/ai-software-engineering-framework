@@ -73,6 +73,8 @@ reset_booking() {
   fi
 }
 if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
+  python -I .asef/framework/engine/qualification/django/recovery.py "$db"
+  reset_booking
   touch .data/flags/rollback
   node "$root/tests/dynamic/independent.js" "$(command -v python)" broken
   if "${probe[@]}" >.data/rollback.json; then echo 'Rolled-back transaction accepted'; exit 1; fi

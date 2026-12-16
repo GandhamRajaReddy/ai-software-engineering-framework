@@ -3,7 +3,8 @@ import os
 import secrets
 import socket
 from pathlib import Path
-from wsgiref.simple_server import make_server
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIServer, make_server
 
 import django
 from django.conf import settings
@@ -82,8 +83,11 @@ urlpatterns = [path("booking/", home), path("api/book/", book), path("", home), 
                path("app.js", lambda request: HttpResponse(Path("dist/app.js").read_bytes(), content_type="text/javascript"))]
 
 if web:
+    class ConcurrentServer(ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+
     user = User.objects.get(username="buyer")
-    with make_server(bind_address, 8080, get_wsgi_application()) as server:
+    with make_server(bind_address, 8080, get_wsgi_application(), server_class=ConcurrentServer) as server:
         server.serve_forever()
     raise SystemExit
 
