@@ -283,11 +283,25 @@ test('v2 replay requires a restarted image identity and retains no arbitrary mar
   assert.throws(run);
   const digest = 'sha256:' + 'b'.repeat(64);
   fs.writeFileSync(marker, digest);
+  assert.throws(run);
+  const recovery = { archiveDigest: 'a'.repeat(64), statuses: [200, 409], lockedRequests: 2,
+    restored: true, migrationReversed: true };
+  const write = patch => fs.writeFileSync(path.join(cwd, '.data/recovery.json'),
+    JSON.stringify({ ...recovery, ...patch, extra: 'untrusted fixture text' }));
+  for (const patch of [{ statuses: [200, 200] }, { lockedRequests: 1 }, { restored: false },
+    { archiveDigest: 'invalid' }, { migrationReversed: false }]) {
+    write(patch);
+    assert.throws(run);
+  }
+  write({});
   run();
   const directory = path.join(cwd, 'editor-qualification-results');
   const records = fs.readdirSync(directory).map(name => JSON.parse(fs.readFileSync(path.join(directory, name))));
   assert.equal(records.filter(r => r.status === 'FAILED' && r.restartedWebImage === null).length, 2);
-  assert.equal(records.find(r => r.status === 'EDITOR_CHECKS_PASSED').restartedWebImage, digest);
+  const passed = records.filter(r => r.status === 'EDITOR_CHECKS_PASSED');
+  assert.equal(passed.length, 1);
+  assert.equal(passed[0].restartedWebImage, digest);
+  assert.deepEqual(passed[0].recovery, recovery);
   assert.ok(!JSON.stringify(records).includes('untrusted fixture text'));
 });
 
