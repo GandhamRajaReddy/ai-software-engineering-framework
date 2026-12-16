@@ -86,3 +86,49 @@ test('supervisor configuration must be explicit, private, and outside the genera
   fs.writeFileSync(filename, JSON.stringify({ ...value, expectActive: undefined }));
   assert.throws(() => load().readSupervisorConfiguration(filename), /expectActive/);
 });
+
+test('service drill enforces nearest-rank p95 and restores even when detection fails', async () => {
+  const { drill, percentile95 } = require('../engine/operations/service-drill');
+  assert.equal(percentile95([...Array(18).fill(10), 5000, 200]), 200);
+  assert.throws(() => percentile95(Array(19).fill(1)));
+  assert.throws(() => percentile95(Array(20).fill(NaN)));
+  const policy = { samples: 20, p95Ms: 1000, alertMs: 3000, recoveryMs: 5000 };
+  let restored = 0;
+  const adapter = { sample: () => true, security: () => true, stop() {}, unavailable: () => true,
+    restore() { restored++; }, alert: () => true };
+  await assert.rejects(drill(policy, { ...adapter, security: () => false }), /access control/);
+  assert.equal(restored, 0);
+  await assert.rejects(drill(policy, { ...adapter, unavailable: () => false }), /outage not observed/);
+  await assert.rejects(drill(policy, { ...adapter, alert: () => false }), /outage alert/);
+  await assert.rejects(drill(policy, { ...adapter, alert: event => event === 'UNAVAILABLE' }), /recovery alert/);
+  assert.equal(restored, 3);
+  await assert.rejects(drill({ ...policy, samples: 0 }, adapter), /policy/);
+});
+
+test('service drill measures a real loopback outage, recovery and alert sequence', async t => {
+  const { drill } = require('../engine/operations/service-drill');
+  const { requestOnce } = require('../engine/deployment/health-checker');
+  const events = [];
+  const server = require('node:http').createServer((req, res) => {
+    res.writeHead(req.url === '/private' ? 403 : 200).end();
+  });
+  const start = () => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const stop = () => new Promise(resolve => server.close(resolve));
+  await start();
+  t.after(stop);
+  let origin = 'http://127.0.0.1:' + server.address().port;
+  const result = await drill({ samples: 20, p95Ms: 2000, alertMs: 5000, recoveryMs: 10000 }, {
+    sample: async () => (await requestOnce(origin)).statusCode === 200,
+    security: async () => (await requestOnce(origin + '/private')).statusCode === 403,
+    stop,
+    unavailable: async () => {
+      try { await requestOnce(origin); return false; }
+      catch (error) { return ['ECONNREFUSED', 'ECONNRESET'].includes(error.code); }
+    },
+    async restore() { await start(); origin = 'http://127.0.0.1:' + server.address().port; },
+    alert(event) { events.push(event); return true; }
+  });
+  assert.deepEqual(events, ['UNAVAILABLE', 'RECOVERED']);
+  assert.equal(result.latencies.length, 20);
+  assert.equal(result.productionQualified, false);
+});

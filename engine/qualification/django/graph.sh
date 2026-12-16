@@ -66,8 +66,7 @@ PY
 }
 
 graph_restart() {
-  "${graph[@]}" restart web
-  "${graph[@]}" up -d --no-build --wait --wait-timeout 90 web
+  node "$root/tests/dynamic/operations.js" "$graph_name"
   graph_check
   printf '%s\n' "$graph_image" >.data/graph-image
   echo "Restarted and verified $graph_image"
