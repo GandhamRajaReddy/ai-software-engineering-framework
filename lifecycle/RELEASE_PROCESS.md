@@ -27,3 +27,28 @@ Use [SECURITY.md](../SECURITY.md) for vulnerability reports, [CONTRIBUTING.md](.
 ### First distribution
 
 For this repository only, pushing the authorized `v1.0.0` tag triggers publication after both tag package jobs succeed. The publication job checks that the tag and main still resolve to the same commit and compares the Node 24 archive and checksum against the protected-main artifact. Only this job has repository write permission. It runs without a source checkout and publishes the archive, checksum, npm inventory and release notes. Other version tags retain the manual publication procedure.
+
+## Post-v1 candidate checks (ASEF-114)
+
+Both package jobs compare the archive's complete member list and bytes with a
+clean checkout and the npm pack inventory. Untracked files, links, extra or
+missing members, mismatched CycloneDX package identity and unexpected npm
+licenses block the job. Adding npm dependencies requires a reviewed update to
+the current zero-dependency policy. Review vendored content, Python, container
+and other external runtime licenses separately. The npm SBOM covers npm scope.
+
+Keep the package job's `qualification.json` with the archive, SHA256SUMS and
+SBOM. It binds their hashes to the checkout, license, support registry, Node
+version and workflow run. This record is unsigned. Verify the GitHub run and
+protected revision independently before authorizing a release.
+
+The job downloads the published v1.0.0 archive and pins its exact SHA-256 before
+offline installation. Rehearse locally with
+`bash scripts/rehearse-upgrade.sh <published-v1.tgz> <candidate.tgz>`.
+The current installer rejects an older snapshot missing required framework
+files or carrying a different pin. Preserve the original project and toolchain.
+Initialize a fresh sibling, port reviewed product files and repeat all applicable
+checks. Roll back by reopening the untouched original with its prior CLI.
+The rehearsal compares file hashes and reads both workflows. It performs no
+in-place state migration or database rollback. Future versions still require
+release approval and their own protected tag. The existing v1 release is unchanged.
