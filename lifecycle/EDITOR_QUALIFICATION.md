@@ -214,3 +214,35 @@ The separate clean-room benchmark waits for the HTTP probe server to close
 before releasing the temporary project. Shutdown escalates after one second
 and fails after five seconds if close remains unobserved. A successful HTTP
 response alone cannot complete this benchmark while the server is still running.
+
+## Repeatable native campaign (ASEF-107)
+
+Run `node benchmarks/editor-campaign/trials.js <archive-sha256> [attempts.json]`
+from the framework checkout. Preserve the first manifest and its campaign digest
+before any generation. The inventory fixes three fresh trials for each of four
+clients across workshops, AgriMart and equipment reservations. Each has a
+120-minute budget and at most three repairs. Interrupt and resume the third trial
+in each group. Treat the workshop document as a brief for a fresh implementation.
+Do not give clients the existing specimen, test answers or prior implementation.
+
+From an independent supervisor import `executeTrial({ archive, id, directory, start })`
+from the same module. Supply an immutable package, a private durable directory
+outside products and a trusted client adapter. The adapter receives the problem,
+trial constraints, package hash and campaign digest plus a separate AbortSignal.
+It must verify the installed package, create a fresh project, attach AI_ENTRYPOINT.md,
+enforce the deadline, preserve redacted logs and use the actual editor. On a planned
+interruption resume within this same adapter call. Keep the full attempt record in
+reviewer storage. The helper writes an exclusive start record and a minimized
+outcome. A start without an outcome is an interrupted failure requiring review.
+Preserve the start file, record that failure in the inventory and never reuse its ID.
+
+The adapter returns status (passed, failed or blocked), repairs, interventions,
+log digest and optional native usage records. Include SHA-256 digests of the client
+version record, session, source, acceptance, security and build for any pass
+(fields clientVersion, session, source, acceptance, security and build). Supply
+interruption and resume digests for interrupted trials, staging and rollback
+for dynamic trials, failures for repairs and interventionLog for assisted runs.
+The inventory input is an array of these records with id, campaign and elapsedMs.
+Retain the exact underlying artifacts and check their contents and signatures
+independently. Hash formatting cannot establish provenance. Report every missing
+trial as unrun. Never promote an inventory or fixture result to a live-client claim.

@@ -120,3 +120,52 @@ test('native usage separates emitted bytes from client counters and rejects dupl
   assert.throws(() => summarizeUsage([sample, { ...observations[1], inputTokens: Number.MAX_SAFE_INTEGER }]));
   assert.throws(() => meterContextPacket({ ...packet, goal: 'changed' }));
 });
+
+test('campaign preserves the declared denominator and requires interruption and staging evidence', () => {
+  const { plan, summarize } = require('../benchmarks/editor-campaign/trials');
+  const digest = () => crypto.randomBytes(32).toString('hex');
+  const manifest = plan(digest());
+  const empty = summarize(manifest, []);
+  assert.equal(empty.counts['not-run'], 36);
+  const attempt = { campaign: empty.campaign, id: 'agrimart-codex-3', log: digest(), repairs: 1,
+    interventions: 0, elapsedMs: 10000, status: 'passed', ignored: 'private' };
+  const keys = ['clientVersion', 'session', 'source', 'acceptance', 'security', 'build', 'interruption',
+    'resume', 'staging', 'rollback', 'failures'];
+  for (const key of keys) {
+    assert.throws(() => summarize(manifest, [attempt]), /evidence/);
+    attempt[key] = digest();
+  }
+  const other = (id, status) => ({ ...attempt, id, status, log: digest() });
+  const report = summarize(manifest, [attempt, other('agrimart-codex-2', 'failed'),
+    other('agrimart-codex-1', 'blocked'), { ...other('workshops-codex-1', 'passed'),
+      interventions: 1, interventionLog: digest(), session: digest() }]);
+  assert.deepEqual(report.counts, { 'first-pass': 0, repaired: 1, assisted: 1, failed: 1, blocked: 1, 'not-run': 32 });
+  assert.equal(report.productionQualified, false);
+  assert.ok(!JSON.stringify(report).includes('private'));
+  assert.throws(() => summarize(manifest, [attempt, attempt]), /repeated/);
+  assert.throws(() => summarize(manifest, [{ ...attempt, repairs: 4 }]), /budget/);
+  assert.throws(() => summarize(manifest, [{ ...attempt, campaign: digest() }]), /unbound/);
+  manifest.trials.pop();
+  assert.throws(() => summarize(manifest, []), /declaration/);
+});
+
+test('campaign reserves a slot before dispatch and retains failed client exits without prompts', async t => {
+  const { executeTrial } = require('../benchmarks/editor-campaign/trials');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-trials-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const archive = path.join(directory, 'archive');
+  fs.writeFileSync(archive, 'test input');
+  const options = { archive, directory, id: 'reservations-codex-3', start() { throw new Error('private'); } };
+  await assert.rejects(executeTrial(options), /Trial failed/);
+  await assert.rejects(executeTrial(options), /EEXIST/);
+  const files = fs.readdirSync(directory);
+  assert.equal(files.filter(file => file.endsWith('.start.json')).length, 1);
+  const raw = fs.readFileSync(path.join(directory, files.find(file => file.endsWith('.outcome.json'))), 'utf8');
+  assert.doesNotMatch(raw, /private/);
+  assert.equal(JSON.parse(raw).outcome, 'failed');
+  const blocked = await executeTrial({ ...options, id: 'agrimart-codex-1', start({ problem }) {
+    assert.match(problem, /PostgreSQL/);
+    return { status: 'blocked', log: 'a'.repeat(64), interventions: 0, repairs: 0 };
+  } });
+  assert.equal(blocked.outcome, 'blocked');
+});
