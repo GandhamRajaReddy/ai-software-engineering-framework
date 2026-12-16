@@ -209,3 +209,8 @@ counts, client ID and available counters without prompts, source or raw request
 IDs. A client report cannot settle controller budgets or establish client
 identity. No savings claim follows without matched real trials and unchanged
 acceptance outcomes.
+
+The separate clean-room benchmark waits for the HTTP probe server to close
+before releasing the temporary project. Shutdown escalates after one second
+and fails after five seconds if close remains unobserved. A successful HTTP
+response alone cannot complete this benchmark while the server is still running.

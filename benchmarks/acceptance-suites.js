@@ -47,7 +47,7 @@ async function probeLiveHttpServer(projectDir, pathsToCheck = ['/healthz', '/rea
     cwd: projectDir,
     env: cleanEnv,
     shell: false,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: 'ignore',
     windowsHide: true
   });
 
@@ -55,7 +55,9 @@ async function probeLiveHttpServer(projectDir, pathsToCheck = ['/healthz', '/rea
   let healthOk = false;
   let readyOk = false;
   let exitedEarly = false;
-  child.on('exit', () => { exitedEarly = true; });
+  child.once('exit', () => { exitedEarly = true; });
+  child.on('error', () => { exitedEarly = true; });
+  const closed = new Promise(resolve => child.once('close', resolve));
 
   try {
     await new Promise(r => setTimeout(r, 250));
@@ -74,7 +76,21 @@ async function probeLiveHttpServer(projectDir, pathsToCheck = ['/healthz', '/rea
       if (jsonHealthy && p.includes('ready')) readyOk = true;
     }
   } finally {
-    try { child.kill('SIGTERM'); } catch (e) { /* ignore */ }
+    // A successful kill request does not release the child's working directory.
+    // Join it before returning so Windows can remove the fixture safely.
+    let force, deadline;
+    try {
+      if (!exitedEarly) child.kill('SIGTERM');
+      force = setTimeout(() => {
+        if (!exitedEarly) child.kill('SIGKILL');
+      }, 1000);
+      await Promise.race([closed, new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('Benchmark HTTP process did not close.')), 5000);
+      })]);
+    } finally {
+      clearTimeout(force);
+      clearTimeout(deadline);
+    }
   }
 
   return {
