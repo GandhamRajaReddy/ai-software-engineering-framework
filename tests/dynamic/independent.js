@@ -18,6 +18,29 @@ try {
     console.log('External verifier rejected a rolled-back write.');
   } else {
     const envelope = run();
+    // Exercise acceptance independently of signature validation. Even a
+    // correctly signed incomplete verdict must fail with the challenge intact.
+    const { createHash, sign } = require('node:crypto');
+    function rejectSigned(change, reason, refresh = true) {
+      const altered = structuredClone(envelope.verdict);
+      change(altered);
+      if (refresh && altered.reports) {
+        altered.reportDigest = createHash('sha256').update(JSON.stringify(altered.reports)).digest('hex');
+      }
+      const signature = sign(null, Buffer.from(JSON.stringify(altered)), privateKey).toString('hex');
+      assert.throws(() => consume({ verdict: altered, signature }), reason);
+    }
+    rejectSigned(v => { delete v.reports; }, /report digest/);
+    rejectSigned(v => { v.reportDigest = '0'.repeat(64); }, /report digest/, false);
+    rejectSigned(v => { v.started = new Date(0).toISOString(); }, /execution window/);
+    rejectSigned(v => { v.reports.runtime.results.pop(); }, /incomplete/);
+    rejectSigned(v => { v.reports.runtime.migrations = []; }, /migrations/);
+    rejectSigned(v => { v.reports.runtime.results[0].denied = 200; }, /incomplete/);
+    rejectSigned(v => { v.reports.journey.results[0].steps.reverse(); }, /operation/);
+    rejectSigned(v => { v.reports.journey.results[1].scripts = ['0'.repeat(64)]; }, /script/);
+    rejectSigned(v => { v.reports.journey.results[1].persisted = false; }, /incomplete/);
+    rejectSigned(v => { v.reports.runtime.generated_at = new Date(0).toISOString(); }, /timestamp/);
+    rejectSigned(v => { v.reports.runtime.results[0].debug = 'unexpected'; }, /unexpected review fields/);
     const staging = { origin: 'https://stage.example.test', image: 'sha256:' + 'a'.repeat(64),
       rollout: 'trial', hostKey: publicKey };
     assert.throws(() => issueReview({ ...options, staging }, publicKey), /separate host/);

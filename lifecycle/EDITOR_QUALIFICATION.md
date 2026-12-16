@@ -85,6 +85,16 @@ const verified = pending.consume(envelope);
 
 Use an absolute trusted Python executable. Both processes read the same immutable inputs. The probe reads the contract via stdin and never reads the editor workflow or product tests. It checks the committed state, other owner, migrations, fresh reads and loaded script identities. The signed result binds the challenge nonce, source, dist manifest, reviewer and probe digests, ordered case IDs, operations and report digest. Refuse errors and issue a new challenge after a five-minute expiry or supervisor restart. A successful consume is single-use. Keep the signed result in supervisor storage.
 
+Challenge version 2 requires a signed `reports` object with fixed-schema
+`journey` and `runtime` results. The digest is SHA-256 over the UTF-8 bytes
+of `JSON.stringify(verdict.reports)`. Preserve field order during transport.
+The consumer independently checks the report digest, timestamps, migration
+baseline, case order, operations, access denials, persistence assertions and
+script hashes against its own inputs. Keep the clocks within one second of
+each other. Upgrade both endpoints together and obtain a fresh challenge.
+Older digest-only verdicts cannot satisfy this contract. The evidence records
+test identities and outcomes, with no raw API bodies or database rows.
+
 The installed replay runs this path against a real fixture with an ephemeral key and checks negative controls. The retained public key is for inspecting that trial only. A local replay does not prove independent human authorship, OS isolation between accounts, full server image identity or production authority. The standalone controller never accepts this verdict as operator approval.
 
 ## Local Django service graph (ASEF-105)
