@@ -51,7 +51,11 @@ def cart(request):
     with connection.cursor() as cursor:
         cursor.execute("SELECT quantity FROM cart WHERE owner_id=%s", [request.user.pk])
         count = cursor.fetchone()[0]
-        if request.method == "POST":
+        if (flags / "write-on-load").exists():
+            if request.method == "GET" and count == 0:
+                cursor.execute("UPDATE cart SET quantity=1 WHERE owner_id=%s", [request.user.pk])
+            # Return the old value on load and the already committed value on POST.
+        elif request.method == "POST":
             count += 1
             if (flags / "wrong-owner").exists():
                 cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id<>%s", [request.user.pk])
@@ -59,6 +63,8 @@ def cart(request):
                 cursor.execute("UPDATE cart SET quantity=quantity+1 WHERE owner_id=%s RETURNING quantity",
                                [request.user.pk])
                 count = cursor.fetchone()[0]
+            if (flags / "boolean-count").exists():
+                count = True
     return Response({"quantity": count})
 
 

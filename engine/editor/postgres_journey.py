@@ -34,6 +34,15 @@ def config():
     return dict(line.split("=", 1) for line in file.read_text().splitlines() if line)
 
 
+class QuantityMismatch(Exception):
+    pass
+
+
+def matches_quantity(value, expected):
+    # Python considers True equal to 1 and False equal to 0.
+    return type(value) is int and value == expected
+
+
 def observe(browser, db, settings, case):
     origin = settings["origin"]
     endpoint = origin + case["api"]
@@ -48,7 +57,9 @@ def observe(browser, db, settings, case):
     def quantity(account=owner):
         rows = db.execute(query, (account,)).fetchmany(2)
         require(len(rows) <= 1)
-        return rows[0][0] if rows else 0
+        value = rows[0][0] if rows else 0
+        require(type(value) is int and value >= 0)
+        return value
 
     scripts = []
 
@@ -82,7 +93,7 @@ def observe(browser, db, settings, case):
         context.add_cookies([dict(name="sessionid", value=settings["OTHER_SESSION_ID"],
                                   url=origin, httpOnly=True)])
         result = context.request.get(endpoint, max_redirects=0, timeout=5000)
-        if not result.ok or result.json()["quantity"] != sentinel:
+        if not result.ok or not matches_quantity(result.json()["quantity"], sentinel):
             raise OwnershipMismatch()
         context.close()
 
@@ -92,14 +103,22 @@ def observe(browser, db, settings, case):
     require(denied.status in (401, 403) and quantity() == before)
     anonymous.close()
     require(quantity(other) == sentinel)
+    from playwright.sync_api import expect
     page = page_with_session()
     require(page.goto(origin + case["page"]).ok)
+    expect(page.get_by_test_id(case["display"])).to_have_text(str(before))
+    expect(page.get_by_test_id(case["button"])).to_be_enabled()
+    verify_other_account()
+    if quantity() != before:
+        raise PersistenceMismatch()
     with page.expect_response(match("POST")) as response:
         page.get_by_test_id(case["button"]).click()
-    require(response.value.ok and response.value.json()["quantity"] == before + 1)
+    if not response.value.ok or not matches_quantity(response.value.json()["quantity"], before + 1):
+        raise QuantityMismatch()
     verify_other_account()
     if quantity() != before + 1:
         raise PersistenceMismatch()
+    expect(page.get_by_test_id(case["display"])).to_have_text(str(before + 1))
     require(scripts)
     first_scripts = set(scripts)
     page.context.close()
@@ -107,8 +126,7 @@ def observe(browser, db, settings, case):
     fresh = page_with_session()
     with fresh.expect_response(match("GET")) as read:
         require(fresh.goto(origin + case["page"]).ok)
-    require(read.value.ok and read.value.json()["quantity"] == before + 1)
-    from playwright.sync_api import expect
+    require(read.value.ok and matches_quantity(read.value.json()["quantity"], before + 1))
     expect(fresh.get_by_test_id(case["display"])).to_have_text(str(before + 1))
     require(scripts)
     fresh.context.close()

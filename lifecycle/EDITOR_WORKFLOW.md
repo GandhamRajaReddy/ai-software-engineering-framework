@@ -186,6 +186,8 @@ node .asef/framework/bin/asef.js editor start --problem-file problem.md --accept
 
 Declare every requirement ID and include the same optional `browserOnly` list as in the decision. The CLI pins the contract path and digest. Stage 1 checks the exact ID set. Stage 2 and verification compare the profile, ordered journey declarations and browser-only assignments. Reopening a stage retains the original review contract. A changed external file invalidates the run. Use a separate reviewed run for an intentional change. Reviewers should protect their contract with separate filesystem permissions. The path and digest check cannot authenticate the author or prevent a workspace writer from forging local history. Without a reviewer, record self-review explicitly.
 
+For the increment journey, render the initial nonnegative integer quantity and enable the reviewed button without changing either fixture account. The observer compares the displayed count and committed database value before clicking. The authenticated POST must return a JSON integer, update the display immediately and persist exactly one increment. A new browser context must retrieve and render that same count. These observations detect a premature write during page load and reject booleans masquerading as quantities. They sample the two fixture accounts at checkpoints and cannot rule out transient writes between samples.
+
 ### Reviewed state changes (reviewer schema v2)
 
 Keep architecture.json at schema 1. Set the external reviewer contract to schema 2, include at least one transition journey and copy the ordered journeys into the architecture. Existing increment journeys may coexist. See tests/dynamic/booking.json in the repository for a complete example.
