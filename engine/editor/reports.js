@@ -1,3 +1,4 @@
+const { containsCredential } = require('./secret-policy');
 // Parse observed tool reports. This validates report structure and execution
 // outcomes; it is not independent authority over the tool or its assertions.
 const fs = require('node:fs');
@@ -306,7 +307,9 @@ function buildFiles(root, relative, { missing = false } = {}) {
       else {
         bytes += stat.size;
         if (files.length >= MAX_CASES || stat.size > 64 * 1024 * 1024 || bytes > 256 * 1024 * 1024) fail('Build output exceeds its bounded manifest size.');
-        files.push({ path: local, sha256: hash(fs.readFileSync(filename)), bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino });
+        const contents = fs.readFileSync(filename);
+        if (containsCredential(contents.toString('latin1')) || containsCredential(local)) fail('Possible credential in build output.');
+        files.push({ path: local, sha256: hash(contents), bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino });
       }
     }
   }
@@ -349,6 +352,7 @@ function collectEditorReport(root, prepared, { kind, stdout, startedAt }) {
     if (JSON.stringify(after) === JSON.stringify(prepared.before) || after.mtimeMs < Date.parse(startedAt) - 1000) fail('Report was not freshly produced by this command.');
     raw = fs.readFileSync(filename, 'utf8');
   }
+  if (containsCredential(raw)) fail('Tool report contains sensitive values.');
   const summary = parseEditorReport(prepared.format, kind, raw);
   validateReportTimes(prepared.format, raw, startedAt, new Date().toISOString());
   return { raw, summary };

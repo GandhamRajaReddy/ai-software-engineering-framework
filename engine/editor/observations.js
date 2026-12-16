@@ -8,6 +8,7 @@ const { sanitizeEnvironment, validateExecutable, resolveExecutableForSpawn, kill
 const { redactSensitive } = require('../observability/execution-logger');
 const { verifyEditorInstallation } = require('./installer');
 const reports = require('./reports');
+const { containsCredential } = require('./secret-policy');
 const { createIsolatedTestRunner, validateIsolatedRunnerImage } = require('../runtime/isolated-test-runner');
 const { computeSourceTreeHash } = require('../../cli/evidence-registry');
 
@@ -29,7 +30,7 @@ function rejectCredentialArguments(argv) {
   const sensitiveFlag = /^--?(?:(?:[a-z0-9]+[-_])*(?:api[-_]?key|token|password|secret|authorization|credentials?|private[-_]?key|signing[-_]?key)|auth)(?:[=:]|$)/i;
   const authorization = /\b(?:authorization\s*[:=]|(?:bearer|basic)\s+\S+)/i;
   const credentialUrl = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
-  if (argv.some(arg => sensitiveFlag.test(arg) || authorization.test(arg) || credentialUrl.test(arg) || redactSensitive(arg) !== arg)) {
+  if (argv.some(arg => containsCredential(arg) || sensitiveFlag.test(arg) || authorization.test(arg) || credentialUrl.test(arg) || redactSensitive(arg) !== arg)) {
     throw new Error('Editor check arguments must not contain credentials or authorization values. Use a credential-free test fixture; argument history is retained.');
   }
 }
@@ -409,6 +410,12 @@ async function observeEditorCommand(projectDir, options = {}) {
   const result = isolated
     ? await runIsolatedEditorTest(root, options, timeoutMs, runner, inputHash)
     : await runHostCommand(root, options, timeoutMs);
+  for (const stream of ['stdout', 'stderr']) {
+    if (containsCredential(result[stream])) {
+      result[stream] = '[REDACTED]';
+      result.error = 'sensitive-output';
+    }
+  }
   // Redaction or decoding an incomplete UTF-8 sequence may expand the stored log.
   if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > MAX_OUTPUT_BYTES) {
     result.outputExceeded = true;

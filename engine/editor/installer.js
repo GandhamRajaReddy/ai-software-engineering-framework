@@ -153,7 +153,7 @@ function verifyEditorInstallation(targetDir) {
   const projectDir = path.resolve(targetDir);
   assertSafePath(projectDir, { missing: false, directory: true });
   assertNoControllerAuthority(projectDir);
-  checkProjectSecrets(projectDir);
+  checkProjectSecrets(projectDir, { installed: true });
   const manifestPath = path.join(projectDir, MANIFEST_PATH);
   const stat = assertSafePath(manifestPath, { missing: false, directory: false });
   if (stat.size > 2 * 1024 * 1024) throw new Error('Editor installation manifest is too large.');
