@@ -252,6 +252,17 @@ version record, session, source, acceptance, security and build for any pass
 (fields clientVersion, session, source, acceptance, security and build). Supply
 interruption and resume digests for interrupted trials, staging and rollback
 for dynamic trials, failures for repairs and interventionLog for assisted runs.
+After all clients have stopped, rebuild the inventory in a fresh process with
+`node benchmarks/editor-campaign/trials.js <archive-sha256> --records <directory>`.
+Use the same private supervisor directory and original campaign inputs.
+Outcomes retain the allowlisted evidence digests and numeric usage records
+needed for revalidation. The reader checks reservation binding and rejects
+repeated sessions, logs or invocation receipts across trials. A reservation
+without an outcome counts as a failed interruption. A thrown client error
+also counts as a failure. Missing usage stays unknown. Neither case releases
+the slot for reuse. Older minimized outcomes cannot reconstruct lost hashes.
+For legacy runs use the original supervisor records with the attempts file.
+
 The inventory input is an array of these records with id, campaign and elapsedMs.
 Retain the exact underlying artifacts and check their contents and signatures
 independently. Hash formatting cannot establish provenance. Report every missing
