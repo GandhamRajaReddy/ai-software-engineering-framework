@@ -273,3 +273,21 @@ submission response has no evidentiary weight. Exercise real provider-specific
 authorization, broker restart, in-flight worker loss and distributed transaction
 semantics separately. The registry lists this as a reference probe only.
 Product profiles requiring these services still fail integrated admission.
+
+### Disposable operational gates (ASEF-113)
+
+The installed service drill measures 20 consecutive authenticated cart reads
+before stopping the Compose web service. The nearest-rank p95 must be at most
+1,500 ms and every response must show the persisted quantity. It verifies
+anonymous denial and rejection of an authenticated POST without CSRF before
+and after recovery. The probe must observe a refused or reset loopback connection
+and write a local outage notification within 30 seconds of initiating shutdown.
+It always attempts restoration. Within 120 seconds it must read the expected
+quantity, recheck access control and acknowledge the recovery notification.
+The surrounding graph verifies the same image and bundle and repeats browser checks.
+
+CI retains the policy and millisecond samples in `operations-asef-*.json`.
+The local notification sink checks file delivery only. These limits are CI
+regression bounds. Define independent load, security, paging and rollback
+requirements for any hosted profile and observe them on authorized infrastructure.
+Never run the disposable stop adapter against a shared service.
