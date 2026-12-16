@@ -9,6 +9,8 @@ ASEF connects lifecycle guidance, specialist skills, templates, task dependencie
 
 No framework can guarantee zero bugs or turn every possible statement into a production-ready system. ASEF should build and verify the supported scope, retain failures, and report missing requirements or capabilities honestly.
 
+See the [engineering qualification record](lifecycle/ENGINEERING_EVIDENCE.md) for tested revisions, recovery checks and remaining deployment gates.
+
 ## Start in your website project
 
 Use Node.js 22 or newer and a coding session with filesystem and terminal access.
