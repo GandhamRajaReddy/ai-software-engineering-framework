@@ -291,3 +291,20 @@ The local notification sink checks file delivery only. These limits are CI
 regression bounds. Define independent load, security, paging and rollback
 requirements for any hosted profile and observe them on authorized infrastructure.
 Never run the disposable stop adapter against a shared service.
+
+## Node database reference probes (ASEF-115)
+
+On a disposable Linux host with Node 22 or 24, Docker, OpenSSL and Chromium
+dependencies run `bash tests/node-services/run.sh`. The pinned fixture builds a
+strict TypeScript React client and Express service. It exercises MongoDB and
+PostgreSQL separately using random loopback ports and disposable credentials.
+Each run must reject a service that claims success without writing. The real
+service must deny anonymous and cross-owner updates, increment only the buyer's
+row and reload it through a new HTTP listener and browser context. An independent
+database connection checks both records. The probe hashes the served script
+against the local build. CI retains mern.json and ts-pg.json.
+
+The same synthetic session survives the restart. The fixture uses privileged
+test database accounts, so do not use it with existing databases. It makes no
+least-privilege, sign-in, Next.js, hosted or native-generation claim. The
+registry exposes both probes for discovery without enabling product admission.

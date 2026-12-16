@@ -62,6 +62,12 @@ const registry = freeze({
   adapters, profiles, developmentStacks: Object.keys(PRESET_STACKS),
   // Reference probes are discoverable but cannot satisfy application evidence.
   referenceProbes: {
+    'mern-cart-v1': { runtime: ['react', 'express', 'node', 'mongodb'],
+      entry: 'engine/qualification/cart-runtime.js', environment: 'disposable-loopback',
+      exclusions: ['hosted-deployment', 'product-admission'], productionQualified: false },
+    'typescript-cart-v1': { runtime: ['typescript', 'react', 'express', 'node', 'postgres'],
+      entry: 'engine/qualification/cart-runtime.js', environment: 'disposable-loopback',
+      exclusions: ['nextjs', 'hosted-deployment', 'product-admission'], productionQualified: false },
     'async-services-v1': { runtime: ['python', 'redis', 'celery', 'websocket'],
       entry: 'engine/qualification/async_services.py', environment: 'disposable-loopback',
       exclusions: ['live-provider', 'hosted-recovery', 'product-admission'], productionQualified: false }
