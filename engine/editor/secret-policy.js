@@ -43,4 +43,65 @@ function containsCredential(value) {
   return credential.test(value);
 }
 
-module.exports = { checkProjectSecrets, containsCredential };
+// Explicit repository-wide audit, separate from the inexpensive index check.
+// Read raw objects so checkout filters, diff drivers and binary attributes
+// cannot hide deleted content. Never return object IDs, paths or Git stderr.
+function auditHistory(root) {
+  const incomplete = () => { throw new Error('Incomplete Git history scan. Use a full local clone within the documented limits.'); };
+  const deadline = Date.now() + 120000;
+  const git = (args, input) => {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) incomplete();
+    const result = spawnSync('git', ['--no-replace-objects', '-C', root, ...args], {
+      input, timeout, maxBuffer: 18 * 1024 * 1024,
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
+    });
+    if (result.error || result.status !== 0 || result.stderr.length) incomplete();
+    return result.stdout;
+  };
+  if (git(['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') incomplete();
+  const ids = git(['rev-list', '--objects', '--no-object-names', '--all', 'HEAD'])
+    .toString().trim().split('\n');
+  if (ids.length > 100000 || ids.some(id => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) incomplete();
+
+  let total = 0;
+  let matches = 0;
+  for (let offset = 0; offset < ids.length; offset += 1000) {
+    const group = ids.slice(offset, offset + 1000);
+    const input = group.join('\n') + '\n';
+    const headers = git(['cat-file', '--batch-check'], input).toString().trim().split('\n');
+    if (headers.length !== group.length) incomplete();
+    let pending = [];
+    let bytes = 0;
+    const flush = () => {
+      const data = git(['cat-file', '--batch'], pending.map(item => item.id + '\n').join(''));
+      let pos = 0;
+      for (const { header, size } of pending) {
+        const end = pos + header.length;
+        if (data.toString('ascii', pos, end) !== header || data[end] !== 10) incomplete();
+        pos = end + 1;
+        if (containsCredential(data.toString('latin1', pos, pos + size))) matches++;
+        pos += size;
+        if (data[pos++] !== 10) incomplete();
+      }
+      if (pos !== data.length) incomplete();
+      pending = [];
+      bytes = 0;
+    };
+    for (const [index, header] of headers.entries()) {
+      const [id, type, length] = header.split(' ');
+      const size = Number(length);
+      total += size;
+      if (id !== group[index] || !['commit', 'tree', 'blob', 'tag'].includes(type) ||
+          !Number.isSafeInteger(size) || size < 0 || size > 16 * 1024 * 1024 || total > 512 * 1024 * 1024) incomplete();
+      if (bytes + size > 16 * 1024 * 1024) flush();
+      pending.push({ id, header, size });
+      bytes += size;
+    }
+    flush();
+  }
+  return { scope: 'local-reachable-git-objects', objects: ids.length, matchingObjects: matches,
+    passed: matches === 0, productionQualified: false };
+}
+
+module.exports = { checkProjectSecrets, containsCredential, auditHistory };

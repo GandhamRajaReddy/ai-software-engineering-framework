@@ -470,6 +470,21 @@ Encoded content, arbitrary passwords, Git history, external transcripts, image
 layers, ignored files and secrets written directly by product code remain outside
 this pattern check. Use a restricted build context and separate history and image scans.
 
+Before using real credentials or preparing a release, run the separate
+`node .asef/framework/bin/asef.js editor audit-history --dir .` from a trusted,
+full local Git clone with at least one commit. This read-only check covers the
+whole repository, even when started in a subdirectory. It applies the same
+patterns to raw objects reachable from HEAD and local refs, including deleted
+blobs, commit messages and annotated tags. It returns counts only. A match
+or incomplete scan exits nonzero. Investigate locally and rotate or revoke
+any affected keys. Never paste the matching bytes into a ticket or chat.
+
+The scanner rejects shallow clones and limits traversal to 100,000 objects,
+16 MiB per object and 512 MiB total with a two-minute Git command budget.
+Use a dedicated scanner for larger repositories. Reflog-only and unreachable
+objects, unmaterialized LFS content, submodule repositories and unfetched
+refs need separate review. A clean result grants no release approval.
+
 A trusted POSIX supervisor can use `withServiceSecrets` from
 `engine/qualification/service-secrets.js`. Give each service a private 0700
 directory outside the product on an ephemeral filesystem under a separate account.
