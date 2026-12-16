@@ -179,6 +179,11 @@ test('pinned capability registry resolves exact environments and fails closed on
   const result = decide({ requiredServices: ['postgres'], environment: 'disposable-loopback' });
   assert.deepEqual(result.services, ['django', 'postgres']);
   assert.equal(result.registryVersion, 1);
+  assert.deepEqual(decide({ requiredRegistryVersion: 1 }), decide({}));
+  for (const version of [0, 2, '1', null, true]) {
+    assert.throws(() => decide({ requiredRegistryVersion: version }), /incompatible editor registry version/);
+  }
+  assert.throws(() => decide({ profile: 'python-react-postgres-single-host-v2' }), /unknown profile/);
   assert.equal(result.productionQualified, false);
   assert.throws(() => result.adapters.push('custom'));
   assert.throws(() => registry.adapters['web-build-v1'].checks.browser.pop());

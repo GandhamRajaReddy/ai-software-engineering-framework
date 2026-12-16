@@ -106,6 +106,9 @@ function editorSupport(stack, scope) {
 
 function resolveProfile(decision, scope) {
   const { stack, profile: id, capabilities, requiredServices = [] } = decision;
+  if (Object.hasOwn(decision, 'requiredRegistryVersion') && decision.requiredRegistryVersion !== registry.schemaVersion) {
+    throw new Error('Architecture: incompatible editor registry version. Inspect editor capabilities before choosing a profile.');
+  }
   for (const key of ['services', 'adapters', 'registryVersion', 'evidence', 'checks', 'productionQualified', 'deploymentObservation']) {
     if (Object.hasOwn(decision, key)) throw new Error('Architecture: reserved registry output ' + key + '. Declare capabilities and requiredServices.');
   }
