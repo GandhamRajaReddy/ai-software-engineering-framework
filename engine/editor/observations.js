@@ -64,6 +64,21 @@ function safePath(root, relative, { directory = false, missing = false } = {}) {
   return current;
 }
 
+// FileLock publishes the complete owner with link() followed by unlink().
+// A concurrent preflight can see both names briefly. Never open a linked
+// owner or apply this tolerance to observation data.
+async function observationLockPath(root) {
+  for (let attempt = 0; ; attempt++) {
+    const filename = path.join(safePath(root, '.asef/editor', { directory: true }), 'observations.lock');
+    const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+    if (!stat || (stat.isFile() && stat.nlink === 1)) return filename;
+    if (!stat.isFile() || stat.nlink !== 2 || attempt >= 20) {
+      throw new Error('Editor observation lock must be regular and cannot use links.');
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
 function ensureDirectory(root, relative) {
   let partial = '';
   for (const part of relative.split('/')) {
@@ -368,7 +383,7 @@ async function observeEditorCommand(projectDir, options = {}) {
   }
   const preparedReport = reports.prepareEditorReport(root, options);
   ensureDirectory(root, '.asef/editor/observations');
-  const lockPath = safePath(root, '.asef/editor/observations.lock', { missing: true });
+  const lockPath = await observationLockPath(root);
   const lock = new FileLock(lockPath);
   const beforeHash = computeEditorSourceHash(root);
   const inputHash = isolated ? computeSourceTreeHash(root, { bounded: true }) : null;
