@@ -380,3 +380,26 @@ test('Schema Validator: Advanced keywords ($ref, const, format, oneOf, anyOf, al
   const badOneOf = { ...validObj, choice: 'OPTION_C' };
   assert.strictEqual(validator.validate(badOneOf, testSchema).valid, false);
 });
+
+test('retired manifest identity stays rejected under explicit and environment trust', t => {
+  // Public SPKI only. No retired signing material is needed to exercise admission.
+  const identity = 'MCowBQYDK2VwAyEA0jB6GeJotZm7zYBkmzm/ALrgzkNtmk98BTOHMVXzsEg=';
+  assert.throws(() => ManifestSigner.registerTrustedKey(identity), /Retired/);
+  assert.throws(() => ManifestSigner.registerTrustedKey(identity.slice(0, -1)), /Retired/);
+  assert.ok(!ManifestSigner.getTrustedKeys().includes(identity));
+  const pair = ManifestSigner.generateKeyPair();
+  const signed = ManifestSigner.signPayload({ gitCommit: 'HEAD', releaseVersion: '1.0.0',
+    sourceTreeHash: 'a'.repeat(64), evidenceRecordIds: ['test'] }, pair.privateKey);
+  const block = ManifestSigner.formatSignatureBlock(signed, identity);
+  const previous = process.env.ASEF_TRUSTED_KEYS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ASEF_TRUSTED_KEYS;
+    else process.env.ASEF_TRUSTED_KEYS = previous;
+  });
+  process.env.ASEF_TRUSTED_KEYS = identity;
+  for (const options of [{}, { trustedKeys: [identity] }]) {
+    const result = ManifestSigner.verifyManifest(block, null, options);
+    assert.equal(result.valid, false);
+    assert.match(result.reason, /Retired/);
+  }
+});
