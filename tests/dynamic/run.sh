@@ -85,6 +85,15 @@ if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
   docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=0 WHERE quantity=1' >/dev/null
   echo 'Rejected a success response after database rollback.'
 fi
+for defect in write-on-load boolean-count; do
+  touch ".data/flags/$defect"
+  if "${probe[@]}" >.data/defect.json; then echo "Accepted $defect"; exit 1; fi
+  node -e "const r=require('./.data/defect.json'); const expected=process.argv[1]==='write-on-load'?'PersistenceMismatch':'QuantityMismatch'; if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes(expected)) throw Error('unexpected failure for '+process.argv[1])" "$defect"
+  rm ".data/flags/$defect"
+  reset_booking
+  docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=0 WHERE quantity=1' >/dev/null
+  echo "Rejected $defect."
+done
 touch .data/flags/ui-only
 if "${probe[@]}" >.data/ui.json; then echo 'Frontend-only cart accepted'; exit 1; fi
 node -e "const r=require('./.data/ui.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TimeoutError')) throw Error('unexpected UI failure')"
