@@ -327,9 +327,17 @@ against the local build. CI retains mern.json and ts-pg.json.
 
 The restart rotates the synthetic session. The old cookie must fail both reads
 and writes. A separate negative control rejects a reused cookie, then resets
-the fixture before the passing trial. The fixture uses privileged
-test database accounts, so do not use it with existing databases. It makes no
-least-privilege, sign-in, Next.js, hosted or native-generation claim. The
+the fixture before the passing trial.
+
+Use fresh disposable databases only. A bootstrap account seeds each cart,
+creates distinct application and observer logins and disconnects before replay.
+PostgreSQL restricts the application to the buyer row and quantity updates.
+MongoDB grants find and update on the cart collection, with owner checks in
+the API. Both replays must reject observer writes and application deletes.
+They also check PostgreSQL owner isolation and MongoDB collection boundaries.
+The fixture runs in one trusted process that can still access bootstrap files.
+This verifies database grants only. Separate OS identities, hosted secret
+rotation, real sign-in, Next.js and native generation remain unverified. The
 registry exposes both probes for discovery without enabling product admission.
 
 ### Spring reservation reference
