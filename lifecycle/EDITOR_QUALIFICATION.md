@@ -304,7 +304,9 @@ row and reload it through a new HTTP listener and browser context. An independen
 database connection checks both records. The probe hashes the served script
 against the local build. CI retains mern.json and ts-pg.json.
 
-The same synthetic session survives the restart. The fixture uses privileged
+The restart rotates the synthetic session. The old cookie must fail both reads
+and writes. A separate negative control rejects a reused cookie, then resets
+the fixture before the passing trial. The fixture uses privileged
 test database accounts, so do not use it with existing databases. It makes no
 least-privilege, sign-in, Next.js, hosted or native-generation claim. The
 registry exposes both probes for discovery without enabling product admission.
