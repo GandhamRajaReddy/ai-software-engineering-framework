@@ -615,5 +615,36 @@ function getEditorContext(projectDir, { additionalSkills = [] } = {}) {
   });
 }
 
-module.exports = { EDITOR_STAGES, editorPaths, startEditorWorkflow, getEditorContext, getEditorStatus,
+function dispatchEditorBatch(projectDir, options) {
+  const { dispatch, text } = require('./dispatch');
+  const p = editorPaths(projectDir);
+  p.dispatchLock = contained(p.workflowDir, 'dispatch.lock');
+  const snapshot = () => new FileLock(p.lockFile).withLock(() => {
+    const context = getEditorContext(p.projectDir);
+    if (context.currentStage !== 4 || context.blockers.length || !context.readyBatch.length) {
+      fail('Dispatch requires current unblocked stage 4 tasks.');
+    }
+    const tasks = context.readyBatch.map(task => {
+      const skills = [...new Set([...context.stage.skills, ...architecture.skillsFor(context.architecture, 4), ...task.skills])];
+      return { ...task, skills, skillBundle: resolveSkills(p, skills).skillBundleDigest };
+    });
+    const contract = text(fs.readFileSync(artifact(p, '02_architecture_spec.md').path, 'utf8'));
+    const binding = sha256(JSON.stringify([p.frameworkDigest, observations.computeEditorSourceHash(p.projectDir),
+      sha256(fs.readFileSync(p.stateFile)), tasks, contract]));
+    let bytes = 0;
+    const read = name => {
+      const filename = contained(p.projectDir, name, { source: true });
+      if (!fs.existsSync(filename)) return null;
+      bytes += fs.statSync(filename).size;
+      if (bytes > 8 * 1024 * 1024) fail('Dispatch input exceeds batch limit.');
+      return text(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(filename)));
+    };
+    return { tasks, contract, binding, read };
+  });
+  return dispatch(p, options, snapshot, binding => {
+    if (snapshot().binding !== binding) fail('Stale task dispatch.');
+  });
+}
+
+module.exports = { dispatchEditorBatch, EDITOR_STAGES, editorPaths, startEditorWorkflow, getEditorContext, getEditorStatus,
   checkpointEditorWorkflow, reopenEditorWorkflow, observeEditorDeployment };

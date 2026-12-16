@@ -422,3 +422,63 @@ test('a checkpointed required service cannot be omitted by a static architecture
   assert.throws(() => f.checkpoint(2), /unsupported/);
   assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 2);
 });
+
+test('isolated batch proposals match the serial fallback without completing tasks', async t => {
+  const f = fixture(t);
+  f.plan.tasks[1].dependsOn = [];
+  f.advance(4);
+  let active = 0, peak = 0;
+  const run = async ({ lease, binding, task, files, contract }) => {
+    assert.match(contract, /architecture_spec/);
+    assert.match(task.skillBundle, /^[a-f0-9]{64}$/);
+    assert.deepEqual(Object.keys(files), task.files);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    active--;
+    files[task.files[0]] = task.id;
+    return { lease, binding, id: task.id, files };
+  };
+  const serial = await f.api.dispatchEditorBatch(f.projectDir, { client: { parallel: true }, run });
+  assert.equal(peak, 1);
+  const parallel = await f.api.dispatchEditorBatch(f.projectDir, { client: { parallel: true, isolatedWorkspaces: true }, run });
+  assert.equal(peak, 2);
+  assert.deepEqual(parallel.files, serial.files);
+  assert.equal(parallel.digest, serial.digest);
+  assert.equal(f.api.getEditorContext(f.projectDir).readyBatch.length, 2);
+  assert.equal(fs.existsSync(path.join(f.projectDir, 'site')), false);
+});
+
+test('dispatch rejects stale, conflicting and cross-owner proposals and records failures', async t => {
+  const f = fixture(t);
+  f.advance(4);
+  const dispatch = run => f.api.dispatchEditorBatch(f.projectDir, { run });
+  const output = ({ task, lease, binding }) => ({ id: task.id, lease, binding, files: { 'site/index.html': 'ok' } });
+  await assert.rejects(dispatch(input => ({ ...output(input), lease: 'another' })), /rejected/);
+  await assert.rejects(dispatch(input => ({ ...output(input), files: { 'site/menu.js': 'bad' } })), /rejected/);
+  await assert.rejects(dispatch(async input => {
+    await assert.rejects(dispatch(output), /Active/);
+    fs.writeFileSync(path.join(f.projectDir, 'external.js'), 'change');
+    return output(input);
+  }), /Stale/);
+  const dir = path.join(f.projectDir, '.asef/editor');
+  const files = fs.readdirSync(dir).filter(name => name.startsWith('dispatch-'));
+  assert.equal(files.length, 3);
+  for (const file of files) assert.equal(JSON.parse(fs.readFileSync(path.join(dir, file))).outcome, 'rejected');
+});
+
+test('dispatch expires stalled work and excludes private files before sending tasks', async t => {
+  const f = fixture(t);
+  f.advance(4);
+  let signal;
+  await assert.rejects(f.api.dispatchEditorBatch(f.projectDir, { timeoutMs: 10, run(_, abort) {
+    signal = abort;
+    return new Promise(() => {});
+  } }), /rejected/);
+  assert.equal(signal.aborted, true);
+  const other = fixture(t);
+  other.plan.tasks[0].files = ['site/.env.production'];
+  other.advance(4);
+  let called = false;
+  await assert.rejects(other.api.dispatchEditorBatch(other.projectDir, { run() { called = true; } }), /private/);
+  assert.equal(called, false);
+});
