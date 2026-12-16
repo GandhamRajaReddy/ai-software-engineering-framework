@@ -1040,3 +1040,24 @@ test('Release Compatibility Rollback, Deployment-to-Rework Loop & Clean-Room Rec
     fs.rmSync(efDir, { recursive: true, force: true });
   }
 });
+
+test('benchmark HTTP probe joins the server before returning its working directory', async t => {
+  const dir = makeTmpDir('asef-probe-close-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  fs.writeFileSync(path.join(dir, 'server.js'), `
+    const fs = require('node:fs');
+    fs.writeFileSync('pid', String(process.pid));
+    process.on('SIGTERM', () => setTimeout(() => {
+      fs.writeFileSync('closed', 'yes');
+      process.exit(0);
+    }, 100));
+    require('node:http').createServer((req, res) => res.end('{"ready":true}'))
+      .listen(Number(process.env.PORT), '127.0.0.1');
+  `);
+  const { probeLiveHttpServer } = require('../benchmarks/acceptance-suites');
+  const result = await probeLiveHttpServer(dir);
+  assert.equal(result.passed, true);
+  if (process.platform !== 'win32') assert.equal(fs.readFileSync(path.join(dir, 'closed'), 'utf8'), 'yes');
+  const pid = Number(fs.readFileSync(path.join(dir, 'pid')));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
