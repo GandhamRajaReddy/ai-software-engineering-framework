@@ -315,6 +315,24 @@ jobs:
           npm run test:dynamic
       - name: Replay a protected v2 booking and cart contract
         run: /usr/bin/python3 tests/dynamic/review.py
+      - name: Verify Redis queue recovery, Celery retry and authenticated WebSocket reconnect
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          (
+            cd "$RUNNER_TEMP"
+            curl --fail --silent --show-error --retry 2 --max-time 30 https://codeload.github.com/redis/redis/tar.gz/refs/tags/7.4.7 -o redis.tar.gz
+            echo '3242fbfc54753f594990f89db5c9660c2732582422ff1e8d8237c93bb6b0fd6d  redis.tar.gz' | sha256sum -c -
+            tar -xzf redis.tar.gz
+            make -j4 -C redis-7.4.7 MALLOC=libc OPTIMIZATION=-O1 redis-server
+          )
+          export PATH="$RUNNER_TEMP/redis-7.4.7/src:$PATH"
+          python -m venv "$RUNNER_TEMP/asef-services"
+          source "$RUNNER_TEMP/asef-services/bin/activate"
+          python -m pip install -r tests/services/requirements.txt
+          python -I tests/services/test_probe.py
+          mkdir -p editor-qualification-results
+          python -I tests/services/replay.py > editor-qualification-results/async-services.json
       - name: Retain complete specimen results, including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

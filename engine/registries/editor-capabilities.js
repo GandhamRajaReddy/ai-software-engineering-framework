@@ -60,6 +60,12 @@ const profiles = {
 const registry = freeze({
   schemaVersion: 1, authority: 'editor-development', productionQualified: false,
   adapters, profiles, developmentStacks: Object.keys(PRESET_STACKS),
+  // Reference probes are discoverable but cannot satisfy application evidence.
+  referenceProbes: {
+    'async-services-v1': { runtime: ['python', 'redis', 'celery', 'websocket'],
+      entry: 'engine/qualification/async_services.py', environment: 'disposable-loopback',
+      exclusions: ['live-provider', 'hosted-recovery', 'product-admission'], productionQualified: false }
+  },
   unsupported: ['redis', 'worker', 'celery', 'websocket', 'external-integration', 'mongodb', 'payments']
 });
 

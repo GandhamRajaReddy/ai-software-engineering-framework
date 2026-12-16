@@ -246,3 +246,30 @@ The inventory input is an array of these records with id, campaign and elapsedMs
 Retain the exact underlying artifacts and check their contents and signatures
 independently. Hash formatting cannot establish provenance. Report every missing
 trial as unrun. Never promote an inventory or fixture result to a live-client claim.
+
+## Asynchronous reference probe (ASEF-111)
+
+Use a disposable Linux machine with Python 3.12 and redis-server on PATH.
+In a separate virtual environment from the Django replay run
+
+```bash
+python -m pip install -r tests/services/requirements.txt
+python -I tests/services/test_probe.py
+python -I tests/services/replay.py
+```
+
+The harness starts Redis on a private Unix socket with no TCP listener, kills a
+worker, observes a queued job during the outage and starts a replacement. A
+local HTTP provider deliberately times out once. Celery retries and then receives
+a duplicate delivery. The supervisor opens independent SQLite connections to
+verify one effect and two completed deliveries. The realtime fixture rejects
+two unauthorized reads and repeats the owner read on a new WebSocket.
+
+CI retains the bounded counters in `async-services.json`. For a new product,
+supply independent submit, queue, recovery, durable read and realtime adapters
+to `engine/qualification/async_services.py`. The snapshot tuple counts timeouts,
+completed deliveries and committed effects for one fresh key. A positive
+submission response has no evidentiary weight. Exercise real provider-specific
+authorization, broker restart, in-flight worker loss and distributed transaction
+semantics separately. The registry lists this as a reference probe only.
+Product profiles requiring these services still fail integrated admission.
