@@ -282,6 +282,17 @@ jobs:
           DATABASE_URL: postgresql://testuser:testpassword@localhost:5432/testdb
         run: node tests/live-postgres-integration.js
 
+      - name: Exercise Spring HTTP transactions and Surefire evidence
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/testdb
+          SPRING_DATASOURCE_USERNAME: testuser
+          SPRING_DATASOURCE_PASSWORD: testpassword
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          touch "$RUNNER_TEMP/spring-start"
+          mvn -B -ntp -f tests/spring/pom.xml clean test
+          python3 -I tests/spring/check.py "$RUNNER_TEMP/spring-start"
+
   native-editor-qualification:
     name: Native Editor Website Qualification
     runs-on: ubuntu-latest

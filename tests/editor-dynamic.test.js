@@ -407,10 +407,10 @@ test('TLS host agent rejects stale images, unhealthy services, redirects and rep
     }
   });
 
-test('reference cart probes reject public targets and cannot admit unqualified product profiles', async () => {
+test('reference probes reject public targets and cannot admit unqualified product profiles', async () => {
   const { checkCart } = require('../engine/qualification/cart-runtime');
   const { registry, lookup } = require('../engine/registries/editor-capabilities');
-  for (const id of ['mern-cart-v1', 'typescript-cart-v1']) {
+  for (const id of ['mern-cart-v1', 'typescript-cart-v1', 'spring-reservation-v1']) {
     assert.equal(registry.referenceProbes[id].productionQualified, false);
     assert.equal(lookup(id), null);
   }

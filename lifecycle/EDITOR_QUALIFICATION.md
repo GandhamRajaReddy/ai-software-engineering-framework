@@ -308,3 +308,25 @@ The same synthetic session survives the restart. The fixture uses privileged
 test database accounts, so do not use it with existing databases. It makes no
 least-privilege, sign-in, Next.js, hosted or native-generation claim. The
 registry exposes both probes for discovery without enabling product admission.
+
+### Spring reservation reference
+
+The PostgreSQL CI job exercises `spring-reservation-v1` with Java 21, Maven,
+Spring Boot and a disposable database. For local replay configure
+`SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
+`SPRING_DATASOURCE_PASSWORD` through isolated test environment injection.
+Use a fresh database where the fixture can create and drop its own table.
+
+```sh
+marker=$(mktemp)
+mvn -B -ntp -f tests/spring/pom.xml clean test &&
+  python3 -I tests/spring/check.py "$marker"
+```
+
+Real loopback requests exercise anonymous denial, wrong-owner denial,
+a committed reservation and duplicate rejection. JDBC checks both rows.
+The Surefire reader requires fresh results for all three JUnit methods,
+rejects skips, retries and contradictory counts, and emits case names and a
+report digest. Keep the raw XML private as it includes system properties.
+This controlled fixture grants no product admission, independent reviewer
+signature, hosted identity or production qualification.
