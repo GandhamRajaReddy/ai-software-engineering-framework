@@ -248,3 +248,13 @@ test('planner and editor agree on explicit capability and service requirements w
   assert.deepEqual(java.editorSupport.profiles, []);
   assert.equal(java.editorSupport.productionQualified, false);
 });
+
+test('independent dynamic review refuses unsigned authority and legacy unprotected contracts', () => {
+  const { issueReview } = require('../engine/verification/dynamic-acceptance');
+  const { generateKeyPairSync } = require('node:crypto');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const options = { projectDir: path.join(__dirname, 'dynamic'), reviewerFile: path.join(__dirname, 'dynamic/reviewer.json') };
+  assert.throws(() => issueReview(options, privateKey), /public key/);
+  assert.throws(() => issueReview(options, publicKey), /outside/);
+  assert.throws(() => issueReview({ ...options, projectDir: path.resolve(__dirname, '../engine') }, publicKey), /protected v2/);
+});
