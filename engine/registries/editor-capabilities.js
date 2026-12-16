@@ -62,6 +62,9 @@ const registry = freeze({
   adapters, profiles, developmentStacks: Object.keys(PRESET_STACKS),
   // Reference probes are discoverable but cannot satisfy application evidence.
   referenceProbes: {
+    'spring-reservation-v1': { runtime: ['java21', 'spring-boot', 'postgres'],
+      entry: 'engine/qualification/surefire.py', environment: 'disposable-loopback',
+      exclusions: ['hosted-deployment', 'product-admission'], productionQualified: false },
     'mern-cart-v1': { runtime: ['react', 'express', 'node', 'mongodb'],
       entry: 'engine/qualification/cart-runtime.js', environment: 'disposable-loopback',
       exclusions: ['hosted-deployment', 'product-admission'], productionQualified: false },
