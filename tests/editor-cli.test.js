@@ -51,6 +51,9 @@ test('installed editor CLI preserves instructions and completes a resumable obse
   assert.ok(fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8').startsWith(userRules));
   const cli = path.join(root, '.asef/framework/bin/asef.js');
   assert.equal(json(cli, root, ['init', '.', '--editor']).frameworkDigest, installed.frameworkDigest);
+  const registry = json(cli, root, ['editor', 'capabilities']);
+  assert.deepEqual(registry, require('../engine/registries/editor-capabilities').registry);
+  run(cli, root, ['editor', 'capabilities', '--profile', 'custom'], 1);
 
   const goal = 'Build an accessible static greeting page without a backend or external integration.';
   fs.writeFileSync(path.join(root, 'problem.md'), goal);

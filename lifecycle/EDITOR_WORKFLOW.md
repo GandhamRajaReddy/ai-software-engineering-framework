@@ -92,6 +92,36 @@ The requirement and design documents should drive implementation. For a website,
 
 Write `architecture.json` alongside the three stage 2 Markdown files. Record the user's exact constraints in the requirements first. Set `requiredStack` from a hard requirement, `existingStack` from the inspected manifests, and use JSON null for absent constraints. Pause on conflicts. Document preferences, rejected options, sources, migration approval and operational cost in the decision record. The CLI checks declared constraints and a limited set of dynamic keywords. Human review still matters for omissions and ambiguous language.
 
+Inspect the registry shipped with the installed snapshot before selecting a profile.
+
+```bash
+node .asef/framework/bin/asef.js editor capabilities
+```
+
+This read-only command prints schema version 1. Each profile lists its stack, adapters, capabilities, services, environment, exclusions, deployment observer and check groups. Each adapter lists runtime prerequisites and report formats. The command describes support. It does not install dependencies, probe services or authorize a release.
+
+| Profile | Scope | Required checks |
+| --- | --- | --- |
+| `static-site-v1` | Static files, browser, optional local or HTTPS static staging observation | Build manifest, functional tests, Playwright browser, axe, security |
+| `python-react-postgres-single-host-v1` | Disposable loopback Django/DRF, React and PostgreSQL with authenticated sessions | Build manifest, pytest, Bandit, PostgreSQL journey, Playwright browser, axe and npm audit |
+| `development-only` | A candidate stack with no matching integrated adapter set | Exploratory checks only. Stage 5 remains blocked |
+
+At stage 1, translate hard dependencies from the problem into explicit lines in `01_requirements_spec.md`. Use comma-separated lowercase IDs. Keep the ordinary REQ identifiers and business descriptions.
+
+```text
+REQ-001: An authenticated buyer can add an item and retrieve it after reload.
+Required capabilities: browser, api, authentication, postgres
+Required services: django, postgres
+```
+
+These lines in the original goal and requirements accumulate. They cannot cancel one another. For example, adding `Required services: redis` prevents either integrated profile from passing admission. Preserve this constraint and choose development-only for a supported candidate until a matching adapter exists. Prose detection covers only some direct requests. Always record worker, queue, realtime, external integration and data-store requirements explicitly.
+
+The architecture must declare exactly the selected profile's capabilities. Optional `requiredServices` adds service IDs. Optional `environment` pins the verification environment (`static-files` or `disposable-loopback`). Omission inherits the profile's dependencies. The registry owns `adapters`, `services`, `checks`, `evidence`, `registryVersion`, `productionQualified` and `deploymentObservation`. Do not put these output fields in architecture.json.
+
+At stage 5, **every** check group needs a passing report of its declared kind. Formats within one group are alternatives. Two security groups require both reports. A Playwright test report cannot substitute for a browser report. The usual source, build-order, reviewed-case and freshness checks still apply. The planner's `editorSupport.profiles` lists candidates compatible with the selected stack and declared needs. It never authorizes standalone production execution.
+
+To add an adapter, update `engine/registries/editor-capabilities.js`, implement its parser and invocation checks, and exercise real installed-product acceptance plus failing controls. Only the pinned framework defines adapters. Existing snapshots retain their original policy until explicitly upgraded.
+
 For a read-only public page, use a decision such as
 
 ```json

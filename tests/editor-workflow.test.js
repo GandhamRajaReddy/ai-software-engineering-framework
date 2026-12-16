@@ -71,12 +71,13 @@ function fixture(t, { reviewed = false } = {}) {
     return checkpoint(4, { tasks: plan.tasks.map(task => ({ id: task.id, status: 'completed', summary: 'Implemented the specified task.' })) });
   };
   const observe = () => {
+    const formats = { build: 'build-files', test: 'node-test-tap', browser: 'playwright-json', accessibility: 'axe-json', security: 'npm-audit-json' };
     const started = Date.now() - 100;
     for (const kind of ['build', 'test', 'browser', 'accessibility', 'security']) records.push({
       schemaVersion: 1, id: `OBS-${crypto.randomUUID()}`, sequence: records.length + 1, kind, argv: ['node', '--test'], exitCode: 0,
       passed: true, sourceHash: observations.computeEditorSourceHash(projectDir), startedAt: new Date(started + records.length * 10).toISOString(),
       finishedAt: new Date(started + records.length * 10 + 1).toISOString(), authority: 'editor-host-observation', productionQualified: false,
-      report: { summary: { passed: true, kind, cases: plan.requirements.map(id => ({ id: `case:${id}`, title: id, status: 'passed' })) } }
+      report: { format: formats[kind], summary: { passed: true, kind, cases: plan.requirements.map(id => ({ id: `case:${id}`, title: id, status: 'passed' })) } }
     });
     write('verification.json', { schemaVersion: 2,
       requirements: plan.requirements.map(id => ({ id, cases: [{ observationId: records.find(r => r.kind === 'test').id, caseId: `case:${id}` }] })),
@@ -410,4 +411,14 @@ test('reviewed dynamic workflow pins the requirement set and journey across rewo
   assert.equal(status.status, 'REWORK_REQUIRED');
   assert.equal(status.stale[0].stage, 0);
   assert.match(status.stale[0].reason, /predeclared reviewer contract changed/);
+});
+
+test('a checkpointed required service cannot be omitted by a static architecture', t => {
+  const f = fixture(t);
+  f.advance(1);
+  f.write('01_requirements_spec.md', 'REQ-001: Show greeting.\nRequired services: redis');
+  f.checkpoint(1);
+  f.artifacts(2);
+  assert.throws(() => f.checkpoint(2), /unsupported/);
+  assert.equal(f.api.getEditorStatus(f.projectDir).currentStage, 2);
 });

@@ -5,9 +5,14 @@ const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { admit, eligibleBatch, verifyArchitecture } = require('../engine/editor/architecture');
-const { parseEditorReport } = require('../engine/editor/reports');
+const { FORMATS, parseEditorReport } = require('../engine/editor/reports');
 const { checkProjectSecrets } = require('../engine/editor/secret-policy');
 const input = require('./dynamic/architecture.json');
+function observedReports(decision, summary) {
+  return decision.evidence.map(format => ({
+    id: format, kind: format === 'playwright-json' ? 'browser' : FORMATS[format][0], report: { format, summary }
+  }));
+}
 const decide = patch => admit({ ...input, ...patch }, 'Add to cart', ['REQ-001'], false);
 
 test('architecture admission preserves constraints, compares candidates and separates development support', () => {
@@ -27,7 +32,7 @@ test('architecture admission preserves constraints, compares candidates and sepa
 test('all journey layers must map to selected reports for the exact contract', () => {
   const decision = { ...decide({}), journeys: input.journeys, contractDigest: 'a'.repeat(64) };
   const build = { files: [{ path: 'dist/app.js', sha256: '1'.repeat(64) }] };
-  const records = decision.evidence.map(format => ({ id: format, kind: 'browser', report: { format, summary: { contractDigest: decision.contractDigest, cases: [{ scripts: [build.files[0].sha256] }] } } }));
+  const records = observedReports(decision, { contractDigest: decision.contractDigest, cases: [{ scripts: [build.files[0].sha256] }] });
   const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:REQ-001' }));
   const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: 'REQ-001', cases }] };
   verifyArchitecture(decision, mapping, records, build);
@@ -151,7 +156,7 @@ test('v2 requires the exact reviewed ordered operations, digest and served build
     const raw = { schemaVersion: 2, contractDigest: decision.contractDigest, reviewerDigest: decision.reviewerDigest,
       results: [{ id: booking.id, scripts: [build.files[0].sha256], steps: executed }], ...patch };
     const summary = parseEditorReport('postgres-journey-json', 'browser', JSON.stringify(raw));
-    const records = decision.evidence.map(format => ({ id: format, kind: 'browser', report: { format, summary } }));
+    const records = observedReports(decision, summary);
     const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:' + booking.id }));
     const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: booking.id, cases }] };
     verifyArchitecture(decision, mapping, records, build);
@@ -164,4 +169,69 @@ test('v2 requires the exact reviewed ordered operations, digest and served build
   assert.throws(() => verify(steps, { reviewerDigest: 'e'.repeat(64) }), /reviewer/);
   assert.throws(() => verify(steps, { schemaVersion: 1, reviewerDigest: undefined }), /transition evidence/);
   assert.throws(() => verify(steps, { contractDigest: 'e'.repeat(64) }), /contract changed/);
+});
+
+test('pinned capability registry resolves exact environments and fails closed on unsupported services', () => {
+  const { registry, lookup } = require('../engine/registries/editor-capabilities');
+  assert.equal(registry.productionQualified, false);
+  assert.equal(lookup('constructor'), null);
+  assert.equal(lookup('__proto__'), null);
+  const result = decide({ requiredServices: ['postgres'], environment: 'disposable-loopback' });
+  assert.deepEqual(result.services, ['django', 'postgres']);
+  assert.equal(result.registryVersion, 1);
+  assert.equal(result.productionQualified, false);
+  assert.throws(() => result.adapters.push('custom'));
+  assert.throws(() => registry.adapters['web-build-v1'].checks.browser.pop());
+  for (const patch of [
+    { requiredServices: ['postgres','redis'] }, { requiredServices: ['postgres','postgres'] },
+    { requiredServices: null }, { requiredServices: 'postgres' }, { environment: 'production' },
+    { services: ['redis'] }, { adapters: [] }, { evidence: [] }, { productionQualified: true },
+    { profile: '__proto__' }, { profile: 'node-http-single-host-v1' }
+  ]) assert.throws(() => decide(patch), /Architecture/);
+  for (const capability of registry.unsupported) {
+    const capabilities = [...input.capabilities, capability];
+    assert.throws(() => decide({ capabilities }), /unsupported/);
+    const dev = decide({ capabilities, profile: 'development-only' });
+    assert.equal(dev.evidence, null);
+    assert.equal(dev.productionQualified, false);
+    assert.throws(() => verifyArchitecture(dev), /development-only/);
+  }
+});
+
+test('every registered check is mandatory in its declared category', () => {
+  const { registry, verifyReports } = require('../engine/registries/editor-capabilities');
+  for (const [id, profile] of Object.entries(registry.profiles)) {
+    assert.equal(profile.productionQualified, false);
+    assert.deepEqual(new Set(profile.checks.map(c => c.kind)), new Set(['test','build','accessibility','security','browser']));
+    const records = profile.checks.map(({ kind, formats }) => ({ kind, report: { format: formats[0] } }));
+    verifyReports(id, records);
+    for (const [i, check] of profile.checks.entries()) {
+      const rest = records.filter((_, index) => index !== i);
+      assert.throws(() => verifyReports(id, rest), /missing/);
+      assert.throws(() => verifyReports(id, [...rest, { ...records[i], kind: 'wrong' }]), /missing/);
+      for (const format of check.formats) verifyReports(id, [...rest, { kind: check.kind, report: { format } }]);
+    }
+  }
+  assert.throws(() => verifyReports('unknown', []), /no integrated/);
+});
+
+test('planner and editor agree on explicit capability and service requirements without granting controller authority', () => {
+  const { ArchitecturePlanner } = require('../engine/planning/architecture-planner');
+  const plan = problemStatement => new ArchitecturePlanner().planArchitecture({ problemStatement, proposedStack: 'django-drf' });
+  const allowed = 'Build with Django.\nRequired capabilities: browser, api, postgres\nRequired services: postgres';
+  assert.deepEqual(plan(allowed).editorSupport.profiles, [input.profile]);
+  assert.equal(plan(allowed).productionProfile, null);
+  assert.equal(admit(input, allowed, ['REQ-001'], false).profile, input.profile);
+  for (const extra of ['Required services: redis', 'Required capabilities: worker', 'Must use Celery', 'Requires WebSockets']) {
+    const scope = allowed + '\n' + extra;
+    assert.deepEqual(plan(scope).editorSupport.profiles, []);
+    assert.throws(() => admit(input, scope, ['REQ-001'], false), /required|unsupported/);
+  }
+  assert.throws(() => admit(input, 'Required services: postgres,', ['REQ-001'], false), /invalid/);
+  for (const scope of ['Use Django without Redis', 'Use Django without using Redis', 'Do not use Redis with Django']) {
+    assert.deepEqual(plan(scope).editorSupport.profiles, [input.profile]);
+  }
+  const java = new ArchitecturePlanner().planArchitecture({ problemStatement: 'Use Java Spring Boot.' });
+  assert.deepEqual(java.editorSupport.profiles, []);
+  assert.equal(java.editorSupport.productionQualified, false);
 });
