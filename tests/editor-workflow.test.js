@@ -499,3 +499,52 @@ test('dispatch retains available client usage even when native editing fails', a
   assert.equal(task.usage.outputTokens, null);
   assert.equal(task.usage.costMicrosUsd, null);
 });
+
+test('dispatch exposes only task-bound screened skills and records actual retrieval separately', async t => {
+  const f = fixture(t);
+  f.plan.tasks[1].dependsOn = [];
+  f.plan.tasks[0].skills.push('token-budget-optimization');
+  f.advance(4);
+  const id = 'token-budget-optimization';
+  const expected = fs.readFileSync(path.join(frameworkRoot, 'skills', id, 'SKILL.md'), 'utf8');
+  const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+  const readers = [];
+  const result = await f.api.dispatchEditorBatch(f.projectDir, {
+    client: { parallel: true, isolatedWorkspaces: true },
+    run({ task, lease, binding }, signal, report, readSkill) {
+      readers.push(readSkill);
+      assert.equal(hash(JSON.stringify(task.skillManifest)), task.skillBundle);
+      assert.throws(() => readSkill('../private'), /unavailable/);
+      if (task.id === 'TASK-001') assert.equal(readSkill(id), expected);
+      else {
+        task.skillManifest.push({ dir: id, sha256: hash(expected) });
+        assert.throws(() => readSkill(id), /unavailable/);
+      }
+      return { lease, binding, id: task.id, files: { [task.files[0]]: 'result' } };
+    }
+  });
+  for (const read of readers) assert.throws(() => read('frontend-design'), /unavailable/);
+  const record = JSON.parse(fs.readFileSync(path.join(f.projectDir, '.asef/editor', 'dispatch-' + result.lease + '.json')));
+  assert.deepEqual(record.tasks.map(task => task.skillReads), [
+    [{ id, sha256: hash(expected), bytes: Buffer.byteLength(expected) }], []
+  ]);
+});
+
+test('failed dispatch retains bounded read receipts and revokes the reader', async t => {
+  const f = fixture(t);
+  f.advance(4);
+  let reader;
+  await assert.rejects(f.api.dispatchEditorBatch(f.projectDir, {
+    run(payload, signal, report, readSkill) {
+      reader = readSkill;
+      for (let i = 0; i < 65; i++) readSkill('frontend-design');
+    }
+  }), /rejected/);
+  assert.throws(() => reader('frontend-design'), /unavailable/);
+  const dir = path.join(f.projectDir, '.asef/editor');
+  const [task] = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(n => n.startsWith('dispatch-'))))).tasks;
+  assert.equal(task.outcome, 'rejected');
+  assert.ok(task.skillReads.length > 0 && task.skillReads.length <= 64);
+  const bytes = task.skillReads.reduce((sum, entry) => sum + entry.bytes, 0);
+  assert.ok(bytes <= 1048576 && (task.skillReads.length === 64 || bytes + task.skillReads[0].bytes > 1048576));
+});

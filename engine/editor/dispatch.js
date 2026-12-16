@@ -46,7 +46,7 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
   let timer;
   const record = { schemaVersion: 1, lease, parallel, tasks: [], outcome: 'rejected' };
   try {
-    const { tasks, contract, binding, read } = snapshot();
+    const { tasks, contract, binding, read, approved } = snapshot();
     checkPaths(tasks);
     record.binding = binding;
     const deadline = new Promise((_, reject) => {
@@ -58,15 +58,32 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
     let outputBytes = 0;
     const work = tasks.map(task => {
       const files = Object.fromEntries(task.files.map(name => [name, read(name)]));
-      const item = { id: task.id, skillBundle: task.skillBundle, outcome: 'pending' };
+      const item = { id: task.id, skillBundle: task.skillBundle, skillReads: [], outcome: 'pending' };
       record.tasks.push(item);
       return async () => {
         const payload = structuredClone({ lease, binding, task, contract, files });
         const usage = meter(payload);
+        let closed = false;
+        let skillBytes = 0;
+        const readSkill = id => {
+          if (closed || controller.signal.aborted || typeof id !== 'string' || !approved.get(task.id).has(id)) {
+            throw new Error('Skill unavailable for this task.');
+          }
+          const content = text(approved.get(task.id).get(id));
+          const bytes = Buffer.byteLength(content);
+          const sha256 = digest(content);
+          if (item.skillReads.length >= 64 || skillBytes + bytes > limit ||
+              !task.skillManifest.some(entry => entry.dir === id && entry.sha256 === sha256)) {
+            throw new Error('Skill digest mismatch or retrieval limit exceeded.');
+          }
+          skillBytes += bytes;
+          item.skillReads.push({ id, sha256, bytes });
+          return content;
+        };
         item.startedAt = new Date().toISOString();
         try {
           const result = await Promise.race([
-            run(payload, controller.signal, usage.report), deadline
+            run(payload, controller.signal, usage.report, readSkill), deadline
           ]);
           if (result?.lease !== lease || result?.binding !== binding || result?.id !== task.id ||
               !result.files || Object.keys(result.files).length !== task.files.length ||
@@ -83,6 +100,7 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
           item.outcome = 'rejected';
           throw new Error('Task output rejected: ' + task.id);
         } finally {
+          closed = true;
           item.usage = usage.finish();
           item.finishedAt = new Date().toISOString();
         }
