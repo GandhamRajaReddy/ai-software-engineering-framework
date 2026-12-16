@@ -316,3 +316,24 @@ test('JUnit must bind the direct pytest output path and runtime probes must use 
   await assert.rejects(observeEditorCommand(dir, { ...config, reportFormat: 'django-runtime-json',
     argv: ['python', '-I', 'fake.py', '--runtime'] }), /direct Python/);
 });
+
+test('observation preflight waits for atomic lock publication but refuses persistent aliases', async t => {
+  const dir = project(t);
+  const lock = path.join(dir, '.asef/editor/observations.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const temporary = lock + '.tmp.test';
+  const owner = JSON.stringify({ pid: process.pid, token: 'test' });
+  fs.writeFileSync(temporary, owner);
+  const run = () => observeEditorCommand(dir, { kind: 'test', hostObservation: true,
+    argv: ['node', '-e', 'process.exit(0)'] });
+  fs.linkSync(temporary, lock);
+  await assert.rejects(run(), /lock.*links/);
+  assert.equal(fs.readFileSync(temporary, 'utf8'), owner);
+  assert.equal(fs.statSync(lock).nlink, 2);
+  // Finish publishing and releasing while a second check is waiting.
+  const pending = run();
+  fs.unlinkSync(temporary);
+  fs.unlinkSync(lock);
+  assert.equal((await pending).passed, true);
+  assert.equal(readEditorObservations(dir).length, 1);
+});

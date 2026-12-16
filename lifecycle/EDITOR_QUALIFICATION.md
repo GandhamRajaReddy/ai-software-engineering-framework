@@ -117,3 +117,8 @@ Inspect `editor-qualification-results/cart-*.json` for status, attempts and
 Only trust a successful exit and completed record together. Replays use synthetic
 credentials, a test WSGI server and fault flags. They grant no hosted deployment,
 backup recovery or production approval.
+
+Parallel observers may briefly see both names while the file lock publishes
+its owner atomically. Preflight waits up to 20 five-millisecond intervals for
+that two-link state to clear. Persistent links still block observation. Inspect
+the owner and running checks before attempting recovery. Never remove a live lock.
