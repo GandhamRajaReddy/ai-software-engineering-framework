@@ -313,6 +313,15 @@ jobs:
           python -m pip install -r tests/dynamic/requirements.txt
           python -m playwright install chromium
           npm run test:dynamic
+      - name: Replay a protected v2 booking and cart contract
+        run: |
+          # Only the fixture is privileged. Run the verifier as the ordinary runner.
+          review=$(sudo mktemp /tmp/asef-review.XXXXXXXX)
+          trap 'sudo unlink "$review"' EXIT
+          node -e 'const c=require("./tests/dynamic/reviewer.json"); c.schemaVersion=2; c.requirementIds.push("REQ-002"); c.journeys.unshift(require("./tests/dynamic/booking.json")); console.log(JSON.stringify(c))' > "$RUNNER_TEMP/review.json"
+          sudo install -o root -g root -m 0444 "$RUNNER_TEMP/review.json" "$review"
+          test ! -w "$review"
+          ASEF_BOOKING_REVIEW="$review" npm run test:dynamic
       - name: Retain complete specimen results, including failures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

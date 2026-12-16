@@ -14,3 +14,13 @@ test('REQ-001 persisted quantity is accessible on reload', async ({ page }) => {
   const result = await page.evaluate(() => window.axe.run());
   fs.writeFileSync('test-results/axe.json', JSON.stringify(result));
 });
+
+test('REQ-002 booking state survives reload', async ({ page }) => {
+  const url = 'http://127.0.0.1:' + settings.HTTP_PORT;
+  await page.context().addCookies([{ name: 'sessionid', value: settings.SESSION_ID, url }]);
+  await page.goto(url + '/booking/');
+  const state = require('./.asef/editor/artifacts/architecture.json').journeys.some(j => j.steps) ? 'reserved' : 'open';
+  await expect(page.getByTestId('status')).toHaveText(state);
+  await page.reload();
+  await expect(page.getByTestId('status')).toHaveText(state);
+});

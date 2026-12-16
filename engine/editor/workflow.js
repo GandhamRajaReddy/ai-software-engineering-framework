@@ -379,7 +379,11 @@ function architectureDecision(p, state) {
   const scope = state.goal + '\n' + fs.readFileSync(artifact(p, '01_requirements_spec.md').path, 'utf8');
   const contract = reviewerPolicy(p, state);
   if (contract && contract.profile !== staticAcceptance.PROFILE) architecture.enforceReview(input, contract);
-  return { ...architecture.admit(input, scope, requirementIds(p), contract?.profile === staticAcceptance.PROFILE),
+  if (Array.isArray(input.journeys) && input.journeys.some(j => j?.steps) && contract?.schemaVersion !== 2) {
+    fail('Transition journeys require a protected v2 reviewer contract.');
+  }
+  return { ...(contract?.schemaVersion === 2 ? { reviewerDigest: state.acceptancePolicy.sha256 } : {}),
+    ...architecture.admit(input, scope, requirementIds(p), contract?.profile === staticAcceptance.PROFILE),
     contractDigest: artifact(p, 'architecture.json').sha256, journeys: input.journeys, browserOnly: input.browserOnly };
 }
 function verifyCoverage(p, state) {

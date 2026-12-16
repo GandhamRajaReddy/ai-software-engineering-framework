@@ -12,7 +12,9 @@ if (fs.existsSync(directory)) {
     const record = JSON.parse(fs.readFileSync(path.join(directory, filename)));
     const { sequence, id, sourceHash, commandDigest, exitCode, passed, startedAt, finishedAt } = record;
     attempts.push({ sequence, id, sourceHash, commandDigest, exitCode, passed, startedAt, finishedAt,
-      format: record.reportRequest?.format, reportHash: record.report?.sha256, cases: record.report?.summary.caseCount });
+      format: record.reportRequest?.format, reportHash: record.report?.sha256, cases: record.report?.summary.caseCount,
+      journeys: record.report?.format === 'postgres-journey-json'
+        ? record.report.summary.cases.map(({ id, steps, scripts }) => ({ id, steps, scripts })) : undefined });
   }
 }
 const workflow = '.asef/editor/workflow.json';

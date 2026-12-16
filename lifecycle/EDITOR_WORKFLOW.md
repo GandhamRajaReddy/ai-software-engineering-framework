@@ -107,7 +107,7 @@ A reviewer contract remains a separate option at workflow start. A static declar
 
 For a dynamic project, compare at least two of `mern`, `modern-ts-fullstack`, `django-drf`, `fastapi-postgres`, `springboot-enterprise` and `go-microservice`. The stage 2 checkpoint records the evaluator's heuristic ranking. Supply explicit constraints and explain assumptions. A higher score does not authorize changing a required stack. Use `development-only` for a supported candidate without a matching verification profile. This permits implementation and exploratory checks but blocks stage 5. Never omit a capability to fit a profile.
 
-The first local dynamic profile covers a single authenticated quantity increment per journey. Example decision
+Reviewer schema v1 covers a single authenticated quantity increment per journey. Example decision
 
 ```json
 {
@@ -155,6 +155,18 @@ node .asef/framework/bin/asef.js editor start --problem-file problem.md --accept
 ```
 
 Declare every requirement ID and include the same optional `browserOnly` list as in the decision. The CLI pins the contract path and digest. Stage 1 checks the exact ID set. Stage 2 and verification compare the profile, ordered journey declarations and browser-only assignments. Reopening a stage retains the original review contract. A changed external file invalidates the run. Use a separate reviewed run for an intentional change. Reviewers should protect their contract with separate filesystem permissions. The path and digest check cannot authenticate the author or prevent a workspace writer from forging local history. Without a reviewer, record self-review explicitly.
+
+### Reviewed state changes (reviewer schema v2)
+
+Keep architecture.json at schema 1. Set the external reviewer contract to schema 2, include at least one transition journey and copy the ordered journeys into the architecture. Existing increment journeys may coexist. See tests/dynamic/booking.json in the repository for a complete example.
+
+Have a separate administrator install the independently reviewed JSON outside the product, for example at `/etc/asef/reviews/booking.json` with root ownership and mode 0444. All parent directories must be root-owned and protected against replacement. Use a canonical path. Run the editor unprivileged on Linux without sudo, privileged capabilities or access to administrator-controlled mounts. The file must contain only public fixture data. The reader rejects editor-owned files even if read-only. The CI fixture tests file permissions on a disposable runner. It does not attest reviewer authorship, isolate the host interpreter or sign a verdict.
+
+Each transition journey supplies `id`, `page`, `table`, `owner`, `column`, `display` and 4–32 ordered `steps`. Seed exactly one row per account. A step declares a unique `id`, actor (`anonymous`, `other`, `owner`), same-origin `api`, `method` (GET, POST, PUT, PATCH or DELETE), flat JSON `body` (empty object for GET), exact HTTP `status`, one response `field` and expected `equals`, plus the owner's column values `before` and `after`. Use safe integers, booleans or short alphanumeric tokens with underscores or hyphens. The page must provide the Django CSRF cookie for protected writes.
+
+Include both anonymous and second-user denials (401 or 403), a successful change and a final owner GET returning the committed value. Errors and reads preserve state. Each step uses a fresh session context and checks both accounts. A fresh browser must read the final API and render the value in the reviewed test ID using scripts from the current build. Map the journey as `postgres:REQ-...` alongside its pytest and Playwright cases. The report retains ordered step IDs bound to both input digests. This checks one column and one sentinel per operation. It cannot establish multi-row atomicity, concurrent booking safety, hosted identity or production approval.
+
+### Disposable service setup
 
 Run migrations and serve the tested build and API on loopback using disposable fixtures. Use two different test owners with separate authenticated Django sessions. Seed the second quantity to a value distinct from the first and its expected increment. Give the separate PostgreSQL role `asef_reader` SELECT only on the fixture table in `asef_test`. Write a private, unlinked `.env.asef-test` (POSIX mode 0600) using a local fixture provisioner. Use one unquoted KEY=value per line for `HTTP_PORT`, `DB_PORT`, `OWNER_ID`, `SESSION_ID`, `OTHER_OWNER_ID`, `OTHER_SESSION_ID` and the reader's `DB_PASSWORD`. Never supply production data. The check changes the test owner's quantity. Reset fixtures between independent trials.
 

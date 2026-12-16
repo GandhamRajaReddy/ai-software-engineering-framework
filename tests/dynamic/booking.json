@@ -1,0 +1,12 @@
+{
+  "id": "REQ-002", "page": "/booking/", "table": "booking", "owner": "owner_id",
+  "column": "state", "display": "status",
+  "steps": [
+    {"id":"anonymous", "actor":"anonymous", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":403, "field":"code", "equals":"denied", "before":"open", "after":"open"},
+    {"id":"wrong-account", "actor":"other", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":403, "field":"code", "equals":"denied", "before":"open", "after":"open"},
+    {"id":"invalid", "actor":"owner", "method":"POST", "api":"/api/book/", "body":{"action":"cancel"}, "status":409, "field":"code", "equals":"conflict", "before":"open", "after":"open"},
+    {"id":"reserve", "actor":"owner", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":200, "field":"state", "equals":"reserved", "before":"open", "after":"reserved"},
+    {"id":"duplicate", "actor":"owner", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":409, "field":"code", "equals":"conflict", "before":"reserved", "after":"reserved"},
+    {"id":"reload", "actor":"owner", "method":"GET", "api":"/api/book/", "body":{}, "status":200, "field":"state", "equals":"reserved", "before":"reserved", "after":"reserved"}
+  ]
+}

@@ -107,3 +107,61 @@ test('reviewer contract rejects ambiguous IDs and fields that a probe cannot obs
   assert.throws(() => validateDynamicContract({ ...contract, browserOnly: ['REQ-001'] }));
   assert.throws(() => validateDynamicContract({ ...contract, payment: true }));
 });
+
+const booking = require('./dynamic/booking.json');
+const reviewed = { ...require('./dynamic/reviewer.json'), schemaVersion: 2, requirementIds: ['REQ-002'], journeys: [booking] };
+
+test('transition admission rejects incomplete, ambiguous or unobservable contracts', () => {
+  const { validateDynamicContract, enforceReview } = require('../engine/editor/architecture');
+  validateDynamicContract(reviewed);
+  assert.throws(() => validateDynamicContract({ ...reviewed, schemaVersion: 1 }));
+  assert.throws(() => enforceReview({ ...reviewed, journeys: [] }, reviewed));
+  for (const mutate of [
+    j => { j.table = 'bad table'; },
+    j => { j.steps[0].api = '//other'; },
+    j => { j.steps[0].actor = 'owner'; },
+    j => { j.steps[1].id = j.steps[0].id; },
+    j => { j.steps[1].status = 200; },
+    j => { j.steps[2].after = 'paid'; },
+    j => { j.steps[3].before = 'unknown'; },
+    j => { j.steps[3].status = 500; },
+    j => { j.steps[3].body = { data: {} }; },
+    j => { j.steps[3].optional = true; },
+    j => j.steps.pop()
+  ]) {
+    const journey = structuredClone(booking);
+    mutate(journey);
+    assert.throws(() => validateDynamicContract({ ...reviewed, journeys: [journey] }));
+  }
+});
+
+test('a v2 contract in the editor account remains untrusted even when chmod read-only', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-review-'));
+  const file = path.join(dir, 'review.json');
+  t.after(() => { fs.chmodSync(file, 0o600); fs.rmSync(dir, { recursive: true }); });
+  fs.writeFileSync(file, JSON.stringify(reviewed), { mode: 0o444 });
+  assert.throws(() => require('../engine/editor/reviewer-contract').readReviewerFile(__dirname, file), /protected|root-owned/);
+});
+
+test('v2 requires the exact reviewed ordered operations, digest and served build', () => {
+  const decision = { ...decide({}), journeys: [booking], contractDigest: 'a'.repeat(64), reviewerDigest: 'b'.repeat(64) };
+  const build = { files: [{ path: 'dist/app.js', sha256: 'c'.repeat(64) }] };
+  const steps = booking.steps.map(({ id }) => ({ id, status: 'passed' }));
+  function verify(executed, patch = {}) {
+    const raw = { schemaVersion: 2, contractDigest: decision.contractDigest, reviewerDigest: decision.reviewerDigest,
+      results: [{ id: booking.id, scripts: [build.files[0].sha256], steps: executed }], ...patch };
+    const summary = parseEditorReport('postgres-journey-json', 'browser', JSON.stringify(raw));
+    const records = decision.evidence.map(format => ({ id: format, kind: 'browser', report: { format, summary } }));
+    const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:' + booking.id }));
+    const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: booking.id, cases }] };
+    verifyArchitecture(decision, mapping, records, build);
+  }
+  verify(steps);
+  assert.throws(() => verify(steps.slice(1)), /executed steps/);
+  assert.throws(() => verify(steps.toReversed()), /executed steps/);
+  assert.throws(() => verify([...steps, steps[0]]), /transition evidence/);
+  assert.throws(() => verify([{ ...steps[0], status: 'skipped' }, ...steps.slice(1)]), /transition evidence/);
+  assert.throws(() => verify(steps, { reviewerDigest: 'e'.repeat(64) }), /reviewer/);
+  assert.throws(() => verify(steps, { schemaVersion: 1, reviewerDigest: undefined }), /transition evidence/);
+  assert.throws(() => verify(steps, { contractDigest: 'e'.repeat(64) }), /contract changed/);
+});

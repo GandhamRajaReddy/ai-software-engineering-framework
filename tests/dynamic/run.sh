@@ -31,7 +31,7 @@ fi
 npm install --prefix .data/tooling --offline --no-audit --no-fund --ignore-scripts "$archive"
 .data/tooling/node_modules/.bin/asef init . --editor >/dev/null
 cli=(node .asef/framework/bin/asef.js editor)
-"${cli[@]}" start --acceptance-contract "$root/tests/dynamic/reviewer.json" --problem "Add to cart using Django and PostgreSQL" >/dev/null
+"${cli[@]}" start --acceptance-contract "${ASEF_BOOKING_REVIEW:-$root/tests/dynamic/reviewer.json}" --problem "Add to cart using Django and PostgreSQL" >/dev/null
 cp "$root/tests/dynamic/architecture.json" .asef/editor/artifacts/
 npm install --no-audit --no-fund react@19.3.1 react-dom@19.3.1 esbuild@0.28.2 @playwright/test@1.66.0 axe-core@4.14.1
 node "$root/tests/dynamic/checkpoints.js" plan
@@ -60,19 +60,39 @@ for i in {1..30}; do
   sleep 1
 done
 probe=("${cli[@]}" check --host-observation --kind browser --report-format postgres-journey-json -- python -I .asef/framework/engine/editor/postgres_journey.py)
+reset_booking() {
+  if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
+    docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c "UPDATE booking SET state='open' WHERE state='reserved'" >/dev/null
+  fi
+}
+if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
+  touch .data/rollback
+  if "${probe[@]}" >.data/rollback.json; then echo 'Rolled-back transaction accepted'; exit 1; fi
+  node -e "const r=require('./.data/rollback.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TransitionMismatch')) throw Error('unexpected rollback failure')"
+  rm .data/rollback
+  echo 'Rejected a success response after database rollback.'
+fi
+touch .data/ui-only
+if "${probe[@]}" >.data/ui.json; then echo 'Frontend-only cart accepted'; exit 1; fi
+node -e "const r=require('./.data/ui.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TimeoutError')) throw Error('unexpected UI failure')"
+rm .data/ui-only
+reset_booking
+echo 'Rejected a state-only button without an API request.'
 touch .data/fake
 if "${probe[@]}" >.data/failed.json; then echo 'Fake persistence accepted'; exit 1; fi
 node -e "const r=require('./.data/failed.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('PersistenceMismatch')) throw Error('unexpected failure')"
 rm .data/fake
+reset_booking
 touch .data/wrong-owner
 if "${probe[@]}" >.data/wrong.json; then echo 'Wrong owner accepted'; exit 1; fi
 node -e "const r=require('./.data/wrong.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('OwnershipMismatch')) throw Error('unexpected ownership failure')"
 rm .data/wrong-owner
+reset_booking
 echo 'Rejected a write to the other buyer.'
 # Re-establish the known fixture after the intentionally incorrect mutation.
 docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=91 WHERE quantity=92' >/dev/null
 "${probe[@]}" >.data/passed.json || { cat .data/passed.json; exit 1; }
-node -e "const r=require('./.data/passed.json'); if(!r.passed || r.report.summary.cases[0].id!=='postgres:REQ-001') throw Error('missing evidence')"
+node -e "const r=require('./.data/passed.json'); if(!r.passed || !r.report.summary.cases.some(c=>c.id==='postgres:REQ-001')) throw Error('missing evidence')"
 echo 'Rejected simulated write and verified persisted authenticated cart in a fresh browser context.'
 
 mkdir -p test-results

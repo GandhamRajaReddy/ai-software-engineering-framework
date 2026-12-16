@@ -206,14 +206,25 @@ function parseBandit(value, kind) {
 }
 
 function parseJourney(value, kind) {
-  if (value?.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(value.contractDigest)) fail('Invalid journey binding.');
+  const reviewed = value?.schemaVersion === 2;
+  const digest = hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash);
+  if ((!reviewed && value?.schemaVersion !== 1) || !digest(value.contractDigest) ||
+      (reviewed ? !digest(value.reviewerDigest) : Object.hasOwn(value, 'reviewerDigest'))) fail('Invalid journey binding.');
   return finish('postgres-journey-json', kind, array(value.results, 'journeys').map(item => {
     if (!/^REQ-\d{3,}$/.test(item.id)) fail('Invalid requirement.');
     if (!Array.isArray(item.scripts) || !item.scripts.length || item.scripts.length > 256 ||
         !item.scripts.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) fail('Missing served script identities.');
+    if (Object.hasOwn(item, 'steps')) {
+      if (!reviewed || !Array.isArray(item.steps) || !item.steps.length || item.steps.length > 32 ||
+          new Set(item.steps.map(step => step?.id)).size !== item.steps.length ||
+          !item.steps.every(step => typeof step?.id === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(step.id) &&
+            step.status === 'passed')) fail('Invalid transition evidence.');
+      return { id: 'postgres:' + item.id, title: item.id, scripts: item.scripts,
+        steps: item.steps.map(step => step.id), status: 'passed' };
+    }
     return { id: 'postgres:' + item.id, title: item.id, scripts: item.scripts,
       status: item.ownership === true && item.denied === true && item.mutation === true && item.persisted === true && item.fresh === true ? 'passed' : 'failed' };
-  }), { contractDigest: value.contractDigest });
+  }), { contractDigest: value.contractDigest, ...(reviewed ? { reviewerDigest: value.reviewerDigest } : {}) });
 }
 
 function parseEditorReport(format, kind, raw) {
