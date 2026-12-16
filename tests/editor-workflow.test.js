@@ -482,3 +482,20 @@ test('dispatch expires stalled work and excludes private files before sending ta
   await assert.rejects(other.api.dispatchEditorBatch(other.projectDir, { run() { called = true; } }), /private/);
   assert.equal(called, false);
 });
+
+test('dispatch retains available client usage even when native editing fails', async t => {
+  const f = fixture(t);
+  f.advance(4);
+  await assert.rejects(f.api.dispatchEditorBatch(f.projectDir, { run(payload, signal, report) {
+    report({ client: 'claude-code', invocationId: 'sensitive-id', inputTokens: 41 });
+    throw new Error('private-message');
+  } }), /rejected/);
+  const dir = path.join(f.projectDir, '.asef/editor');
+  const raw = fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(name => name.startsWith('dispatch-'))), 'utf8');
+  assert.doesNotMatch(raw, /private-message|sensitive-id/);
+  const [task] = JSON.parse(raw).tasks;
+  assert.equal(task.outcome, 'rejected');
+  assert.equal(task.usage.inputTokens, 41);
+  assert.equal(task.usage.outputTokens, null);
+  assert.equal(task.usage.costMicrosUsd, null);
+});

@@ -185,3 +185,27 @@ Retain both verdicts and the operator recovery log. The editor static observer
 cannot assert this state. Production approval stays separate. CI covers a local
 TLS agent and disposable journeys separately. No public host, external rollback
 or provider integration is qualified by these tests.
+
+## Native usage measurements (ASEF-112)
+
+A trusted native adapter can report one measured invocation per task using the
+third argument of `run(payload, signal, report)` in `dispatchEditorBatch`.
+Call `report({ client, invocationId, inputTokens, outputTokens, costMicrosUsd })`
+before returning or throwing. Use an opaque unique ID from the client and
+the campaign client identifiers. Counters are nonnegative safe integers.
+Omit unavailable counters. Omit the call entirely if telemetry is unavailable.
+Never substitute estimates. An explicit measured zero is valid.
+
+For a context packet outside dispatch, use `meterContextPacket(packet)` from
+`engine/editor/context-packet.js`, call its optional `report` once and keep
+`finish()` in the trial record even after errors. The packet digest covers
+pretty JSON plus a newline. Dispatch measures compact JSON before handing off.
+These byte counts exclude subsequent client reads, tools and conversation text.
+
+Use `summarizeUsage(records)` from `engine/editor/native-usage.js` across
+comparable attempts. Duplicate client invocation hashes fail. Any missing
+measurement makes the corresponding total null. Records retain hashes, byte
+counts, client ID and available counters without prompts, source or raw request
+IDs. A client report cannot settle controller budgets or establish client
+identity. No savings claim follows without matched real trials and unchanged
+acceptance outcomes.

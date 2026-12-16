@@ -377,7 +377,8 @@ test('3-Layer Evaluator Anti-Inflation: Filename-Only Stubs Fail and Mock Runs C
       assert.equal(simRep.externalEvaluation.totalScore, 100, `Suite ${suiteName} score: ${JSON.stringify(simRep.externalEvaluation.layers)}`);
       assert.ok(simRep.telemetry && simRep.telemetry.finalSourceTreeHash, 'Expected secret-redacted telemetry block');
     } finally {
-      fs.rmSync(simDir, { recursive: true, force: true });
+      // Windows can retain a handle briefly after the benchmark exits.
+      fs.rmSync(simDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 });
