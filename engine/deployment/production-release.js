@@ -190,8 +190,9 @@ class ProductionRelease {
   }
 
   _spawnLockBroker() {
-    return spawn('flock', ['-n', '-E', '75', path.join(this.root, 'release.lock'),
-      'sh', '-c', 'printf "locked\n"; cat >/dev/null'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    // Keep the lock on the watched PID. Forked descendants could outlive a killed broker.
+    return spawn('flock', ['--no-fork', '-n', '-E', '75', path.join(this.root, 'release.lock'),
+      'sh', '-c', 'printf "locked\n"; exec cat >/dev/null'], { stdio: ['pipe', 'pipe', 'ignore'] });
   }
 
   async locked(fn) {

@@ -146,3 +146,19 @@ Docker was unavailable in the local implementation environment, so those new
 Docker cases have been added for the existing CI gate and are **not claimed as
 executed locally**. Real-provider generation and external production deployment
 are separate qualifications.
+
+### Linux broker crash regression
+
+The Linux production host requires util-linux `flock --no-fork`. The broker
+replaces itself with the pipe reader so its observed PID holds the lock
+without descendants inheriting the descriptor. Test with
+`node --test tests/production-recovery.test.js` on Linux.
+
+Two controllers use separate lock processes and the same authenticated store.
+The test denies a competing release during promotion, kills the broker before
+cutover, recovers the prior release, and resumes the stale callback. A retry
+may verify the route again. The authorized candidate must have exactly one
+activation record and the same runtime identity on retry. Docker and routing
+are simulated in this test. The result covers a single local filesystem and
+observed broker exit. It does not establish distributed consensus or cancellation
+of operations already accepted by a remote daemon.
