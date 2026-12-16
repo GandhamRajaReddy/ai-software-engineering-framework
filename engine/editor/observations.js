@@ -328,14 +328,18 @@ async function observeEditorCommand(projectDir, options = {}) {
       options.argv.some(arg => typeof arg !== 'string' || arg.includes('\0') || arg.length > 16384) ||
       JSON.stringify(options.argv).length > 65536) throw new Error('Specify a valid editor check kind and a bounded executable argument array.');
   rejectCredentialArguments(options.argv);
-  if (['pytest-json', 'bandit-json', 'postgres-journey-json'].includes(options.reportFormat)) {
+  const runtime = options.reportFormat === 'django-runtime-json';
+  const probe = runtime || options.reportFormat === 'postgres-journey-json';
+  if (probe || ['junit-xml', 'pytest-json', 'bandit-json'].includes(options.reportFormat)) {
     const [python, ...args] = options.argv;
-    const module = options.reportFormat === 'pytest-json' ? 'pytest' : 'bandit';
-    const valid = options.reportFormat === 'postgres-journey-json'
-      ? JSON.stringify(args) === JSON.stringify(['-I', '.asef/framework/engine/editor/postgres_journey.py']) &&
-        (options.report ?? 'stdout') === 'stdout'
-      : args[0] === '-m' && args[1] === module;
+    const expected = ['-I', '.asef/framework/engine/editor/postgres_journey.py'];
+    if (runtime) expected.push('--runtime');
+    const valid = probe
+      ? JSON.stringify(args) === JSON.stringify(expected) && (options.report ?? 'stdout') === 'stdout'
+      : args[0] === '-m' && args[1] === (options.reportFormat === 'bandit-json' ? 'bandit' : 'pytest');
     if (!['python', 'python3'].includes(python) || !valid) throw new Error('Use the documented direct Python tool invocation.');
+    if (options.reportFormat === 'junit-xml' && (!options.report || options.report === 'stdout' ||
+        !args.includes('--junitxml=' + options.report))) throw new Error('Bind --junitxml to the requested report file.');
   }
   let runner;
   const runnerImage = isolated ? process.env.ASEF_RUNNER_IMAGE : undefined;
@@ -354,11 +358,11 @@ async function observeEditorCommand(projectDir, options = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 900000) throw new Error('Editor check timeout must be 50–900000 milliseconds.');
   verifyEditorInstallation(projectDir);
   const root = fs.realpathSync(projectDir);
-  if (options.reportFormat === 'postgres-journey-json') {
+  if (probe) {
     // Check the pinned external contract before letting a probe mutate its fixture.
     const state = require('./workflow').getEditorStatus(root);
     if (state.currentStage !== 5 || state.stages[5].status === 'COMPLETED' || state.stale.length ||
-        !state.stages[2].architecture?.evidence?.includes('postgres-journey-json')) {
+        !state.stages[2].architecture?.evidence?.includes(options.reportFormat)) {
       throw new Error('The persistence probe requires current stage 5 inputs and a compatible architecture.');
     }
   }

@@ -9,8 +9,11 @@ const { FORMATS, parseEditorReport } = require('../engine/editor/reports');
 const { checkProjectSecrets } = require('../engine/editor/secret-policy');
 const input = require('./dynamic/architecture.json');
 function observedReports(decision, summary) {
-  return decision.evidence.map(format => ({
-    id: format, kind: format === 'playwright-json' ? 'browser' : FORMATS[format][0], report: { format, summary }
+  return decision.evidence.map((format, i) => ({
+    sequence: i + 1, startedAt: new Date(10 * i).toISOString(), finishedAt: new Date(10 * i + 1).toISOString(),
+    id: format, kind: format === 'playwright-json' ? 'browser' : FORMATS[format][0], report: { format, summary: format === 'django-runtime-json'
+      ? { contractDigest: decision.contractDigest, cases: decision.journeys.map(j => ({ id: 'api:' + j.id, status: 'passed' })) }
+      : summary }
   }));
 }
 const decide = patch => admit({ ...input, ...patch }, 'Add to cart', ['REQ-001'], false);
@@ -33,11 +36,16 @@ test('all journey layers must map to selected reports for the exact contract', (
   const decision = { ...decide({}), journeys: input.journeys, contractDigest: 'a'.repeat(64) };
   const build = { files: [{ path: 'dist/app.js', sha256: '1'.repeat(64) }] };
   const records = observedReports(decision, { contractDigest: decision.contractDigest, cases: [{ scripts: [build.files[0].sha256] }] });
-  const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:REQ-001' }));
+  const cases = records.map(r => ({ observationId: r.id, caseId: r.id === 'django-runtime-json' ? 'api:REQ-001' : 'postgres:REQ-001' }));
   const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: 'REQ-001', cases }] };
   verifyArchitecture(decision, mapping, records, build);
   assert.throws(() => verifyArchitecture({ ...decision, contractDigest: 'b'.repeat(64) }, mapping, records, build), /changed/);
   assert.throws(() => verifyArchitecture(decision, mapping, records, { files: [] }), /served scripts/);
+  const runtime = records.find(r => r.id === 'django-runtime-json');
+  const start = runtime.startedAt;
+  runtime.startedAt = records.find(r => r.id === 'postgres-journey-json').finishedAt;
+  assert.throws(() => verifyArchitecture(decision, mapping, records, build), /follow completed/);
+  runtime.startedAt = start;
   cases.shift();
   assert.throws(() => verifyArchitecture(decision, mapping, records, build), /pytest/);
   mapping.checks[0].observationIds.pop();
@@ -157,7 +165,7 @@ test('v2 requires the exact reviewed ordered operations, digest and served build
       results: [{ id: booking.id, scripts: [build.files[0].sha256], steps: executed }], ...patch };
     const summary = parseEditorReport('postgres-journey-json', 'browser', JSON.stringify(raw));
     const records = observedReports(decision, summary);
-    const cases = records.map(r => ({ observationId: r.id, caseId: 'postgres:' + booking.id }));
+    const cases = records.map(r => ({ observationId: r.id, caseId: (r.id === 'django-runtime-json' ? 'api:' : 'postgres:') + booking.id }));
     const mapping = { checks: [{ observationIds: records.map(r => r.id) }], requirements: [{ id: booking.id, cases }] };
     verifyArchitecture(decision, mapping, records, build);
   }

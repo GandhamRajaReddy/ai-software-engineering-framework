@@ -137,6 +137,15 @@ function verifyArchitecture(decision, verification, records, build) {
   registry.verifyReports(decision.profile, selected);
   if (!registry.lookup(decision.profile).adapters.includes('postgres-session-v1')) return;
   for (const r of selected) {
+    if (r.report.format === 'django-runtime-json') {
+      requireCondition(selected.filter(item => item.report.format === 'postgres-journey-json').every(item =>
+        item.sequence < r.sequence && Date.parse(item.finishedAt) < Date.parse(r.startedAt)),
+      'runtime checks must follow completed journeys.');
+      const summary = r.report.summary;
+      requireCondition(summary.contractDigest === decision.contractDigest, 'runtime contract changed since observation.');
+      requireCondition(summary.cases.length === decision.journeys.length && decision.journeys.every((j, i) =>
+        summary.cases[i].id === 'api:' + j.id && summary.cases[i].status === 'passed'), 'missing reviewed runtime reads.');
+    }
     if (r.report.format !== 'postgres-journey-json') continue;
     requireCondition(r.report.summary.contractDigest === decision.contractDigest, 'journey contract changed since observation.');
     const summary = r.report.summary;
@@ -162,9 +171,10 @@ function verifyArchitecture(decision, verification, records, build) {
   }
   for (const journey of decision.journeys) {
     const mapping = verification.requirements.find(req => req.id === journey.id);
-    for (const format of ['postgres-journey-json', 'pytest-json', 'playwright-json']) {
+    for (const format of ['postgres-journey-json', 'django-runtime-json', 'pytest-json', 'playwright-json']) {
       requireCondition(mapping?.cases.some(ref => selected.some(r => r.id === ref.observationId && r.report.format === format &&
         (format !== 'playwright-json' || r.kind === 'browser') &&
+        (format !== 'django-runtime-json' || ref.caseId === 'api:' + journey.id) &&
         (format !== 'postgres-journey-json' || ref.caseId === 'postgres:' + journey.id))), journey.id + ' needs ' + format);
     }
   }

@@ -98,3 +98,34 @@ test('npm audit results require versioned dependency metadata and block nonzero 
   assert.equal(parseEditorReport('npm-audit-json', 'security', JSON.stringify(value)).passed, false);
 });
 
+
+test('JUnit xUnit2 admits only complete timed suites and unique passing cases', () => {
+  const point = '<testcase classname="api" name="test_read" time="0.001" />';
+  const xml = '<testsuites name="pytest tests"><testsuite name="pytest" tests="1" errors="0" skipped="0" failures="0" time="1" timestamp="2026-01-01T00:00:00+00:00">' + point + '</testsuite></testsuites>';
+  const parse = raw => parseEditorReport('junit-xml', 'test', raw);
+  assert.equal(parse(xml).cases[0].id, 'junit:api::test_read');
+  for (const bad of [
+    xml.replace(point, ''), xml + xml, '<!DOCTYPE x>' + xml, xml.replace('tests="1"', 'tests="2"'),
+    xml.replace('tests="1"', 'tests="2"').replace(point, point + point),
+    xml.replace('skipped="0"', 'skipped="1"'), xml.replace('errors="0"', 'errors="1"'),
+    xml.replace('failures="0"', 'failures="1"'), xml.replace('/>', '><failure/></testcase>'),
+    xml.replace('/>', '><skipped/></testcase>'), xml.replace('time="0.001"', 'status="notrun"'),
+    xml.replace('errors="0"', 'errors="0" errors="0"'), xml.replace('api', '&unknown;')
+  ]) assert.throws(() => parse(bad));
+  assert.throws(() => validateReportTimes('junit-xml', xml, '2026-01-02T00:00:00Z', '2026-01-02T00:00:01Z'), /timestamp/);
+});
+
+test('Django runtime reports need migrations, denied anonymous access and matching committed reads', () => {
+  const result = { id: 'REQ-001', status: 200, denied: 403, matches: true };
+  const raw = patch => JSON.stringify({ schemaVersion: 1, contractDigest: 'a'.repeat(64),
+    migrations: ['auth.0001_initial','sessions.0001_initial'], generated_at: '2026-01-01T00:00:00Z',
+    results: [result], ...patch });
+  const parse = patch => parseEditorReport('django-runtime-json', 'test', raw(patch));
+  assert.equal(parse({}).cases[0].id, 'api:REQ-001');
+  for (const patch of [{ status: 302 }, { denied: 200 }, { matches: false }]) {
+    assert.equal(parse({ results: [{ ...result, ...patch }] }).passed, false);
+  }
+  for (const patch of [{ migrations: [] }, { results: [] }, { results: [result,result] },
+    { schemaVersion: 2 }, { contractDigest: null }, { generated_at: 'invalid' }]) assert.throws(() => parse(patch));
+  assert.throws(() => validateReportTimes('django-runtime-json', raw({}), '2026-01-02T00:00:00Z', '2026-01-02T00:00:01Z'), /timestamp/);
+});
