@@ -20,13 +20,18 @@ if (fs.existsSync(directory)) {
 const workflow = '.asef/editor/workflow.json';
 const state = fs.existsSync(workflow) ? JSON.parse(fs.readFileSync(workflow)) : null;
 const checks = attempts.filter(a => ['pytest-json','npm-audit-json','bandit-json'].includes(a.format));
+const image = fs.existsSync('.data/graph-image') ? fs.readFileSync('.data/graph-image', 'utf8').trim() : '';
+const restartedWebImage = /^sha256:[0-9a-f]{64}$/.test(image) ? image : null;
+const incomplete = process.env.ASEF_BOOKING_REVIEW && !restartedWebImage;
+if (incomplete) process.exitCode = 1;
 const result = {
   observedCheckOverlap: checks.some(a => checks.some(b => a !== b &&
     Date.parse(a.startedAt) < Date.parse(b.finishedAt) && Date.parse(b.startedAt) < Date.parse(a.finishedAt))),
+  restartedWebImage,
   trial: 'local-disposable-cart', productionQualified: false, vendorEditorQualified: false,
   reviewerDigest: state?.acceptancePolicy?.sha256,
   frameworkDigest: state?.frameworkDigest, contractDigest: state?.stages[2].artifacts['architecture.json'],
-  status: process.argv[2] === '0' && state?.stages[5].status === 'COMPLETED' ? 'EDITOR_CHECKS_PASSED' : 'FAILED',
+  status: !incomplete && process.argv[2] === '0' && state?.stages[5].status === 'COMPLETED' ? 'EDITOR_CHECKS_PASSED' : 'FAILED',
   attempts: attempts.sort((a,b) => a.sequence - b.sequence)
 };
 fs.mkdirSync(root, { recursive: true });

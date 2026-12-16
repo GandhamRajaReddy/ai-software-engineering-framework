@@ -7,9 +7,10 @@ server=
 db=
 cleanup() {
   local status=$?
-  node "$root/tests/dynamic/retain.js" "$status" || status=1
   if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; wait "$server" || true; fi
-  if [[ -n ${db:-} ]]; then docker stop -t 2 "$db" >/dev/null; fi
+  if [[ -n ${graph_name:-} ]]; then graph_stop || status=1
+  elif [[ -n ${db:-} ]]; then docker stop -t 2 "$db" >/dev/null || status=1; fi
+  node "$root/tests/dynamic/retain.js" "$status" || status=1
   rm -rf "$trial"
   exit "$status"
 }
@@ -44,21 +45,27 @@ check() {
   }
 }
 check build build-files dist npx --no-install esbuild cart.jsx --bundle --minify --outfile=dist/app.js
-POSTGRES_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(32))')
-db=$(POSTGRES_PASSWORD="$POSTGRES_PASSWORD" docker run --rm -d -e POSTGRES_PASSWORD -e POSTGRES_DB=asef_test -p 127.0.0.1::5432 postgres:16-alpine)
-port=$(docker port "$db" 5432/tcp | head -1)
-for i in {1..60}; do
-  if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
-  sleep 1
-done
-DB_PORT="${port##*:}" POSTGRES_PASSWORD="$POSTGRES_PASSWORD" python server.py &
-server=$!
-unset POSTGRES_PASSWORD
-for i in {1..30}; do
-  if [[ -s .env.asef-test ]]; then break; fi
-  kill -0 "$server"
-  sleep 1
-done
+if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
+  source .asef/framework/engine/qualification/django/graph.sh
+  graph_start .asef/framework/engine/qualification/django "$root/tests/dynamic/requirements.txt"
+else
+  mkdir .data/flags
+  POSTGRES_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(32))')
+  db=$(POSTGRES_PASSWORD="$POSTGRES_PASSWORD" docker run --rm -d -e POSTGRES_PASSWORD -e POSTGRES_DB=asef_test -p 127.0.0.1::5432 postgres:16-alpine)
+  port=$(docker port "$db" 5432/tcp | head -1)
+  for i in {1..60}; do
+    if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
+    sleep 1
+  done
+  DB_PORT="${port##*:}" POSTGRES_PASSWORD="$POSTGRES_PASSWORD" python server.py &
+  server=$!
+  unset POSTGRES_PASSWORD
+  for i in {1..30}; do
+    if [[ -s .env.asef-test ]]; then break; fi
+    kill -0 "$server"
+    sleep 1
+  done
+fi
 probe=("${cli[@]}" check --host-observation --kind browser --report-format postgres-journey-json -- python -I .asef/framework/engine/editor/postgres_journey.py)
 reset_booking() {
   if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
@@ -66,31 +73,31 @@ reset_booking() {
   fi
 }
 if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
-  touch .data/rollback
+  touch .data/flags/rollback
   node "$root/tests/dynamic/independent.js" "$(command -v python)" broken
   if "${probe[@]}" >.data/rollback.json; then echo 'Rolled-back transaction accepted'; exit 1; fi
   node -e "const r=require('./.data/rollback.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TransitionMismatch')) throw Error('unexpected rollback failure')"
-  rm .data/rollback
+  rm .data/flags/rollback
   node "$root/tests/dynamic/independent.js" "$(command -v python)"
   reset_booking
   docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=0 WHERE quantity=1' >/dev/null
   echo 'Rejected a success response after database rollback.'
 fi
-touch .data/ui-only
+touch .data/flags/ui-only
 if "${probe[@]}" >.data/ui.json; then echo 'Frontend-only cart accepted'; exit 1; fi
 node -e "const r=require('./.data/ui.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TimeoutError')) throw Error('unexpected UI failure')"
-rm .data/ui-only
+rm .data/flags/ui-only
 reset_booking
 echo 'Rejected a state-only button without an API request.'
-touch .data/fake
+touch .data/flags/fake
 if "${probe[@]}" >.data/failed.json; then echo 'Fake persistence accepted'; exit 1; fi
 node -e "const r=require('./.data/failed.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('PersistenceMismatch')) throw Error('unexpected failure')"
-rm .data/fake
+rm .data/flags/fake
 reset_booking
-touch .data/wrong-owner
+touch .data/flags/wrong-owner
 if "${probe[@]}" >.data/wrong.json; then echo 'Wrong owner accepted'; exit 1; fi
 node -e "const r=require('./.data/wrong.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('OwnershipMismatch')) throw Error('unexpected ownership failure')"
-rm .data/wrong-owner
+rm .data/flags/wrong-owner
 reset_booking
 echo 'Rejected a write to the other buyer.'
 # Re-establish the known fixture after the intentionally incorrect mutation.
@@ -99,6 +106,7 @@ docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE ca
 node -e "const r=require('./.data/passed.json'); if(!r.passed || !r.report.summary.cases.some(c=>c.id==='postgres:REQ-001')) throw Error('missing evidence')"
 echo 'Rejected simulated write and verified persisted authenticated cart in a fresh browser context.'
 
+if [[ -n ${graph_name:-} ]]; then graph_restart; fi
 check test django-runtime-json stdout python -I .asef/framework/engine/editor/postgres_journey.py --runtime
 mkdir -p test-results
 check test junit-xml test-results/junit.xml python -m pytest -q --junitxml=test-results/junit.xml test_cart.py

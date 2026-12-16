@@ -258,3 +258,30 @@ test('independent dynamic review refuses unsigned authority and legacy unprotect
   assert.throws(() => issueReview(options, publicKey), /outside/);
   assert.throws(() => issueReview({ ...options, projectDir: path.resolve(__dirname, '../engine') }, publicKey), /protected v2/);
 });
+
+test('v2 replay requires a restarted image identity and retains no arbitrary marker text', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-replay-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cwd, 'tests/dynamic'), { recursive: true });
+  fs.copyFileSync(require.resolve('./dynamic/retain'), path.join(cwd, 'tests/dynamic/retain.js'));
+  fs.mkdirSync(path.join(cwd, '.data'));
+  fs.mkdirSync(path.join(cwd, '.asef/editor'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.asef/editor/workflow.json'), JSON.stringify({
+    stages: [null, null, { artifacts: {} }, null, null, { status: 'COMPLETED' }]
+  }));
+  const run = () => execFileSync(process.execPath, ['tests/dynamic/retain.js', '0'], {
+    cwd, env: { ...process.env, ASEF_BOOKING_REVIEW: 'v2' }
+  });
+  assert.throws(run);
+  const marker = path.join(cwd, '.data/graph-image');
+  fs.writeFileSync(marker, 'untrusted fixture text');
+  assert.throws(run);
+  const digest = 'sha256:' + 'b'.repeat(64);
+  fs.writeFileSync(marker, digest);
+  run();
+  const directory = path.join(cwd, 'editor-qualification-results');
+  const records = fs.readdirSync(directory).map(name => JSON.parse(fs.readFileSync(path.join(directory, name))));
+  assert.equal(records.filter(r => r.status === 'FAILED' && r.restartedWebImage === null).length, 2);
+  assert.equal(records.find(r => r.status === 'EDITOR_CHECKS_PASSED').restartedWebImage, digest);
+  assert.ok(!JSON.stringify(records).includes('untrusted fixture text'));
+});

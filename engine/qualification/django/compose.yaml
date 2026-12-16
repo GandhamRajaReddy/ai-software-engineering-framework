@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin
+      POSTGRES_DB: asef_test
+    secrets: [admin]
+    ports: ["127.0.0.1::5432"]
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "asef_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  web:
+    build:
+      context: ./build
+      network: none
+    depends_on:
+      db:
+        condition: service_healthy
+    ports: ["127.0.0.1::8080"]
+    secrets: [application, signing]
+    volumes: ["../flags:/app/.data:ro"]
+    environment:
+      ASEF_FIXTURE_WEB: "1"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 96
+    mem_limit: 512m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; from urllib.request import ProxyHandler, build_opener; build_opener(ProxyHandler({})).open('http://' + socket.gethostbyname(socket.gethostname()) + ':8080/app.js', timeout=2).read()"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+volumes:
+  database:
+secrets:
+  admin:
+    file: ./private/admin
+  application:
+    file: ./private/application
+  signing:
+    file: ./private/signing
