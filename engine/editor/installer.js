@@ -213,10 +213,28 @@ function verifyEditorInstallation(targetDir) {
   return result(projectDir, manifest);
 }
 
-function preflightTarget(projectDir) {
+function ignoreBlock(filename) {
+  const rules = filename === '.gitignore'
+    ? '.env\n.env.*\n!.env.example\n!.env.sample\n.asef/'
+    : '.env\n.env.*\n**/.env\n**/.env.*\n.asef/\n.git/';
+  return Buffer.from('\n# ASEF local configuration and evidence\n' + rules + '\n');
+}
+
+function verifyCloneFile(filename, bytes) {
+  let valid = false;
+  if (filename === 'AI_ENTRYPOINT.md') valid = bytes?.equals(Buffer.from(ENTRYPOINT));
+  else if (BRIDGE_FILES.includes(filename)) {
+    const body = bytes?.toString('utf8') || '';
+    valid = body.split(BEGIN).length === 2 && body.split(END).length === 2 && body.includes(bridge(filename));
+  } else valid = bytes?.includes(ignoreBlock(filename));
+  if (!valid) throw new Error(`Cannot restore managed instructions from ${filename}. Review the tracked files and framework version.`);
+}
+
+function preflightTarget(projectDir, restoreInstructions) {
   assertSafePath(projectDir, { directory: true });
   for (const relative of ['.asef', '.asef/editor']) assertSafePath(path.join(projectDir, relative), { directory: true });
   for (const relative of [FRAMEWORK_PATH, 'AI_ENTRYPOINT.md', MANIFEST_PATH]) {
+    if (restoreInstructions && relative === 'AI_ENTRYPOINT.md') continue;
     if (assertSafePath(path.join(projectDir, relative))) {
       throw new Error(`Unowned or interrupted editor installation conflicts at ${path.join(projectDir, relative)}. Preserve it and review recovery; no files were overwritten.`);
     }
@@ -231,12 +249,15 @@ function preflightTarget(projectDir) {
     if (residue) throw new Error(`Interrupted editor installation retained at ${path.join(controlDir, residue)}; inspect it before retrying.`);
   }
   const prior = new Map();
-  for (const filename of [...BRIDGE_FILES, '.gitignore', '.dockerignore']) {
+  const files = [...BRIDGE_FILES, '.gitignore', '.dockerignore'];
+  if (restoreInstructions) files.push('AI_ENTRYPOINT.md');
+  for (const filename of files) {
     const full = path.join(projectDir, filename);
     const stat = assertSafePath(full, { directory: false });
     if (stat?.size > 1024 * 1024) throw new Error(`Project instruction file is too large: ${full}`);
     const bytes = stat ? fs.readFileSync(full) : null;
-    if (bytes && (bytes.includes(Buffer.from(BEGIN)) || bytes.includes(Buffer.from(END)))) {
+    if (restoreInstructions) verifyCloneFile(filename, bytes);
+    else if (bytes && (bytes.includes(Buffer.from(BEGIN)) || bytes.includes(Buffer.from(END)))) {
       throw new Error(`Unowned ASEF bridge in ${full}; preserve the file and review the missing installation manifest.`);
     }
     prior.set(filename, { bytes, mode: stat ? stat.mode & 0o777 : 0o644 });
@@ -244,7 +265,7 @@ function preflightTarget(projectDir) {
   return prior;
 }
 
-function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirname, '../..') } = {}) {
+function installEditorProject(targetDir, { restoreInstructions = false, frameworkRoot = path.resolve(__dirname, '../..') } = {}) {
   const projectDir = path.resolve(targetDir);
   frameworkRoot = path.resolve(frameworkRoot);
   const fromSource = path.relative(frameworkRoot, projectDir);
@@ -263,7 +284,7 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
     }
     return installed;
   }
-  preflightTarget(projectDir);
+  preflightTarget(projectDir, restoreInstructions);
   const source = collectSource(frameworkRoot);
   fs.mkdirSync(path.join(projectDir, '.asef'), { recursive: true, mode: 0o700 });
   const lockPath = path.join(projectDir, '.asef', 'editor-install.lock');
@@ -275,7 +296,7 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       if (installed.frameworkDigest !== source.frameworkDigest) throw new Error('A concurrent installation pinned a different framework digest; review it before proceeding.');
       return installed;
     }
-    const prior = preflightTarget(projectDir);
+    const prior = preflightTarget(projectDir, restoreInstructions);
     const id = crypto.randomUUID();
     const staging = path.join(projectDir, '.asef', `.editor-install-${id}`);
     const pending = path.join(projectDir, '.asef', 'editor-install.pending.json');
@@ -291,14 +312,12 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
         fs.mkdirSync(path.dirname(destination), { recursive: true });
         fs.writeFileSync(destination, bytes, { flag: 'wx', mode });
       }
-      const stagedBridges = new Map([['AI_ENTRYPOINT.md', { bytes: Buffer.from(ENTRYPOINT), mode: 0o644 }]]);
+      const stagedBridges = restoreInstructions ? new Map() : new Map([['AI_ENTRYPOINT.md', { bytes: Buffer.from(ENTRYPOINT), mode: 0o644 }]]);
       for (const [filename, { bytes, mode }] of prior) {
+        if (restoreInstructions) continue;
         if (filename === '.gitignore' || filename === '.dockerignore') {
-          const rules = filename === '.gitignore'
-            ? '.env\n.env.*\n!.env.example\n!.env.sample\n.asef/'
-            : '.env\n.env.*\n**/.env\n**/.env.*\n.asef/\n.git/';
           stagedBridges.set(filename, { bytes: Buffer.concat([bytes || Buffer.alloc(0),
-            Buffer.from('\n# ASEF local configuration and evidence\n' + rules + '\n')]), mode });
+            ignoreBlock(filename)]), mode });
           continue;
         }
         stagedBridges.set(filename, { bytes: Buffer.concat([bytes || Buffer.alloc(0), Buffer.from(`${bytes?.length ? '\n\n' : ''}${bridge(filename)}`)]), mode });
@@ -323,7 +342,8 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       };
       // Preflight every destination again before publishing any managed asset.
       assertNoControllerAuthority(projectDir);
-      for (const filename of stagedBridges.keys()) checkBridgeDestination(filename);
+      const checkedFiles = restoreInstructions ? prior : stagedBridges;
+      for (const filename of checkedFiles.keys()) checkBridgeDestination(filename);
       const destination = path.join(projectDir, FRAMEWORK_PATH);
       if (assertSafePath(destination)) throw new Error(`Framework destination appeared during installation: ${destination}`);
       fs.renameSync(snapshot, destination);
@@ -343,6 +363,7 @@ function installEditorProject(targetDir, { frameworkRoot = path.resolve(__dirnam
       assertSafePath(editorDir, { directory: true });
       if (fs.existsSync(editorDir) && fs.readdirSync(editorDir).length) throw new Error('Editor state appeared before installation completed; refusing to replace it.');
       fs.mkdirSync(editorDir, { recursive: true, mode: 0o700 });
+      if (restoreInstructions) for (const filename of prior.keys()) checkBridgeDestination(filename);
       // The manifest is the final publication marker, after the complete snapshot and bridges.
       fs.renameSync(path.join(staging, 'install.json'), path.join(projectDir, MANIFEST_PATH));
       fs.rmSync(pending);

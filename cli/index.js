@@ -92,6 +92,7 @@ Options for evaluate-stack:
 
 Examples:
   $ asef init . --editor
+  $ asef init . --editor --restore-instructions
   $ asef editor start --dir . --problem-file problem.md
   $ asef editor context --dir .
   $ asef controller status --dir /path/to/standalone-run
@@ -106,15 +107,17 @@ function handleInit(targetDir = '.') {
   if (Array.isArray(targetDir)) {
     const args = targetDir;
     const editor = args.includes('--editor');
-    const positional = args.filter(value => value !== '--editor');
-    if (args.filter(value => value === '--editor').length > 1 || positional.length > 1 ||
+    const restoreInstructions = args.includes('--restore-instructions');
+    const positional = args.filter(value => value !== '--editor' && value !== '--restore-instructions');
+    if ((restoreInstructions && !editor) || args.filter(value => value === '--restore-instructions').length > 1 ||
+        args.filter(value => value === '--editor').length > 1 || positional.length > 1 ||
         positional.some(value => !value || value.startsWith('-'))) {
-      throw new Error('Usage: asef init [projectDir] [--editor]');
+      throw new Error('Usage: asef init [projectDir] [--editor] [--restore-instructions]');
     }
     targetDir = positional[0] || '.';
     if (editor) {
       const { installEditorProject } = require('../engine/editor/installer');
-      const installed = installEditorProject(path.resolve(targetDir));
+      const installed = installEditorProject(path.resolve(targetDir), { restoreInstructions });
       const summary = { mode: 'editor', projectDir: installed.projectDir, frameworkRoot: installed.frameworkRoot,
         entrypoint: installed.entrypoint, frameworkDigest: installed.frameworkDigest,
         copiedFiles: Object.keys(installed.manifest.files).length, productionQualified: false };

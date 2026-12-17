@@ -23,6 +23,25 @@ The generated root `AI_ENTRYPOINT.md` identifies the installed framework. Editor
 
 You can also attach the original checkout's `AI_ENTRYPOINT.md` to the editor and ask the agent to initialize the currently open product. The agent must resolve both roots before writing. Opening ASEF itself is a framework-maintenance context; a new website needs a separately identified target folder.
 
+### Fresh clone with tracked ASEF instructions
+
+When Git already contains the generated entry point, four editor bridges and
+both ignore blocks, use the reviewed framework revision intended for the project.
+From a fresh checkout with no local installation, run
+
+```bash
+node ../ai-software-engineering-framework/bin/asef.js init . --editor --restore-instructions
+git diff --exit-code
+```
+
+The explicit option verifies the generated entry point and managed blocks
+and leaves project files untouched. Preserve LF line endings for generated
+instructions. Review surrounding custom instructions and any additional
+ignore rules before use. This creates a new local snapshot of the selected
+revision. It cannot recover an earlier digest, workflow history, evidence
+or approvals from the instruction files. Never discard existing local
+state to start over. An interrupted installation still requires review.
+
 ## 2. Give the agent a concrete problem
 
 Attach or mention the product's root `AI_ENTRYPOINT.md`, then use a prompt such as:
