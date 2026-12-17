@@ -301,7 +301,10 @@ test('Deployment Rollback Verification: Failing Staging V2 Automatically Restore
     fs.writeFileSync(path.join(dir, 'Dockerfile'), 'FROM node:20-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nEXPOSE 3000\nCMD ["node", "server.js"]\n', 'utf8');
     fs.writeFileSync(path.join(dir, 'server.js'), [
       "const http = require('http');",
-      "const srv = http.createServer((req, res) => { res.writeHead(200); res.end('{\"status\":\"v1-ok\"}'); });",
+      "const srv = http.createServer((req, res) => {",
+      "  res.writeHead(200, { 'Content-Type': 'application/json' });",
+      "  res.end(JSON.stringify(req.url === '/readyz' ? { ready: true } : { status: 'v1-ok' }));",
+      "});",
       "srv.listen(parseInt(process.env.PORT || '3000', 10), '0.0.0.0');"
     ].join('\n'), 'utf8');
 
