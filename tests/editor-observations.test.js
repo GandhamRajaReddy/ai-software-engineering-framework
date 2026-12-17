@@ -216,18 +216,18 @@ test('fresh tool reports are required and report category, unsafe paths and link
     reportFormat: 'npm-audit-json', report: 'test-results/linked.json', argv: ['node', '-e', 'process.exit(0)'] }), /unlinked|regular|link/i);
 });
 
-test('build report binds actual newly produced outputs and later output changes invalidate it', async t => {
+for (const directory of ['dist', 'frontend/dist']) test(directory + ' build report binds actual newly produced outputs and later output changes invalidate it', async t => {
   const dir = project(t);
-  const options = { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: 'dist',
-    argv: ['node', '-e', "const fs=require('node:fs'); fs.mkdirSync('dist',{recursive:true}); fs.writeFileSync('dist/index.html','<h1>Hello</h1>');"] };
+  const options = { kind: 'build', hostObservation: true, reportFormat: 'build-files', report: directory,
+    argv: ['node', '-e', "const fs=require('node:fs'); fs.mkdirSync(process.argv[1],{recursive:true}); fs.writeFileSync(process.argv[1]+'/index.html','<h1>Hello</h1>');", directory] };
   const built = await observeEditorCommand(dir, options);
   assert.equal(built.passed, true, built.reportError);
-  assert.equal(built.report.summary.cases[0].id, 'build:dist/index.html');
+  assert.equal(built.report.summary.cases[0].id, `build:${directory}/index.html`);
   assert.equal(readEditorObservations(dir)[0].passed, true);
   const noop = await observeEditorCommand(dir, { ...options, argv: ['node', '-e', 'process.exit(0)'] });
   assert.equal(noop.passed, false);
   assert.match(noop.reportError, /fresh output/i);
-  fs.writeFileSync(path.join(dir, 'dist/index.html'), '<h1>unverified output</h1>');
+  fs.writeFileSync(path.join(dir, directory, 'index.html'), '<h1>unverified output</h1>');
   const changed = readEditorObservations(dir).find(record => record.id === built.id);
   assert.equal(changed.passed, false);
   assert.equal(changed.reportStale, true);
@@ -355,4 +355,14 @@ test('credential markers in logs, reports and binary build outputs block evidenc
   assert.equal(build.passed, false);
   assert.match(build.reportError, /credential/);
   assert.ok(!JSON.stringify([record, build]).includes(marker));
+});
+
+test('nested builds reject unapproved roots and traversal before execution', async t => {
+  const dir = project(t);
+  for (const report of ['.asef/dist', 'node_modules/dist', 'frontend/src', 'frontend/../dist', 'frontend/dist/../src']) {
+    await assert.rejects(observeEditorCommand(dir, {
+      kind: 'build', hostObservation: true, reportFormat: 'build-files', report,
+      argv: ['node', '-e', 'process.exit(0)']
+    }), /supported generated output directory|Unsafe report path/);
+  }
 });
