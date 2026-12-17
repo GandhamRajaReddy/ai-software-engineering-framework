@@ -101,12 +101,16 @@ class HealthChecker {
     livenessPaths = ['/healthz', '/api/healthz'],
     readinessPaths = ['/readyz', '/api/readyz'],
     requireReady = true,
+    requiredFeatures = [],
     expectedService = null,
     expectedVersion = null,
     businessProbe = null,
     timeoutMs = 6000,
     intervalMs = 200
   } = {}) {
+    if (!Array.isArray(requiredFeatures) || requiredFeatures.some(name => typeof name !== 'string' || !name.trim())) {
+      throw new TypeError('requiredFeatures must be an array of nonempty names.');
+    }
     const base = String(baseUrl || '').replace(/\/+$/, '');
     const endpoints = [];
     const reasons = [];
@@ -137,6 +141,7 @@ class HealthChecker {
 
     // 2. Independent Readiness probe (must NOT short-circuit on liveness pass)
     let readiness = null;
+    let readinessPayload = null;
     for (const rp of readinessPaths) {
       const targetUrl = `${base}${rp}`;
       const startTime = Date.now();
@@ -165,7 +170,14 @@ class HealthChecker {
       }
 
       const json = this._tryParseJson(res.body);
-      const semanticReady = !json || (json.ready !== false && !['unhealthy', 'degraded', 'not_ready'].includes(String(json.status || '').toLowerCase()));
+      readinessPayload = json;
+      const positiveStatus = typeof json?.status === 'string' &&
+        ['ready', 'healthy', 'ok', 'up'].includes(json.status.trim().toLowerCase());
+      const semanticReady = (json?.ready === true || positiveStatus) &&
+        (json.ready === undefined || json.ready === true) &&
+        (json.status === undefined || positiveStatus) &&
+        requiredFeatures.every(name => json.features && typeof json.features === 'object' &&
+          !Array.isArray(json.features) && Object.hasOwn(json.features, name) && json.features[name] === true);
       const httpOk = res.statusCode >= 200 && res.statusCode < 300;
       const passed = httpOk && semanticReady;
 
@@ -174,21 +186,21 @@ class HealthChecker {
         kind: 'readiness',
         passed,
         statusCode: res.statusCode,
-        bodySnippet: res.body.slice(0, 300),
-        error: passed ? null : (!httpOk ? `Readiness returned HTTP ${res.statusCode}` : `Readiness reported not ready (${res.body.slice(0, 120)})`)
+        bodySnippet: null,
+        error: passed ? null : (!httpOk ? `Readiness returned HTTP ${res.statusCode}` : 'Readiness or required features not confirmed')
       };
       endpoints.push(readiness);
       break;
     }
 
-    if (requireReady && (!readiness || !readiness.passed)) {
+    if ((requireReady || requiredFeatures.length) && (!readiness || !readiness.passed)) {
       reasons.push(readiness?.error || 'Readiness probe failed (/readyz)');
     }
 
     // 3. Optional Release Identity verification
     const identity = { checked: Boolean(expectedService || expectedVersion), passed: true, mismatch: null };
     if (identity.checked) {
-      const payload = this._tryParseJson(readiness?.bodySnippet) || this._tryParseJson(liveness?.bodySnippet) || {};
+      const payload = readinessPayload || {};
       if (expectedService && payload.service !== expectedService) {
         identity.passed = false;
         identity.mismatch = `Expected service "${expectedService}", got "${payload.service}"`;

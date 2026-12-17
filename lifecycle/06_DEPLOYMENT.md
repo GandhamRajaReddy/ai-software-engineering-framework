@@ -216,3 +216,14 @@ export const env = envSchema.parse(process.env);
 - **Liveness Probe (`GET /healthz`):** Verifies the HTTP process is responsive.
 - **Readiness Probe (`GET /readyz`):** Verifies active connections to the database, cache, and message queues.
 - **Structured JSON Logging:** Outputs ISO timestamp, log level, correlation ID, and message without leaking PII or secrets.
+
+### Mandatory local readiness probes
+
+The deployment manager expects a JSON object with boolean `ready: true`
+or a status of ready, healthy, ok or up. When both fields appear, both
+must agree. HTML fallback pages, missing signals and degraded states fail.
+Pass `requiredFeatures: ['crop', 'disease']` to the deployment manager
+when both capabilities are mandatory. Each named feature must be explicitly
+true under `features`, even when `requireReady` is false. Service and version
+checks use the full bounded readiness response. A green probe alone cannot
+establish correct inference or authorize a production release.

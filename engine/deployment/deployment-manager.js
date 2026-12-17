@@ -277,6 +277,7 @@ class DeploymentManager {
     schemaDowngradeVerified = false,
     expectedService = null,
     releaseVersion = null,
+    requiredFeatures = [],
     businessProbe = null,
     requireReady = true,
     artifactDigest = null
@@ -347,6 +348,7 @@ class DeploymentManager {
       schemaDowngradeVerified,
       expectedService,
       releaseVersion,
+      requiredFeatures,
       businessProbe,
       requireReady
     });
@@ -370,6 +372,7 @@ class DeploymentManager {
     allowSchemaIncompatibleRollback = false,
     schemaDowngradeVerified = false,
     expectedService = null,
+    requiredFeatures = [],
     businessProbe = null,
     requireReady = true
   } = {}) {
@@ -429,6 +432,7 @@ class DeploymentManager {
       keepRunning: shouldKeepRunning,
       persistent: Boolean(persistent),
       expectedService,
+      requiredFeatures,
       businessProbe,
       requireReady
     });
@@ -470,6 +474,7 @@ class DeploymentManager {
     persistent = false,
     expectedService = null,
     releaseVersion = null,
+    requiredFeatures = [],
     businessProbe = null,
     requireReady = true
   }) {
@@ -575,6 +580,7 @@ class DeploymentManager {
           requireReady,
           expectedService,
           expectedVersion: releaseVersion,
+          requiredFeatures,
           businessProbe,
           timeoutMs: 4000
         });
@@ -645,6 +651,7 @@ class DeploymentManager {
     schemaDowngradeVerified = false,
     expectedService = null,
     releaseVersion = null,
+    requiredFeatures = [],
     businessProbe = null,
     requireReady = true
   }) {
@@ -656,6 +663,7 @@ class DeploymentManager {
       persistent,
       expectedService,
       releaseVersion,
+      requiredFeatures,
       businessProbe,
       requireReady
     });
@@ -713,6 +721,7 @@ class DeploymentManager {
         allowSchemaIncompatibleRollback,
         schemaDowngradeVerified,
         expectedService,
+        requiredFeatures,
         businessProbe,
         requireReady
       });

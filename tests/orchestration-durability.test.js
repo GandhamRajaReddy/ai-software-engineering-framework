@@ -172,3 +172,28 @@ test('pinned dispatch preserves response identity and refuses missing credential
   assert.equal(attempt.usage.totalTokens, 12);
   assert.equal(attempt.estimatedCostUsd, 0.0001);
 });
+
+test('mandatory readiness requires affirmative results and every requested feature', async t => {
+  let body;
+  const server = http.createServer((req, res) => {
+    res.end(req.url === '/healthz' ? '{"service":"expected"}' : body);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const check = options => HealthChecker.verifyMandatoryProbes(
+    `http://127.0.0.1:${server.address().port}`, options);
+  for (body of ['<html>SPA</html>', 'null', '{}', '{"ready":"true"}', '{"status":"down"}',
+    '{"ready":true,"status":"degraded","features":{"crop":false}}', '{"ready":false,"status":"ok"}']) {
+    assert.equal((await check()).passed, false, body);
+  }
+  body = '{"status":"ready","features":{"store":true,"crop":false}}';
+  assert.equal((await check({ requiredFeatures: ['store'] })).passed, true);
+  for (const feature of ['crop', 'absent', 'constructor']) {
+    assert.equal((await check({ requiredFeatures: [feature] })).passed, false);
+  }
+  body = '{"ready":true,"features":{"crop":"true"}}';
+  assert.equal((await check({ requiredFeatures: ['crop'], requireReady: false })).passed, false);
+  body = JSON.stringify({ ready: true, detail: 'x'.repeat(350), service: 'actual' });
+  assert.equal((await check({ expectedService: 'expected' })).passed, false);
+  assert.equal((await check({ expectedService: 'actual' })).passed, true);
+});
