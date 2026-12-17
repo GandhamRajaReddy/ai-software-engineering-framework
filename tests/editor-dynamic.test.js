@@ -285,11 +285,12 @@ test('v2 replay requires a restarted image identity and retains no arbitrary mar
   fs.writeFileSync(marker, digest);
   assert.throws(run);
   const recovery = { archiveDigest: 'a'.repeat(64), statuses: [200, 409], lockedRequests: 2,
-    restored: true, migrationReversed: true };
+    restored: true, migrationReversed: true, freshCluster: true, truncatedRejected: true };
   const write = patch => fs.writeFileSync(path.join(cwd, '.data/recovery.json'),
     JSON.stringify({ ...recovery, ...patch, extra: 'untrusted fixture text' }));
   for (const patch of [{ statuses: [200, 200] }, { lockedRequests: 1 }, { restored: false },
-    { archiveDigest: 'invalid' }, { migrationReversed: false }]) {
+    { archiveDigest: 'invalid' }, { migrationReversed: false }, { freshCluster: false },
+    { truncatedRejected: undefined }, { truncatedRejected: 1 }]) {
     write(patch);
     assert.throws(run);
   }

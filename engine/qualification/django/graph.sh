@@ -65,6 +65,23 @@ else:
 PY
 }
 
+graph_recovery() {
+  # A separate project creates a new data volume, network and admin secret.
+  mkdir -m 700 .data/restore .data/restore/private
+  cp .data/graph/compose.yaml .data/restore/
+  python - <<'EOF'
+from pathlib import Path
+import secrets
+Path('.data/restore/private/admin').write_text(secrets.token_hex(32))
+EOF
+  recovery_graph=(docker compose --env-file /dev/null -p "${graph_name}-restore" -f "$PWD/.data/restore/compose.yaml")
+  "${recovery_graph[@]}" up -d --wait --wait-timeout 90 db
+  local target port
+  target=$("${recovery_graph[@]}" ps -q db)
+  port=$("${recovery_graph[@]}" port db 5432)
+  python -I .asef/framework/engine/qualification/django/recovery.py "$db" "$target" "${port##*:}"
+}
+
 graph_restart() {
   node "$root/tests/dynamic/operations.js" "$graph_name"
   graph_check
@@ -73,12 +90,22 @@ graph_restart() {
 }
 
 graph_stop() {
-  "${graph[@]}" down --volumes --rmi local --timeout 4 || return 1
+  local failed=0
+  if [[ -n ${recovery_graph[0]:-} ]]; then
+    "${recovery_graph[@]}" down --volumes --timeout 4 || failed=1
+    graph_empty "${graph_name}-restore" || failed=1
+  fi
+  "${graph[@]}" down --volumes --rmi local --timeout 4 || failed=1
+  graph_empty "$graph_name" || failed=1
+  return "$failed"
+}
+
+graph_empty() {
   local resource remaining options
   for resource in container volume network; do
     options=-q
     if [[ "$resource" == container ]]; then options=-aq; fi
-    remaining=$(docker "$resource" ls "$options" --filter "label=com.docker.compose.project=$graph_name") || return 1
+    remaining=$(docker "$resource" ls "$options" --filter "label=com.docker.compose.project=$1") || return 1
     [[ -z "$remaining" ]] || return 1
   done
 }
