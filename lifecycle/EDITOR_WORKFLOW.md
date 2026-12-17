@@ -192,6 +192,25 @@ For the increment journey, render the initial nonnegative integer quantity and e
 
 Keep architecture.json at schema 1. Set the external reviewer contract to schema 2, include at least one transition journey and copy the ordered journeys into the architecture. Existing increment journeys may coexist. See tests/dynamic/booking.json in the repository for a complete example.
 
+A transition can include `relatedTables` for a disposable fixture with multiple
+tables. For each table, declare `table`, ordered `columns` and `states`. Supply one
+initial row set followed by the expected rows after each step. For example,
+the booking fixture starts with inventory `[[7,1]]` and an empty receipt table.
+A successful reservation must leave inventory `[[7,0]]` and receipt `[[1,7]]`.
+Keep the same row lists on denied requests, conflicts and reads.
+
+Use at most eight distinct additional public tables, eight unique columns per
+table and 32 rows per snapshot. Use short lowercase SQL identifiers (up to
+63 characters) and public scalar fixture values only. The observer compares
+the full projected rows, ignoring row order but counting duplicates. It checks
+the primary and related tables in one read-only repeatable-read transaction
+at each transition checkpoint and repeats related checks after reload and at
+runtime. A mismatch fails the journey without recording actual row contents.
+The signed reviewer digest binds the expected states. Use matching verifier
+and editor versions. This checks committed outcomes at specific times and
+cannot prove isolation between samples or replace concurrency and crash tests.
+Never point these whole-table comparisons at a shared tenant.
+
 Have a separate administrator install the independently reviewed JSON outside the product, for example at `/etc/asef/reviews/booking.json` with root ownership and mode 0444. All parent directories must be root-owned and protected against replacement. Use a canonical path. Run the editor unprivileged on Linux without sudo, privileged capabilities or access to administrator-controlled mounts. The file must contain only public fixture data. The reader rejects editor-owned files even if read-only. Alternatively a trusted Linux supervisor can supply a process-lifetime contract at `/proc/<pid>/fd/<fd>` using an asef-review memfd with write, grow, shrink and seal locks. The supervisor must stay alive through every status check. ASEF uses the system /usr/bin/python3 to check kernel seals. See tests/dynamic/review.py for the replay. The CI fixture verifies that a write fails on the sealed descriptor. It does not attest reviewer authorship, isolate the host interpreter or sign a verdict.
 
 Each transition journey supplies `id`, `page`, `table`, `owner`, `column`, `display` and 4–32 ordered `steps`. Seed exactly one row per account. A step declares a unique `id`, actor (`anonymous`, `other`, `owner`), same-origin `api`, `method` (GET, POST, PUT, PATCH or DELETE), flat JSON `body` (empty object for GET), exact HTTP `status`, one response `field` and expected `equals`, plus the owner's column values `before` and `after`. Use safe integers, booleans or short alphanumeric tokens with underscores or hyphens. The page must provide the Django CSRF cookie for protected writes.

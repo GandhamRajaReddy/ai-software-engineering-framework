@@ -69,7 +69,7 @@ fi
 probe=("${cli[@]}" check --host-observation --kind browser --report-format postgres-journey-json -- python -I .asef/framework/engine/editor/postgres_journey.py)
 reset_booking() {
   if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
-    docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c "UPDATE booking SET state='open' WHERE state='reserved'" >/dev/null
+    docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c "UPDATE booking SET state='open' WHERE state='reserved'; UPDATE inventory SET stock=1; DELETE FROM receipt" >/dev/null
   fi
 }
 if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
@@ -80,6 +80,12 @@ if [[ -n ${ASEF_BOOKING_REVIEW:-} ]]; then
   if "${probe[@]}" >.data/rollback.json; then echo 'Rolled-back transaction accepted'; exit 1; fi
   node -e "const r=require('./.data/rollback.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('TransitionMismatch')) throw Error('unexpected rollback failure')"
   rm .data/flags/rollback
+  touch .data/flags/missing-receipt
+  if "${probe[@]}" >.data/partial.json; then echo 'Partial reservation accepted'; exit 1; fi
+  node -e "const r=require('./.data/partial.json'); if(r.exitCode!==1 || !require('fs').readFileSync(r.stderrPath,'utf8').includes('RelatedRowsMismatch')) throw Error('unexpected partial reservation failure')"
+  rm .data/flags/missing-receipt
+  reset_booking
+  echo 'Rejected a committed reservation without a receipt.'
   node "$root/tests/dynamic/independent.js" "$(command -v python)"
   reset_booking
   docker exec "$db" psql -U postgres -d asef_test -v ON_ERROR_STOP=1 -c 'UPDATE cart SET quantity=0 WHERE quantity=1' >/dev/null

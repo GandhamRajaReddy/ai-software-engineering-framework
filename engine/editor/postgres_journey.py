@@ -139,6 +139,22 @@ class TransitionMismatch(Exception):
     pass
 
 
+class RelatedRowsMismatch(Exception):
+    pass
+
+
+def check_related(db, case, index):
+    # Whole projections of small, isolated fixture tables. Compare multisets
+    # without conflating SQL booleans with integers or dropping duplicate rows.
+    for item in case.get("relatedTables", []):
+        expected = item["states"][index]
+        query = sql.SQL("SELECT {} FROM public.{} LIMIT 33").format(
+            sql.SQL(", ").join(map(sql.Identifier, item["columns"])), sql.Identifier(item["table"]))
+        rows = db.execute(query).fetchall()
+        if sorted(map(json.dumps, rows)) != sorted(map(json.dumps, expected)):
+            raise RelatedRowsMismatch()
+
+
 def transition(browser, db, settings, case):
     """Assert the targeted row and the other account after every API operation."""
     origin = settings["origin"]
@@ -155,7 +171,13 @@ def transition(browser, db, settings, case):
 
     sentinel = read(other)
 
-    def check(value):
+    def check(value, index):
+        with db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            check_primary(value)
+            check_related(db, case, index)
+
+    def check_primary(value):
         if read(other) != sentinel:
             raise OwnershipMismatch()
         actual = read(owner)
@@ -170,20 +192,20 @@ def transition(browser, db, settings, case):
         return context
 
     passed = []
-    for step in case["steps"]:
-        check(step["before"])
+    for index, step in enumerate(case["steps"]):
+        check(step["before"], index)
         context = session(step["actor"])
         page_url = origin + case["page"]
         require(context.request.get(page_url, max_redirects=0, timeout=5000).ok)
         csrf = next((c["value"] for c in context.cookies() if c["name"] == "csrftoken"), "")
-        check(step["before"])
+        check(step["before"], index)
         result = context.request.fetch(origin + step["api"], method=step["method"],
                                        headers={"X-CSRFToken": csrf, "Origin": origin}, max_redirects=0, timeout=5000,
                                        data=None if step["method"] == "GET" else step["body"])
         require(result.status == step["status"])
         actual = result.json()[step["field"]]
         require(type(actual) is type(step["equals"]) and actual == step["equals"])
-        check(step["after"])
+        check(step["after"], index + 1)
         context.close()
         passed.append(dict(id=step["id"], status="passed"))
 
@@ -211,7 +233,7 @@ def transition(browser, db, settings, case):
     expect(page.get_by_test_id(case["display"])).to_have_text(str(value).lower() if isinstance(value, bool) else str(value))
     require(scripts)
     context.close()
-    check(last["after"])
+    check(last["after"], -1)
     return dict(id=case["id"], steps=passed, scripts=sorted(set(scripts)))
 
 
@@ -241,6 +263,7 @@ def runtime(playwright, db, settings, cases, raw):
         actual = result.json()[last.get("field", "quantity")]
         require(type(actual) is type(rows[0][0]) and actual == rows[0][0])
         client.dispose()
+        check_related(db, case, -1)
         results.append(dict(id=case["id"], status=result.status, denied=denied.status, matches=True))
     return dict(schemaVersion=1, contractDigest=hashlib.sha256(raw).hexdigest(),
                           migrations=migrations, generated_at=datetime.now(timezone.utc).isoformat(), results=results)

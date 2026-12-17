@@ -1,6 +1,10 @@
 {
   "id": "REQ-002", "page": "/booking/", "table": "booking", "owner": "owner_id",
   "column": "state", "display": "status",
+  "relatedTables": [
+    {"table":"inventory","columns":["product","stock"],"states":[[[7,1]],[[7,1]],[[7,1]],[[7,1]],[[7,0]],[[7,0]],[[7,0]]]},
+    {"table":"receipt","columns":["owner_id","product"],"states":[[],[],[],[],[[1,7]],[[1,7]],[[1,7]]]}
+  ],
   "steps": [
     {"id":"anonymous", "actor":"anonymous", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":403, "field":"code", "equals":"denied", "before":"open", "after":"open"},
     {"id":"wrong-account", "actor":"other", "method":"POST", "api":"/api/book/", "body":{"action":"reserve"}, "status":403, "field":"code", "equals":"denied", "before":"open", "after":"open"},
