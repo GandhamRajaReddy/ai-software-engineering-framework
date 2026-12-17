@@ -153,6 +153,32 @@ test('transition admission rejects incomplete, ambiguous or unobservable contrac
   }
 });
 
+test('reviewed related tables require complete bounded snapshots and preserve denial invariants', () => {
+  const { validateDynamicContract, enforceReview } = require('../engine/editor/architecture');
+  const legacy = structuredClone(reviewed);
+  delete legacy.journeys[0].relatedTables;
+  validateDynamicContract(legacy);
+  assert.throws(() => enforceReview(legacy, reviewed), /reviewer journeys/);
+  for (const mutate of [
+    j => { j.relatedTables = []; },
+    j => { j.relatedTables[0].table = j.table; },
+    j => { j.relatedTables[0].table = 'inventory;'; },
+    j => { j.relatedTables[0].table = 'x'.repeat(64); },
+    j => { j.relatedTables[0].columns = ['stock', 'stock']; },
+    j => { j.relatedTables[0].states.pop(); },
+    j => { j.relatedTables[0].states[0] = [[7]]; },
+    j => { j.relatedTables[0].states[1] = [[7, 0]]; },
+    j => { j.relatedTables[0].states[3] = [[7, true]]; },
+    j => { j.relatedTables[1].states[6] = []; },
+    j => { j.relatedTables[1].states[4] = Array(33).fill([1,7]); },
+    j => { j.relatedTables[1].sql = 'SELECT 1'; }
+  ]) {
+    const contract = structuredClone(reviewed);
+    mutate(contract.journeys[0]);
+    assert.throws(() => validateDynamicContract(contract), /related/);
+  }
+});
+
 test('a v2 contract in the editor account remains untrusted even when chmod read-only', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-review-'));
   const file = path.join(dir, 'review.json');

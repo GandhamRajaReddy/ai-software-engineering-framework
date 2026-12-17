@@ -58,7 +58,9 @@ function exact(value, keys) {
 }
 
 function validateTransition(j) {
-  requireCondition(exact(j, ['id','page','table','owner','column','display','steps']) &&
+  const keys = ['id','page','table','owner','column','display','steps'];
+  if (Object.hasOwn(j, 'relatedTables')) keys.push('relatedTables');
+  requireCondition(exact(j, keys) &&
     route(j.page) && [j.table,j.owner,j.column,j.display].every(identifier) && j.column !== j.owner &&
     Array.isArray(j.steps) && j.steps.length >= 4 && j.steps.length <= 32, 'invalid transition journey.');
   const seen = new Set();
@@ -86,9 +88,35 @@ function validateTransition(j) {
       changed = true;
     }
   }
+  if (Object.hasOwn(j, 'relatedTables')) validateRelatedTables(j);
   const last = j.steps.at(-1);
   requireCondition(denials.size === 2 && changed && last.method === 'GET' && last.status === 200 &&
     last.equals === last.after, 'require anonymous and other-user denials, a transition and fresh owner read.');
+}
+
+function validateRelatedTables({ table, relatedTables, steps }) {
+  requireCondition(Array.isArray(relatedTables) && relatedTables.length > 0 && relatedTables.length <= 8,
+    'expected one to eight related tables.');
+  const seen = new Set([table]);
+  const name = value => identifier(value) && value.length <= 63;
+  for (const item of relatedTables) {
+    requireCondition(exact(item, ['table','columns','states']) && name(item.table) && !seen.has(item.table) &&
+      Array.isArray(item.columns) && item.columns.length > 0 && item.columns.length <= 8 &&
+      item.columns.every(name) && new Set(item.columns).size === item.columns.length &&
+      Array.isArray(item.states) && item.states.length === steps.length + 1,
+    'invalid related table or incomplete snapshot sequence.');
+    seen.add(item.table);
+    for (const [index, rows] of item.states.entries()) {
+      requireCondition(Array.isArray(rows) && rows.length <= 32 &&
+        rows.every(row => Array.isArray(row) && row.length === item.columns.length && row.every(scalar)),
+      'invalid related table rows.');
+      const step = steps[index - 1];
+      if (step && (step.method === 'GET' || step.status >= 400)) {
+        requireCondition(require('node:util').isDeepStrictEqual(rows, item.states[index - 1]),
+          'reads and rejected requests must preserve related rows.');
+      }
+    }
+  }
 }
 
 function validateJourneys(decision, ids) {

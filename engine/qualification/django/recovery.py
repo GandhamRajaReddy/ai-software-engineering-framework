@@ -64,7 +64,10 @@ def snapshot(db, config):
     require(db.execute("""SELECT has_table_privilege('asef_web','booking','UPDATE')
         AND NOT has_table_privilege('asef_reader','booking','UPDATE')
         AND NOT has_table_privilege('asef_web','auth_user','UPDATE')""").fetchone()[0], "restore privileges")
-    return (booking, cart, db.execute("SELECT * FROM auth_user ORDER BY id").fetchall(),
+    inventory = db.execute("SELECT product,stock FROM inventory ORDER BY product").fetchall()
+    receipts = db.execute("SELECT owner_id,product FROM receipt ORDER BY owner_id,product").fetchall()
+    require(inventory == [(7, 0)] and receipts == [(owner, 7)], "reservation side effects")
+    return (booking, cart, inventory, receipts, db.execute("SELECT * FROM auth_user ORDER BY id").fetchall(),
             db.execute("SELECT * FROM django_session ORDER BY session_key").fetchall(),
             db.execute("SELECT * FROM django_migrations ORDER BY id").fetchall())
 

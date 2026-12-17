@@ -79,6 +79,9 @@ def book(request):
             if state != "open" or request.data.get("action") != "reserve":
                 return Response({"code": "conflict"}, status=409)
             cursor.execute("UPDATE booking SET state='reserved' WHERE owner_id=%s", [request.user.pk])
+            cursor.execute("UPDATE inventory SET stock=stock-1 WHERE product=7")
+            if not (flags / "missing-receipt").exists():
+                cursor.execute("INSERT INTO receipt VALUES (%s, 7)", [request.user.pk])
             state = "reserved"
             if (flags / "rollback").exists():
                 transaction.set_rollback(True)
@@ -111,13 +114,18 @@ with connection.cursor() as cursor:
     cursor.execute("CREATE TABLE cart (owner_id integer PRIMARY KEY, quantity integer NOT NULL)")
     cursor.execute("INSERT INTO cart VALUES (%s, 0)", [user.pk])
     cursor.execute("INSERT INTO cart VALUES (%s, 91)", [other.pk])
+    cursor.execute("CREATE TABLE inventory (product integer PRIMARY KEY, stock integer CHECK(stock>=0))")
+    cursor.execute("INSERT INTO inventory VALUES (7,1)")
+    cursor.execute("CREATE TABLE receipt (owner_id integer, product integer)")
     if provision:
         cursor.execute("CREATE ROLE asef_web LOGIN PASSWORD '" + (private / "application").read_text() + "'")
+        cursor.execute("GRANT SELECT, UPDATE ON inventory TO asef_web")
+        cursor.execute("GRANT INSERT ON receipt TO asef_web")
         cursor.execute("GRANT SELECT ON auth_user, django_session TO asef_web")
         cursor.execute("GRANT SELECT, UPDATE ON cart, booking TO asef_web")
     cursor.execute("CREATE ROLE asef_reader LOGIN PASSWORD '" + reader + "'")
     cursor.execute("GRANT SELECT (app, name, applied) ON django_migrations TO asef_reader")
-    cursor.execute("GRANT SELECT ON cart, booking TO asef_reader")
+    cursor.execute("GRANT SELECT ON cart, booking, inventory, receipt TO asef_reader")
 
 with make_server("127.0.0.1", 0, get_wsgi_application()) as server:
     with open(".env.asef-test", "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as config:
