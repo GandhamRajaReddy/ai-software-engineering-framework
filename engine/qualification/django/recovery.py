@@ -69,7 +69,29 @@ def snapshot(db, config):
             db.execute("SELECT * FROM django_migrations ORDER BY id").fetchall())
 
 
-def drill(container):
+def cluster_id(db):
+    return db.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
+
+
+def verify_new_cluster(db, target, backup, original, config, source_id):
+    require(cluster_id(db) != source_id, "expected a separate cluster")
+    require(db.execute("SELECT to_regclass('public.booking')").fetchone()[0] is None,
+            "expected an empty database")
+    # Recreate grant targets without copying login credentials from the source.
+    db.execute("CREATE ROLE asef_web NOLOGIN")
+    db.execute("CREATE ROLE asef_reader NOLOGIN")
+    restore = ["docker", "exec", "-i", target, "pg_restore", "-U", "postgres",
+               "--single-transaction", "-d", "asef_test"]
+    damaged = run(restore, input=backup[:len(backup) // 2], capture_output=True, timeout=60)
+    require(damaged.returncode == 1 and b"pg_restore: error:" in damaged.stderr,
+            "expected pg_restore to reject the truncated dump")
+    require(db.execute("SELECT count(*) FROM pg_tables WHERE schemaname='public'").fetchone()[0] == 0,
+            "partial restore left tables behind")
+    run(restore, input=backup, check=True, capture_output=True, timeout=60)
+    require(snapshot(db, config) == original, "fresh cluster restore mismatch")
+
+
+def drill(container, target, port):
     config = dict(line.split("=", 1) for line in Path(".env.asef-test").read_text().splitlines())
     options = dict(host="127.0.0.1", port=int(config["DB_PORT"]), user="postgres",
                    password=Path(".data/graph/private/admin").read_text(), autocommit=True,
@@ -81,6 +103,9 @@ def drill(container):
         backup = run(command + ["pg_dump", "-U", "postgres", "-Fc", "asef_test"],
                      check=True, capture_output=True, timeout=60).stdout
         require(backup.startswith(b"PGDMP"), "invalid archive")
+        recovery = dict(options, port=int(port), password=Path(".data/restore/private/admin").read_text())
+        with psycopg.connect(dbname="asef_test", **recovery) as fresh:
+            verify_new_cluster(fresh, target, backup, original, config, cluster_id(db))
         db.execute("CREATE DATABASE asef_restore TEMPLATE template0")
         run(command + ["pg_restore", "-U", "postgres", "--single-transaction", "-d", "asef_restore"],
             input=backup, check=True, capture_output=True, timeout=60)
@@ -94,9 +119,10 @@ def drill(container):
         db.execute("DROP DATABASE asef_restore")
     Path(".data/recovery.json").write_text(json.dumps({
         "archiveDigest": sha256(backup).hexdigest(), "statuses": codes,
-        "lockedRequests": 2, "restored": True, "migrationReversed": True}))
+        "lockedRequests": 2, "restored": True, "migrationReversed": True,
+        "freshCluster": True, "truncatedRejected": True}))
     print("Verified concurrent reservation, restore, privileges and reversible migration.")
 
 
 if __name__ == "__main__":
-    drill(sys.argv[1])
+    drill(*sys.argv[1:])

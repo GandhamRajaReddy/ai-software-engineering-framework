@@ -24,12 +24,12 @@ const image = fs.existsSync('.data/graph-image') ? fs.readFileSync('.data/graph-
 const restartedWebImage = /^sha256:[0-9a-f]{64}$/.test(image) ? image : null;
 function readRecovery() {
   try {
-    const { archiveDigest, statuses, lockedRequests, restored, migrationReversed } =
+    const { archiveDigest, statuses, lockedRequests, restored, migrationReversed, freshCluster, truncatedRejected } =
       JSON.parse(fs.readFileSync('.data/recovery.json', 'utf8'));
     if (typeof archiveDigest === 'string' && /^[a-f0-9]{64}$/.test(archiveDigest) &&
         JSON.stringify(statuses) === '[200,409]' && lockedRequests === 2 &&
-        restored === true && migrationReversed === true) {
-      return { archiveDigest, statuses, lockedRequests, restored, migrationReversed };
+        restored === true && migrationReversed === true && freshCluster === true && truncatedRejected === true) {
+      return { archiveDigest, statuses, lockedRequests, restored, migrationReversed, freshCluster, truncatedRejected };
     }
   } catch { /* Incomplete or malformed trials still get a failed record. */ }
   return null;

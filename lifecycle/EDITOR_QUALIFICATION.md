@@ -148,8 +148,17 @@ checks. Only an archive hash, contention count, response codes and verification
 flags enter the retained recovery record. The dump contains test sessions and
 must never be uploaded. The subsequent signed journey starts from a reset fixture.
 
-This covers same-cluster logical restore with existing roles and a duplicate
-reservation by one owner. Cross-host recovery, competing rental intervals,
+The same run also starts a second PostgreSQL cluster in a separate Compose
+project with its own volume, network and administrator secret. The supervisor
+compares PostgreSQL system identifiers and recreates the two grant targets as
+NOLOGIN roles. It requires pg_restore to reject a truncated archive without
+leaving public tables, then restores the complete archive and compares the
+same rows and grants. Both `freshCluster` and `truncatedRejected` must be true
+in the retained record. The exit trap checks cleanup of both projects.
+
+These checks run on one Docker host without a cloud account or domain.
+They do not exercise application login on the recovery cluster, credential
+rotation or traffic cutover. Cross-host recovery, competing rental intervals,
 off-site backups and measured production recovery objectives require separate trials.
 
 ## Supervised HTTPS staging (ASEF-106, experimental)
