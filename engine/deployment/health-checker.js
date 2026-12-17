@@ -39,6 +39,13 @@ function requestOnce(url, { method = 'GET', body = null, headers = {}, timeoutMs
 class HealthChecker {
   static requestOnce = requestOnce;
 
+  static validateFeatures(names = []) {
+    if (!Array.isArray(names) || Array.from(names).some(name => typeof name !== 'string' || !name.trim())) {
+      throw new TypeError('requiredFeatures must be an array of nonempty names.');
+    }
+    return Array.from(names);
+  }
+
   static _tryParseJson(raw) {
     if (!raw || typeof raw !== 'string') return null;
     try {
@@ -108,9 +115,7 @@ class HealthChecker {
     timeoutMs = 6000,
     intervalMs = 200
   } = {}) {
-    if (!Array.isArray(requiredFeatures) || requiredFeatures.some(name => typeof name !== 'string' || !name.trim())) {
-      throw new TypeError('requiredFeatures must be an array of nonempty names.');
-    }
+    requiredFeatures = this.validateFeatures(requiredFeatures);
     const base = String(baseUrl || '').replace(/\/+$/, '');
     const endpoints = [];
     const reasons = [];

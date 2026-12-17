@@ -197,3 +197,36 @@ test('mandatory readiness requires affirmative results and every requested featu
   assert.equal((await check({ expectedService: 'expected' })).passed, false);
   assert.equal((await check({ expectedService: 'actual' })).passed, true);
 });
+
+test('feature requirements reach local deployment and block unsupported release paths', async t => {
+  const { ExecutionCoordinator } = require('../engine/orchestrator/execution-coordinator');
+  const { DeploymentManager } = require('../engine/deployment/deployment-manager');
+  const projectDir = workspace(t);
+  fs.writeFileSync(path.join(projectDir, 'index.html'), 'Static');
+  const manager = new DeploymentManager(projectDir, { localOnly: true });
+  const calls = [];
+  const coordinator = {
+    projectDir, isFixture: true, options: {}, _guardPreFlight() {},
+    lifecycle: { getState: () => ({ projectId: 'sample' }), transition() {} },
+    approvalManager: { checkOrRequestApproval: async () => ({ approved: true }) },
+    deploymentManager: { async deployAndVerify(options) {
+      calls.push(options);
+      return manager.deployAndVerify(options);
+    } }
+  };
+  const invoke = options => ExecutionCoordinator.prototype.runPackagingDeploymentAndRelease.call(
+    coordinator, 'Feature check', {}, { canReworkDeployment: true, requiredFeatures: ['crop'], ...options });
+  const result = await invoke({ deploymentTarget: 'local' });
+  assert.deepEqual(calls[0].requiredFeatures, ['crop']);
+  assert.equal(result.success, false);
+  assert.match(result.reason, /required features/i);
+  for (const options of [{ dryRun: true }, { target: 'none' }]) {
+    const dry = await manager.deployAndVerify({ projectId: 'sample', target: 'local', requiredFeatures: ['crop'], ...options });
+    assert.equal(dry.success, false);
+  }
+  coordinator.isFixture = false;
+  const unsupported = await invoke({ deploymentTarget: 'production' });
+  assert.equal(unsupported.success, false);
+  assert.match(unsupported.reason, /required features/i);
+  assert.equal(calls.length, 1);
+});

@@ -282,6 +282,10 @@ class DeploymentManager {
     requireReady = true,
     artifactDigest = null
   } = {}) {
+    requiredFeatures = HealthChecker.validateFeatures(requiredFeatures);
+    if (requiredFeatures.length && (dryRun || target === 'none')) {
+      return { success: false, stage: 'PACKAGING', reason: 'Required features need a running service probe.' };
+    }
     const targetCheck = DeploymentManager.validateTargetCapability(target);
     if (!targetCheck.valid) {
       return { success: false, stage: 'PACKAGING', reason: targetCheck.reason };
@@ -379,6 +383,7 @@ class DeploymentManager {
     if (!this.localOnly || target === 'production') {
       return { attempted: false, restored: false, reason: 'The legacy rollback manager is limited to trusted fixtures.' };
     }
+    requiredFeatures = HealthChecker.validateFeatures(requiredFeatures);
     const prev = this.rollbackManager.getLastHealthyDeployment({ target, projectId });
     if (!prev) {
       return {
@@ -499,6 +504,10 @@ class DeploymentManager {
     }
 
     if (!entryFile && !pythonEntry && !fs.existsSync(pkgPath) && !fs.existsSync(reqTxtPath)) {
+      if (requiredFeatures.length) {
+        return { staticOnly: false, anyPassed: false, endpoints: [], pid: null,
+          processExitedEarly: false, errorReason: 'Static output cannot demonstrate required features.' };
+      }
       return { staticOnly: true, anyPassed: true, endpoints: [], pid: null, processExitedEarly: false, errorReason: null };
     }
 

@@ -227,3 +227,9 @@ when both capabilities are mandatory. Each named feature must be explicitly
 true under `features`, even when `requireReady` is false. Service and version
 checks use the full bounded readiness response. A green probe alone cannot
 establish correct inference or authorize a production release.
+
+The programmatic coordinator forwards `requiredFeatures` to trusted local
+fixture deployments. Static output, dry runs and skipped deployments cannot
+satisfy this requirement. The production controller uses its own approved
+contract. The coordinator blocks an unsupported feature list on that path
+to prevent silent omission of a requested check.
