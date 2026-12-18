@@ -298,7 +298,10 @@ two unauthorized reads and repeats the owner read on a new WebSocket.
 CI retains the bounded counters in `async-services.json`. For a new product,
 supply independent submit, queue, recovery, durable read and realtime adapters
 to `engine/qualification/async_services.py`. The snapshot tuple counts timeouts,
-completed deliveries and committed effects for one fresh key. A positive
+completed deliveries and committed effects for one fresh key. Each count
+must be a nonnegative Python integer. Queue polling requires an explicit
+boolean before the deadline. Both owner reads must return the tuple
+`("completed", 1)` with an integer effect count. A positive
 submission response has no evidentiary weight. Exercise real provider-specific
 authorization, broker restart, in-flight worker loss and distributed transaction
 semantics separately. The registry lists this as a reference probe only.
