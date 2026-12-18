@@ -42,6 +42,7 @@ const { executeInSandbox } = require('../../cli/execution-sandbox');
 const { TaskRunner } = require('../runtime/task-runner');
 const { IndependentVerifier } = require('../verification/independent-verifier');
 const { ProductionRelease } = require('../deployment/production-release');
+const { HealthChecker } = require('../deployment/health-checker');
 const { DeploymentManager } = require('../deployment/deployment-manager');
 const { ExecutionLogger, redactSensitive } = require('../observability/execution-logger');
 const { MetricsCollector } = require('../observability/metrics-collector');
@@ -1054,6 +1055,13 @@ class ExecutionCoordinator {
 
     this.lifecycle.transition(PIPELINE_STATES.PACKAGING, 'Validating container packaging artifacts', 6);
 
+    const requiredFeatures = HealthChecker.validateFeatures(options.requiredFeatures);
+    if (requiredFeatures.length && (!this.isFixture || target === 'none' || options.dryRunDeployment)) {
+      const reason = 'Required features need live fixture probes or a supported independent production contract.';
+      this.lifecycle.transition(PIPELINE_STATES.BLOCKED, reason, 6);
+      return { success: false, releaseStatus: 'BLOCKED', reason };
+    }
+
     const isSimulation = (this.options.backend || process.env.ASEF_AGENT_BACKEND) === 'mock';
     if (!this.isFixture && isSimulation) {
       if (target === 'none') {
@@ -1140,6 +1148,7 @@ class ExecutionCoordinator {
         persistent,
         releaseVersion: options.releaseVersion || null,
         expectedService: options.expectedService || null,
+        requiredFeatures,
         businessProbe: options.businessProbe || null,
         artifactDigest: sourceTreeHashForScope,
         allowSchemaIncompatibleRollback: Boolean(options.allowSchemaIncompatibleRollback),
