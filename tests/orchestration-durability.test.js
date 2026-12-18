@@ -172,3 +172,61 @@ test('pinned dispatch preserves response identity and refuses missing credential
   assert.equal(attempt.usage.totalTokens, 12);
   assert.equal(attempt.estimatedCostUsd, 0.0001);
 });
+
+test('mandatory readiness requires affirmative results and every requested feature', async t => {
+  let body;
+  const server = http.createServer((req, res) => {
+    res.end(req.url === '/healthz' ? '{"service":"expected"}' : body);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const check = options => HealthChecker.verifyMandatoryProbes(
+    `http://127.0.0.1:${server.address().port}`, options);
+  for (body of ['<html>SPA</html>', 'null', '{}', '{"ready":"true"}', '{"status":"down"}',
+    '{"ready":true,"status":"degraded","features":{"crop":false}}', '{"ready":false,"status":"ok"}']) {
+    assert.equal((await check()).passed, false, body);
+  }
+  body = '{"status":"ready","features":{"store":true,"crop":false}}';
+  assert.equal((await check({ requiredFeatures: ['store'] })).passed, true);
+  for (const feature of ['crop', 'absent', 'constructor']) {
+    assert.equal((await check({ requiredFeatures: [feature] })).passed, false);
+  }
+  body = '{"ready":true,"features":{"crop":"true"}}';
+  assert.equal((await check({ requiredFeatures: ['crop'], requireReady: false })).passed, false);
+  body = JSON.stringify({ ready: true, detail: 'x'.repeat(350), service: 'actual' });
+  assert.equal((await check({ expectedService: 'expected' })).passed, false);
+  assert.equal((await check({ expectedService: 'actual' })).passed, true);
+});
+
+test('feature requirements reach local deployment and block unsupported release paths', async t => {
+  const { ExecutionCoordinator } = require('../engine/orchestrator/execution-coordinator');
+  const { DeploymentManager } = require('../engine/deployment/deployment-manager');
+  const projectDir = workspace(t);
+  fs.writeFileSync(path.join(projectDir, 'index.html'), 'Static');
+  const manager = new DeploymentManager(projectDir, { localOnly: true });
+  const calls = [];
+  const coordinator = {
+    projectDir, isFixture: true, options: {}, _guardPreFlight() {},
+    lifecycle: { getState: () => ({ projectId: 'sample' }), transition() {} },
+    approvalManager: { checkOrRequestApproval: async () => ({ approved: true }) },
+    deploymentManager: { async deployAndVerify(options) {
+      calls.push(options);
+      return manager.deployAndVerify(options);
+    } }
+  };
+  const invoke = options => ExecutionCoordinator.prototype.runPackagingDeploymentAndRelease.call(
+    coordinator, 'Feature check', {}, { canReworkDeployment: true, requiredFeatures: ['crop'], ...options });
+  const result = await invoke({ deploymentTarget: 'local' });
+  assert.deepEqual(calls[0].requiredFeatures, ['crop']);
+  assert.equal(result.success, false);
+  assert.match(result.reason, /required features/i);
+  for (const options of [{ dryRun: true }, { target: 'none' }]) {
+    const dry = await manager.deployAndVerify({ projectId: 'sample', target: 'local', requiredFeatures: ['crop'], ...options });
+    assert.equal(dry.success, false);
+  }
+  coordinator.isFixture = false;
+  const unsupported = await invoke({ deploymentTarget: 'production' });
+  assert.equal(unsupported.success, false);
+  assert.match(unsupported.reason, /required features/i);
+  assert.equal(calls.length, 1);
+});

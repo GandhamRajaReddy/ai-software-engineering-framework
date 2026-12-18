@@ -350,11 +350,18 @@ Examples assume that the product scripts exist and perform the stated work:
 
 ```bash
 node .asef/framework/bin/asef.js editor check --dir . --kind build --host-observation --report-format build-files --report dist -- npm run build
+# For a Vite app in frontend/ use its normal output directory instead.
+node .asef/framework/bin/asef.js editor check --dir . --kind build --host-observation --report-format build-files --report frontend/dist -- npm --prefix frontend run build
 node .asef/framework/bin/asef.js editor check --dir . --kind test --host-observation --report-format node-test-tap --report stdout -- node --test --test-reporter=tap tests/unit.test.js
 node .asef/framework/bin/asef.js editor check --dir . --kind browser --host-observation --report-format playwright-json --report test-results/browser.json -- npm run test:browser
 node .asef/framework/bin/asef.js editor check --dir . --kind accessibility --host-observation --report-format axe-json --report test-results/accessibility.json -- npm run test:a11y
 node .asef/framework/bin/asef.js editor check --dir . --kind security --host-observation --report-format npm-audit-json --report stdout -- npm audit --json
 ```
+
+Build observations also accept generated directories beneath a single
+`frontend`, `client`, `web` or `ui` directory. The manifest records paths from
+the project root. Independent acceptance still requires a matching approved
+profile and output directory.
 
 Configure Playwright's JSON reporter to write the full report, not only failures. Write actual `axe.run` results to the accessibility report. Report files must be under `test-results/`, `playwright-report/`, `coverage/`, or `.asef/editor/reports/`. Use `stdout` only when the command prints a complete unprefixed report. Supported build roots are `dist`, `build`, `out`, `.next`, `.nuxt`, `.output`, and `.svelte-kit`. Inputs and retained summaries have explicit size/case limits; an oversized or unsupported report blocks rather than being silently truncated.
 

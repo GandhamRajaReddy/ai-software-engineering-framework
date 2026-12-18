@@ -18,6 +18,15 @@ const FORMATS = Object.freeze({
 const BUILD_ROOTS = ['dist', 'build', 'out', '.next', '.nuxt', '.output', '.svelte-kit'];
 const REPORT_ROOTS = ['test-results', 'playwright-report', 'coverage'];
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+// Nested reports still start at a generated tree excluded from source hashing.
+// Never infer an output directory from an arbitrary path containing "dist".
+function supportedBuildDirectory(relative) {
+  if (typeof relative !== 'string') return false;
+  const [first, second] = relative.split('/');
+  return BUILD_ROOTS.includes(first) ||
+    (['frontend', 'client', 'web', 'ui'].includes(first) && BUILD_ROOTS.includes(second));
+}
+
 function fail(message) { throw new Error(`Editor report: ${message}`); }
 function integer(value) { return Number.isSafeInteger(value) && value >= 0; }
 function text(value, label = 'case identifier') {
@@ -258,7 +267,7 @@ function parseEditorReport(format, kind, raw) {
   if (format === 'axe-json') return parseAxe(value, kind);
   if (format === 'npm-audit-json') return parseAudit(value, kind);
   if (value.schemaVersion !== 1 || !Array.isArray(value.files) || typeof value.outputDirectory !== 'string' ||
-      !BUILD_ROOTS.includes(value.outputDirectory.split('/')[0])) fail('Invalid recorded build manifest.');
+      !supportedBuildDirectory(value.outputDirectory)) fail('Invalid recorded build manifest.');
   return finish(format, kind, value.files.map(file => {
     if (!integer(file.bytes) || !/^[a-f0-9]{64}$/.test(file.sha256 || '') || !file.path?.startsWith(`${value.outputDirectory}/`)) fail('Invalid build output digest or path.');
     return { id: `build:${text(file.path, 'build output path')}`, title: file.path, status: 'passed' };
@@ -321,7 +330,7 @@ function prepareEditorReport(root, options) {
   validateReportFormat(options.reportFormat, options.kind);
   const source = options.report || 'stdout';
   if (options.reportFormat === 'build-files') {
-    if (!BUILD_ROOTS.includes(source.split('/')[0]) || source === 'stdout') fail('Build report must identify a supported generated output directory.');
+    if (!supportedBuildDirectory(source)) fail('Build report must identify a supported generated output directory.');
     return { format: options.reportFormat, source, before: buildFiles(root, source, { missing: true }) };
   }
   if (source !== 'stdout' && !REPORT_ROOTS.some(prefix => source.startsWith(`${prefix}/`)) && !source.startsWith('.asef/editor/reports/')) fail('Write tool reports under test-results/, playwright-report/, coverage/ or .asef/editor/reports/.');
@@ -381,6 +390,7 @@ function validateReportTimes(format, raw, startedAt, finishedAt) {
 }
 function buildOutputsCurrent(root, raw) {
   const manifest = JSON.parse(raw);
+  if (!supportedBuildDirectory(manifest.outputDirectory)) return false;
   const current = buildFiles(root, manifest.outputDirectory).map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
   return JSON.stringify(current) === JSON.stringify(manifest.files);
 }
