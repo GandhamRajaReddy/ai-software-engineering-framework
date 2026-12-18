@@ -338,3 +338,38 @@ test('controller authority appearing after installation blocks later verificatio
   assert.deepEqual(fs.readFileSync(installed.manifestPath), originalManifest);
   assert.equal(fs.readFileSync(filename, 'utf8'), 'retain-this-authority');
 });
+
+test('explicit clone restoration verifies managed instructions and leaves tracked files untouched', t => {
+  const source = fixture(t).projectDir;
+  fs.writeFileSync(path.join(source, 'AGENTS.md'), '# Existing project guidance\n');
+  installEditorProject(source);
+  const { projectDir } = fixture(t);
+  const files = ['AI_ENTRYPOINT.md', 'AGENTS.md', 'GEMINI.md', 'CLAUDE.md',
+    '.github/copilot-instructions.md', '.dockerignore', '.gitignore'];
+  for (const name of files) {
+    fs.mkdirSync(path.dirname(path.join(projectDir, name)), { recursive: true });
+    fs.copyFileSync(path.join(source, name), path.join(projectDir, name));
+  }
+  fs.appendFileSync(path.join(projectDir, '.dockerignore'), '**/node_modules\n');
+  const restore = () => installEditorProject(projectDir, { restoreInstructions: true });
+  assert.throws(() => installEditorProject(projectDir), /unowned/i);
+  for (const name of files) {
+    const filename = path.join(projectDir, name);
+    const original = fs.readFileSync(filename);
+    fs.writeFileSync(filename, 'changed');
+    assert.throws(restore, /restore|managed/i);
+    assert.equal(fs.existsSync(path.join(projectDir, '.asef')), false);
+    fs.writeFileSync(filename, original);
+  }
+  const snapshot = () => files.map(name => {
+    const filename = path.join(projectDir, name);
+    return [fs.statSync(filename).ino, fs.readFileSync(filename)];
+  });
+  const before = snapshot();
+  const result = spawnSync(process.execPath, [path.join(FRAMEWORK, 'bin/asef.js'),
+    'init', projectDir, '--editor', '--restore-instructions'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).productionQualified, false);
+  assert.equal(verifyEditorInstallation(projectDir).frameworkDigest, restore().frameworkDigest);
+  assert.deepEqual(snapshot(), before);
+});
