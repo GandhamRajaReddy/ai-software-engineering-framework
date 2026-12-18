@@ -244,6 +244,12 @@ clients across workshops, AgriMart and equipment reservations. Each has a
 in each group. Treat the workshop document as a brief for a fresh implementation.
 Do not give clients the existing specimen, test answers or prior implementation.
 
+The supervisor uses monotonic elapsed time and closes a timed-out slot as
+failed with reason `deadline`, even when the client promise never settles.
+Late results cannot replace this failure. The adapter must still terminate
+its client process and confirm cleanup before using those resources again.
+Run blocking clients in a separate process so cancellation can run on time.
+
 From an independent supervisor import `executeTrial({ archive, id, directory, start })`
 from the same module. Supply an immutable package, a private durable directory
 outside products and a trusted client adapter. The adapter receives the problem,
