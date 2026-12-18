@@ -224,3 +224,53 @@ test('campaign inventory recovers evidence across restarts and counts interrupte
   await executeTrial({ directory, archive, id: 'workshops-codex-2', start });
   assert.throws(() => inventory(manifest, directory), /Repeated client invocation/);
 });
+
+test('campaign expires an unresponsive client and never replaces the failed reservation', async t => {
+  const { executeTrial, inventory, plan } = require('../benchmarks/editor-campaign/trials');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-timeout-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const archive = path.join(directory, 'archive');
+  fs.writeFileSync(archive, 'input');
+  const manifest = plan(crypto.createHash('sha256').update('input').digest('hex'));
+  const id = 'agrimart-codex-1';
+  const budget = manifest.maxMinutes * 60000;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let signal, finish;
+  const options = { archive, directory, id, start(_, cancellation) {
+    signal = cancellation;
+    return new Promise(resolve => { finish = resolve; });
+  } };
+  const pending = executeTrial(options);
+  t.mock.timers.tick(budget - 1);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted, true);
+  await assert.rejects(pending, /Trial failed/);
+  finish({ status: 'blocked', log: 'a'.repeat(64), interventions: 0, repairs: 0 });
+  await assert.rejects(executeTrial(options), /EEXIST/);
+  const report = inventory(manifest, directory);
+  assert.equal(report.counts.failed, 1);
+  assert.equal(report.counts['not-run'], 35);
+  assert.equal(report.trials.find(x => x.id === id).reason, 'deadline');
+});
+
+test('campaign rejects a synchronous overrun even if the system clock moves back', async t => {
+  const { executeTrial } = require('../benchmarks/editor-campaign/trials');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'asef-late-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const archive = path.join(directory, 'archive');
+  fs.writeFileSync(archive, 'input');
+  let now = 0;
+  t.mock.method(require('node:perf_hooks').performance, 'now', () => now);
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  await assert.rejects(executeTrial({ archive, directory, id: 'workshops-codex-1', start() {
+    clock -= 100;
+    now += 7200000;
+    return { status: 'blocked', log: 'b'.repeat(64), interventions: 0, repairs: 0 };
+  } }), /Trial failed/);
+  const file = fs.readdirSync(directory).find(name => name.endsWith('.outcome.json'));
+  const outcome = JSON.parse(fs.readFileSync(path.join(directory, file)));
+  assert.equal(outcome.elapsedMs, now);
+  assert.equal(outcome.reason, 'deadline');
+});
