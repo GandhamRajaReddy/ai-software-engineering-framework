@@ -27,6 +27,11 @@ fi
 cd "$scratch_dir"
 npm install --ignore-scripts --no-audit --no-fund "./$archive"
 asef="$scratch_dir/node_modules/.bin/asef"
+# The installed artifact must contain the same keyless local-inference adapter
+# and qualification protocol as the tested source (not any model weights).
+package_root="$scratch_dir/node_modules/@gandhamrajareddy/ai-software-engineering-framework"
+test -s "$package_root/resources/free_llm_apis/ollama_local.js"
+node -e 'const p=require(process.argv[1]+"/package.json"); if(p.asef?.localInferenceProtocolVersion!==1) process.exit(1)' "$package_root"
 
 "$asef" --help
 "$asef" version

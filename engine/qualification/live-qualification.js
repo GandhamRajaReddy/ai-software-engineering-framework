@@ -6,6 +6,7 @@ const { killProcessTree, resolveExecutableForSpawn } = require('../../cli/execut
 const { redactSensitive } = require('../observability/execution-logger');
 const { atomicWriteFileSync } = require('../persistence/persistence-adapter');
 const { assertProductionCapabilities } = require('../planning/production-capability-admission');
+const { validateOllamaPolicy, assertInstalledOllamaModel } = require('../../resources/free_llm_apis/ollama_local');
 const { configuredCheckpoint } = require('../persistence/execution-budget-checkpoint');
 
 const PACKAGE_NAME = '@gandhamrajareddy/ai-software-engineering-framework';
@@ -13,7 +14,7 @@ const PROFILE = 'node-http-single-host-v1';
 const HASH = /^[a-f0-9]{64}$/;
 const IMAGE = /^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/;
 const PROVIDER_KEYS = Object.freeze({ openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY',
-  gemini: 'GEMINI_API_KEY', groq: 'GROQ_API_KEY', openrouter: 'OPENROUTER_API_KEY' });
+  gemini: 'GEMINI_API_KEY', groq: 'GROQ_API_KEY', openrouter: 'OPENROUTER_API_KEY', ollama: null });
 const HELP = `ASEF live-model qualification (one bounded trial)
   asef qualify --config /absolute/qualification.json [--preflight | --collect]
 
@@ -80,7 +81,11 @@ function validateConfiguration(input) {
       ![pricing.inputUsdPerMillion, pricing.outputUsdPerMillion].every(n => Number.isFinite(n) && n >= 0)) {
     throw new Error('Qualification requires an exact provider/model and matching versioned estimated pricing.');
   }
-  config.provider = { provider: policy.provider, model: policy.model, pricing: {
+  const local = policy.provider === 'ollama' ? validateOllamaPolicy(policy.model, policy.local) : null;
+  if (local && (pricing.inputUsdPerMillion !== 0 || pricing.outputUsdPerMillion !== 0)) {
+    throw new Error('Ollama local qualification requires zero API pricing.');
+  }
+  config.provider = { provider: policy.provider, model: policy.model, ...(local ? { local } : {}), pricing: {
     version: pricing.version, provider: policy.provider, model: policy.model,
     inputUsdPerMillion: pricing.inputUsdPerMillion, outputUsdPerMillion: pricing.outputUsdPerMillion
   } };
@@ -107,7 +112,11 @@ function cleanEnvironment(config, source = process.env, credentials = true) {
     ASEF_LLM_MODEL: config.provider.model, ASEF_LLM_PRICING: JSON.stringify(config.provider.pricing) });
   const credential = PROVIDER_KEYS[config.provider.provider];
   if (credentials) env.ASEF_BUDGET_CHECKPOINT_CONFIG = config.budgetCheckpointConfig;
-  if (credentials && source[credential]) env[credential] = source[credential];
+  if (credentials && credential && source[credential]) env[credential] = source[credential];
+  if (credentials && config.provider.provider === 'ollama') {
+    env.ASEF_OLLAMA_URL = config.provider.local.baseUrl;
+    env.ASEF_OLLAMA_MODEL_DIGEST = config.provider.local.modelDigest;
+  }
   return env;
 }
 
@@ -197,6 +206,10 @@ function captureInvocations(config, { readMetrics = null } = {}) {
         canonical(attempt.invocation?.pricing || null) !== canonical(config.provider.pricing) ||
         attempt.invocation?.providerPolicyDigest !== sha256(canonical(config.provider)) ||
         outcome.model !== config.provider.model || !usage ||
+        (config.provider.provider === 'ollama' &&
+          (outcome.localModelDigest !== config.provider.local?.modelDigest || outcome.executionProvider !== 'ollama-local' ||
+            joined[0]?.outcome?.localModelDigest !== outcome.localModelDigest ||
+            joined[0]?.outcome?.executionProvider !== outcome.executionProvider)) ||
         ![usage.promptTokens, usage.completionTokens, usage.totalTokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
         usage.totalTokens < 1 || usage.totalTokens !== usage.promptTokens + usage.completionTokens ||
         joined[0]?.promptHash !== attempt.invocation?.promptHash ||
@@ -322,7 +335,8 @@ async function qualifyLive(input, options = {}) {
       process.env.ASEF_EVENT_HMAC_KEY || process.env.ASEF_EVIDENCE_HMAC_KEY) {
     throw new Error('Remove global ASEF_EVENT_HMAC_KEY and ASEF_EVIDENCE_HMAC_KEY overrides: this qualification uses the trial-owned evidence configuration.');
   }
-  if (mode !== 'collect' && !environment[PROVIDER_KEYS[config.provider.provider]]) throw new Error('The pinned provider credential is not configured.');
+  const credential = PROVIDER_KEYS[config.provider.provider];
+  if (mode !== 'collect' && credential && !environment[credential]) throw new Error('The pinned provider credential is not configured.');
   const archiveStat = fs.lstatSync(config.packageTarball);
   if (!archiveStat.isFile() || sha256(fs.readFileSync(config.packageTarball)) !== config.packageSha256) throw new Error('The npm archive does not match the approved SHA-256.');
   const contract = readJson(path.join(config.controllerDir, 'contract.json'), 128 * 1024);
@@ -357,7 +371,7 @@ async function qualifyLive(input, options = {}) {
   const childEnv = cleanEnvironment(config, environment, false);
   const sanitize = value => {
     let serialized = JSON.stringify(redactSensitive(value));
-    for (const variable of Object.values(PROVIDER_KEYS)) {
+    for (const variable of Object.values(PROVIDER_KEYS).filter(Boolean)) {
       if (environment[variable]) serialized = serialized.split(environment[variable]).join('[REDACTED_PROVIDER_CREDENTIAL]');
     }
     return JSON.parse(serialized);
@@ -388,7 +402,7 @@ async function qualifyLive(input, options = {}) {
       (result.timedOut ? 'Qualification subprocess timed out.' : 'Qualification subprocess failed.'));
     return result;
   };
-  let report = { schemaVersion: 1, profile: PROFILE, trialId: crypto.randomUUID(), executionMode: fixture ? 'fixture' : 'live-api',
+  let report = { schemaVersion: 1, profile: PROFILE, trialId: crypto.randomUUID(), executionMode: fixture ? 'fixture' : config.provider.provider === 'ollama' ? 'live-local' : 'live-api',
     status: 'STARTED', liveModelQualified: false, releaseObserved: false, configDigest,
     packageSha256: config.packageSha256, sourceCommitAssertion: config.sourceCommit || null,
     qualificationProtocolVersion: 3, capabilityAdmission,
@@ -397,13 +411,19 @@ async function qualifyLive(input, options = {}) {
     provider: config.provider, budgets: config.budgets, workspace: config.workspace, controllerDir: config.controllerDir,
     startedAt: new Date(started).toISOString(), observations: [],
     limitations: ['Local controller evidence is not a provider billing attestation.',
-      'One trial does not establish general generation reliability.', 'Operator signing remains an independent step.'] };
+      'One trial does not establish general generation reliability.', 'Operator signing remains an independent step.',
+      ...(config.provider.provider === 'ollama' ? ['Catalog digest observations do not attest weights served by a compromised or concurrently modified local daemon. The operator must isolate the daemon and disable cloud inference.'] : [])] };
   let packageRoot;
   let runtime;
   let targetReport = reportFile;
   let canPersist = false;
   let originalEvidence = null;
   try {
+    if (mode !== 'collect' && config.provider.provider === 'ollama') {
+      await assertInstalledOllamaModel(config.provider.model, config.provider.local,
+        AbortSignal.any([signalController.signal, AbortSignal.timeout(Math.min(10000, assertActive()))]));
+      assertActive();
+    }
     if (mode === 'preflight') {
       // No npm install, workspace write, model call, or controller mutation in this branch.
       if (!fixture) {
@@ -423,7 +443,7 @@ async function qualifyLive(input, options = {}) {
       if (flock.exitCode !== 0 || flock.timedOut || flock.truncated) throw new Error('The required flock executable is unavailable.');
       assertActive();
       return { schemaVersion: 1, status: 'PREFLIGHT_PASSED', liveModelQualified: false, configDigest,
-        packageSha256: config.packageSha256, executionMode: fixture ? 'fixture' : 'live-api',
+        packageSha256: config.packageSha256, executionMode: fixture ? 'fixture' : config.provider.provider === 'ollama' ? 'live-local' : 'live-api',
         message: 'Local prerequisites passed. No model invocation or release has been qualified.' };
     }
     if (mode === 'collect') {
@@ -463,6 +483,9 @@ async function qualifyLive(input, options = {}) {
     const metadata = readJson(path.join(packageRoot, 'package.json'), 128 * 1024);
     if (metadata.name !== PACKAGE_NAME || !metadata.version || metadata.bin?.asef !== './bin/asef.js') throw new Error('The archive did not install the expected ASEF CLI package.');
     if (metadata.asef?.qualificationProtocolVersion !== 3) throw new Error('The archive does not support qualification protocol v3, structured capability admission and independently checkpointed execution limits. No model call was sent.');
+    if (config.provider.provider === 'ollama' && metadata.asef?.localInferenceProtocolVersion !== 1) {
+      throw new Error('The archive does not support pinned local inference protocol v1. No model call was sent.');
+    }
     const manifest = packageManifest(packageRoot);
     if (mode === 'collect' && manifest.digest !== report.installedPackage?.digest) throw new Error('Installed package files changed after the trial.');
     report.installedPackage = { name: metadata.name, version: metadata.version, digest: manifest.digest, files: manifest.files };

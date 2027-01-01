@@ -17,6 +17,7 @@ function responseProvenance(result) {
   return {
     provider: result.provider || null,
     model: result.model || null,
+    ...(result.localModelDigest ? { localModelDigest: result.localModelDigest } : {}),
     usage: result.usage || null,
     usageSource: result.usageSource || 'unavailable',
     usageDetails: result.usageDetails || {},
@@ -56,6 +57,12 @@ class ProviderExecutionManager {
     assertActive();
     const fallbackChain = [];
     const targetBackend = options.backend || this.requestedBackend;
+    if ((options.provider || process.env.ASEF_LLM_PROVIDER) === 'ollama') {
+      if (targetBackend !== 'direct-llm') throw new Error('Local Ollama requires the direct-llm backend.');
+      // Even when development fallback or cloud keys are configured, local
+      // requests never fall back to another backend or provider.
+      options = { ...options, provider: 'ollama', strictProvider: true };
+    }
     if (!SUPPORTED_BACKENDS.has(targetBackend)) {
       throw new Error(`Unsupported agent backend "${targetBackend}". Supported backends: ${Array.from(SUPPORTED_BACKENDS).join(', ')}.`);
     }
@@ -336,7 +343,7 @@ class ProviderExecutionManager {
                    process.env.ANTHROPIC_API_KEY ||
                    process.env.OPENAI_API_KEY;
 
-    if (!apiKey) {
+    if (!apiKey && (options.provider || process.env.ASEF_LLM_PROVIDER) !== 'ollama') {
       return { success: false, error: 'No API keys configured for direct LLM execution' };
     }
 

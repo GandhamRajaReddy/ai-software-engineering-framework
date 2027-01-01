@@ -151,6 +151,14 @@ node bin/asef.js create --dir ./simulation-workspace --backend mock --target non
 
 Mock results remain quarantined and cannot authorize production. Configure the real provider, reviewed contract, witness, operator identity, and isolated runner according to the production runbook before using the controller for a live trial.
 
+### Local open-weight model (no paid inference API)
+
+The standalone controller supports explicitly selected Ollama inference on a
+trusted local host with a pinned model digest, zero API rates and no cloud/mock
+fallback. Qwen3.6-35B-A3B is the recommended first candidate; it requires
+real-model qualification on the operator's hardware. See the
+[local inference setup and qualification guide](lifecycle/LOCAL_MODEL_INFERENCE.md).
+
 ### Qualify a real model-generated product
 
 `asef qualify` uses an exact SHA-256-pinned package and budgeted configuration. It retains provider/model identity, usage, attempts, failures, acceptance, and release observations. The candidate stops at the independent operator approval boundary.
