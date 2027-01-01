@@ -4,6 +4,11 @@ This directory provides a vetted catalog and a drop-in client wrapper for utiliz
 
 ---
 
+For a keyless local model, select the standalone controller's `ollama` provider.
+It does not use automatic cloud failover. Follow
+[local inference setup and qualification](../../lifecycle/LOCAL_MODEL_INFERENCE.md).
+The listed cloud free quotas are not guaranteed and may change.
+
 ## 1. Provider Comparison & Key Retrieval
 
 | Provider | Default Model | Context Window | Free Quota | Dashboard to Obtain Free Key |

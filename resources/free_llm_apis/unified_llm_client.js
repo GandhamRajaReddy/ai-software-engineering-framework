@@ -1,9 +1,11 @@
 /**
  * Unified Failover LLM Client
- * Supports Groq, Google Gemini, OpenRouter, OpenAI, and Anthropic with auto-failover,
+ * Cloud providers with auto-failover; explicitly selected local Ollama is fail-closed,
  * bounded timeouts and normalized provider-reported usage. Missing usage is
  * unknown, never a zero-cost request. Pinned orchestration disables failover.
  */
+
+const { completeOllama, validateOllamaPolicy, ollamaEnvironment } = require('./ollama_local');
 
 const REQUEST_SIGNAL = Symbol('asef.requestSignal');
 const PROVIDERS = ['anthropic', 'openai', 'groq', 'gemini', 'openrouter'];
@@ -47,6 +49,7 @@ class UnifiedLLMClient {
   }
 
   hasCredentials(provider) {
+    if (provider === 'ollama') return true; // local policy validation is separate; no API key
     return PROVIDERS.includes(provider) &&
       Boolean(this[provider + 'Key']);
   }
@@ -59,7 +62,13 @@ class UnifiedLLMClient {
     const errors = [];
     const preferred = options.provider || process.env.ASEF_LLM_PROVIDER || null;
 
-    const chains = [
+    if (preferred === 'ollama') {
+      options = { ...options, strictProvider: true };
+      validateOllamaPolicy(options.model, options.local ?? ollamaEnvironment());
+    }
+    const chains = preferred === 'ollama' ? [
+      { id: 'ollama', key: true, fn: () => this._callOllama(messages, options) }
+    ] : [
       { id: 'anthropic', key: this.anthropicKey, fn: () => this._callAnthropic(messages, options) },
       { id: 'openai', key: this.openaiKey, fn: () => this._callOpenAI(messages, options) },
       { id: 'groq', key: this.groqKey, fn: () => this._callGroq(messages, options) },
@@ -326,6 +335,23 @@ class UnifiedLLMClient {
       content: text,
       ...usageFields(usage, { reasoningTokens: thoughtTokens, toolInputTokens,
         cachedReadTokens: meta.cachedContentTokenCount }, toolInputTokens === 0)
+    };
+  }
+
+  async _callOllama(messages, options) {
+    const { data, evidence, localModelDigest } = await completeOllama(messages, options, this._getSignal(options));
+    const usage = normalizedUsage(data.usage?.prompt_tokens, data.usage?.completion_tokens, data.usage?.total_tokens);
+    const choice = data.choices?.[0];
+    return {
+      provider: 'ollama', model: data.model, localModelDigest, executionProvider: 'ollama-local',
+      requestId: evidence.requestId, completionId: evidence.completionId,
+      finishReason: usage && usage.completionTokens > (options.maxTokens || 8192)
+        ? 'output-limit-exceeded' : choice?.finish_reason || null,
+      refused: Boolean(choice?.message?.refusal),
+      content: data.choices?.length === 1 && typeof choice?.message?.content === 'string' && !choice.message.tool_calls?.length
+        ? choice.message.content : '',
+      ...usageFields(usage, { cachedReadTokens: data.usage?.prompt_tokens_details?.cached_tokens,
+        reasoningTokens: data.usage?.completion_tokens_details?.reasoning_tokens })
     };
   }
 

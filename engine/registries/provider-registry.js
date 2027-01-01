@@ -121,6 +121,13 @@ class ProviderRegistry {
   isConfigured(providerId) {
     if (providerId === 'mock') return true;
     if (providerId === 'direct-llm') {
+      if (process.env.ASEF_LLM_PROVIDER === 'ollama') {
+        try {
+          const { validateOllamaPolicy, ollamaEnvironment } = require('../../resources/free_llm_apis/ollama_local');
+          validateOllamaPolicy(process.env.ASEF_LLM_MODEL, ollamaEnvironment());
+          return true;
+        } catch { return false; }
+      }
       return Boolean(
         process.env.ANTHROPIC_API_KEY ||
         process.env.OPENAI_API_KEY ||

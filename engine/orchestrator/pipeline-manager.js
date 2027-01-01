@@ -117,6 +117,7 @@ class AutonomousOrchestrator {
     if (!admission.coordinator) return admission;
     const { coordinator } = admission;
     runOptions.providerPolicy = coordinator.providerPolicy;
+    runOptions.maxConcurrentPerProvider = coordinator.maxConcurrentPerProvider;
     runOptions.executionProfile = coordinator.executionProfile;
     runOptions.executionKind = this._executionKind(coordinator, runOptions);
     const state = this.lifecycle.initializePipeline({

@@ -3,6 +3,8 @@ const { HTTP_ONLY, fixtureCapabilityDeclaration } = require('./helpers/http-capa
 const { witness } = require('./helpers/checkpoint-witness-fixture');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const http = require('node:http');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -169,6 +171,39 @@ test('preflight makes no filesystem changes or model calls and rejects injected 
   await assert.rejects(qualifyLive({ ...config, packageSha256: '0'.repeat(64) }, options), /approved SHA-256/);
   await assert.rejects(qualifyLive(config, { ...options, platform: 'win32' }), /supported Linux/);
   await assert.rejects(qualifyLive(config, { ...options, environment: { OPENAI_API_KEY: 'fixture-key', ASEF_EVENT_HMAC_KEY: 'global-key' } }), /global ASEF_EVENT_HMAC_KEY/);
+});
+
+test('local qualification admits only a pinned installed model and zero-rate policy without any API key', async t => {
+  const { config, root } = setup(t);
+  const model = 'qwen3.6:35b-coding';
+  const digest = 'a'.repeat(64);
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    res.end(JSON.stringify({ models: [{ name: model, model, digest, size: 123 }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.provider = { provider: 'ollama', model, local: { baseUrl: 'http://127.0.0.1:' + server.address().port, modelDigest: digest },
+    pricing: { version: 'ollama-local-v1', provider: 'ollama', model, inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
+  config.budgets.costBudgetUsd = 0;
+  assert.deepEqual(validateConfiguration(config).provider, config.provider);
+  assert.throws(() => validateConfiguration({ ...config, provider: { ...config.provider,
+    pricing: { ...config.provider.pricing, inputUsdPerMillion: 1 } } }), /zero API pricing/);
+  const beforeFiles = fs.readdirSync(root);
+  const commands = [];
+  const options = { mode: 'preflight', platform: 'linux', environment: {},
+    command: async (exe, _args, settings) => { commands.push(exe); assert.equal(settings.env.ASEF_OLLAMA_URL, undefined); return { exitCode: 0 }; } };
+  const result = await qualifyLive(config, options);
+  assert.equal(result.status, 'PREFLIGHT_PASSED');
+  assert.equal(result.liveModelQualified, false);
+  assert.deepEqual(requests, [['GET', '/api/tags']]);
+  assert.deepEqual(commands, ['docker', 'flock']);
+  assert.deepEqual(fs.readdirSync(root), beforeFiles);
+  const changed = { ...config, provider: { ...config.provider, local: { ...config.provider.local, modelDigest: 'b'.repeat(64) } } };
+  await assert.rejects(qualifyLive(changed, options), /digest changed/);
+  assert.deepEqual(commands, ['docker', 'flock']);
 });
 
 test('preflight honors operator cancellation before continuing to another prerequisite', async t => {

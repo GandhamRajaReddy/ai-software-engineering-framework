@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { UnifiedLLMClient } = require('../../resources/free_llm_apis/unified_llm_client');
+const { validateOllamaPolicy, ollamaEnvironment, assertInstalledOllamaModel } = require('../../resources/free_llm_apis/ollama_local');
 const runFile = promisify(execFile);
 
 const { STAGES } = require('../../cli/stages-config');
@@ -136,6 +137,9 @@ class ExecutionCoordinator {
       throw new Error('Distributed orchestration requires authoritative SQL task coordination.');
     }
     const backend = this.options.backend || process.env.ASEF_AGENT_BACKEND || 'direct-llm';
+    if (process.env.ASEF_LLM_PROVIDER === 'ollama' && backend !== 'direct-llm') {
+      throw new Error('Local Ollama requires the direct-llm backend, not a simulation or cloud fallback.');
+    }
     if (!['direct-llm', 'mock'].includes(backend)) {
       throw new Error('Isolated orchestration supports only the direct-llm and mock backends.');
     }
@@ -170,9 +174,16 @@ class ExecutionCoordinator {
     this.independentVerifier.runnerImage = runnerImage;
     if (backend === 'direct-llm' && typeof this.options.executorFn !== 'function') {
       const configured = this.options.providerPolicy;
+      if (configured && process.env.ASEF_LLM_PROVIDER === 'ollama' && configured.provider !== 'ollama') {
+        throw new Error('A retained non-local provider policy cannot be resumed with local-only selection. Start a fresh local run.');
+      }
       const provider = configured?.provider || process.env.ASEF_LLM_PROVIDER;
       const model = configured?.model || process.env.ASEF_LLM_MODEL;
-      const pricing = configured?.pricing || JSON.parse(process.env.ASEF_LLM_PRICING || 'null');
+      const isLocal = provider === 'ollama';
+      const local = isLocal ? validateOllamaPolicy(model, configured ? configured.local : ollamaEnvironment()) : null;
+      const pricing = configured?.pricing || (isLocal && !process.env.ASEF_LLM_PRICING
+        ? { version: 'ollama-local-v1', provider, model, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+        : JSON.parse(process.env.ASEF_LLM_PRICING || 'null'));
       if (!provider || typeof model !== 'string' || !model.trim() || !new UnifiedLLMClient().hasCredentials(provider)) {
         throw new Error('Direct LLM execution requires ASEF_LLM_PROVIDER, ASEF_LLM_MODEL and credentials for that exact provider.');
       }
@@ -181,7 +192,15 @@ class ExecutionCoordinator {
           ![pricing.inputUsdPerMillion, pricing.outputUsdPerMillion].every(rate => Number.isFinite(rate) && rate >= 0)) {
         throw new Error('ASEF_LLM_PRICING must provide versioned estimated input and output rates for the pinned provider and model.');
       }
-      this.providerPolicy = { provider, model, pricing: {
+      if (isLocal && (pricing.inputUsdPerMillion !== 0 || pricing.outputUsdPerMillion !== 0)) {
+        throw new Error('Ollama local inference requires zero API pricing.');
+      }
+      if (isLocal) {
+        await assertInstalledOllamaModel(model, local, AbortSignal.timeout(Math.min(10000, this.options.timeoutMs ?? 120000)));
+        this.maxConcurrentPerProvider = 1;
+        this.providerManager.allowMockFallback = false;
+      }
+      this.providerPolicy = { provider, model, ...(isLocal ? { local } : {}), pricing: {
         version: pricing.version, provider, model,
         inputUsdPerMillion: pricing.inputUsdPerMillion, outputUsdPerMillion: pricing.outputUsdPerMillion
       } };
@@ -354,6 +373,7 @@ class ExecutionCoordinator {
           maxTokens: completionLimit,
           provider: policy?.provider,
           model: policy?.model,
+          local: policy?.local,
           strictProvider: Boolean(policy),
           maxProviderAttempts: this.isFixture ? undefined : 1,
           timeoutMs: this.options.timeoutMs || 120000,
@@ -403,7 +423,9 @@ class ExecutionCoordinator {
     const finishOk = ['stop', 'STOP', 'end_turn', 'stop_sequence'].includes(response.finishReason);
     const qualified = !policy || (actualProvider === policy.provider && response.model === policy.model &&
       typeof response.content === 'string' && response.content.trim().length > 0 && !response.isMock &&
-      finishOk && !response.refused && reported && accountingSupported && Boolean(response.requestId || response.completionId));
+      finishOk && !response.refused && reported && accountingSupported && Boolean(response.requestId || response.completionId) &&
+      (policy.provider !== 'ollama' || (response.localModelDigest === policy.local?.modelDigest &&
+        response.executionProvider === 'ollama-local')));
     const outcome = {
       status: qualified ? 'COMPLETED' : 'UNQUALIFIED_RESPONSE',
       requestId: response.requestId || null, completionId: response.completionId || null,
@@ -413,6 +435,7 @@ class ExecutionCoordinator {
       usageDetails: response.usageDetails || null,
       executionProvider: response.executionProvider || null,
       model: response.model || null,
+      ...(policy?.provider === 'ollama' ? { localModelDigest: response.localModelDigest || null } : {}),
       responseHash: crypto.createHash('sha256').update(response.content || '').digest('hex')
     };
 
