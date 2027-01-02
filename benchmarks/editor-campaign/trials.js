@@ -2,6 +2,7 @@
 // authenticate its authors, approve deployments or confer production status.
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const crypto = require('node:crypto');
 const { summarizeUsage } = require('../../engine/editor/native-usage');
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -125,7 +126,7 @@ function inventory(manifest, directory) {
       throw new Error('Unbound or legacy trial outcome.');
     }
     if (end.outcome === 'failed' && end.attempt === undefined) {
-      interrupted.set(id, 'client-error');
+      interrupted.set(id, end.reason === 'deadline' ? 'deadline' : 'client-error');
       continue;
     }
     if (end.attempt?.id !== id || end.attempt.campaign !== campaign ||
@@ -156,20 +157,39 @@ async function executeTrial({ archive, id, directory, start }) {
     { mode: 0o600, flag: 'wx', flush: true });
   const started = Date.now();
   write('.start.json', { campaign, id, started });
-  const signal = AbortSignal.timeout(manifest.maxMinutes * 60000);
-  const problem = fs.readFileSync(path.join(__dirname, trial.problem));
+  const controller = new AbortController();
+  const budget = manifest.maxMinutes * 60000;
+  const began = performance.now();
+  const elapsed = () => Math.floor(performance.now() - began);
+  const expired = () => controller.signal.aborted || elapsed() >= budget;
+  let timer;
   try {
-    if (hash(problem) !== trial.problemDigest) throw new Error();
-    const response = await start({ ...trial, problem: problem.toString(), campaign,
-      archiveDigest: manifest.archiveDigest, maxRepairs: manifest.maxRepairs }, signal);
-    const attempt = safeAttempt({ ...response, campaign, id, elapsedMs: Date.now() - started });
-    if (signal.aborted || hash(fs.readFileSync(archive)) !== manifest.archiveDigest) throw new Error();
+    const problem = fs.readFileSync(path.join(__dirname, trial.problem));
+    if (hash(problem) !== trial.problemDigest || expired()) throw new Error();
+    // Keep the supervisor alive even when the adapter has no active handles.
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('Trial expired.'));
+        controller.abort();
+      }, budget - elapsed());
+    });
+    const response = await Promise.race([deadline, start({
+      ...trial, problem: problem.toString(), campaign,
+      archiveDigest: manifest.archiveDigest, maxRepairs: manifest.maxRepairs
+    }, controller.signal)]);
+    if (expired() || hash(fs.readFileSync(archive)) !== manifest.archiveDigest) throw new Error();
+    const attempt = safeAttempt({ ...response, campaign, id, elapsedMs: elapsed() });
     const result = summarize(manifest, [attempt]).trials[0];
+    if (expired()) throw new Error();
     write('.outcome.json', { campaign, started, id, outcome: result.outcome, attempt });
     return result;
   } catch {
-    write('.outcome.json', { campaign, started, id, outcome: 'failed', elapsedMs: Date.now() - started });
+    const reason = expired() ? 'deadline' : 'client-error';
+    controller.abort();
+    write('.outcome.json', { campaign, started, id, outcome: 'failed', elapsedMs: elapsed(), reason });
     throw new Error('Trial failed. Review protected client logs.');
+  } finally {
+    clearTimeout(timer);
   }
 }
 
