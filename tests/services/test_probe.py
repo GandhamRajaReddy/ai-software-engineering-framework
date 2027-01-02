@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engine/qualification"))
 from async_services import qualify, wait_until
@@ -33,6 +34,20 @@ class Probe(unittest.TestCase):
             self.run_probe(denial="completed")
         with self.assertRaisesRegex(RuntimeError, "reconnect"):
             self.run_probe(second=("pending", 0))
+
+    def test_rejects_coerced_counts_and_realtime_values(self):
+        for final in [(True, 2, 1), (1, 2.0, 1), (1, 2, True)]:
+            with self.subTest(final=final), self.assertRaisesRegex(RuntimeError, "counter"):
+                self.run_probe(final=final)
+        with self.assertRaisesRegex(RuntimeError, "reconnect"):
+            self.run_probe(second=("completed", True))
+
+    def test_observer_must_return_boolean_before_deadline(self):
+        with self.assertRaisesRegex(RuntimeError, "boolean"):
+            wait_until(lambda: "not queued")
+        with patch("async_services.monotonic", side_effect=[0, 1, 2]):
+            with self.assertRaises(TimeoutError):
+                wait_until(lambda: True, timeout=2)
 
     def test_timeout_and_success_scope(self):
         with self.assertRaises(TimeoutError):
