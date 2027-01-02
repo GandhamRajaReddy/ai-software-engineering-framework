@@ -205,6 +205,19 @@ cannot assert this state. Production approval stays separate. CI covers a local
 TLS agent and disposable journeys separately. No public host, external rollback
 or provider integration is qualified by these tests.
 
+## Native batch deadlines (ASEF-110)
+
+The timeout for `dispatchEditorBatch` covers the entire batch from input
+preparation after the initial snapshot through final source validation. It
+defaults to five minutes and accepts 1 to 900000 milliseconds. Serial tasks
+share the same budget. At expiry the coordinator signals cancellation and
+rejects late output, including synchronous results returned before the timer
+can fire. A task never handed to an adapter is recorded as `not-started`
+without usage. Check the batch outcome before using any individual result.
+
+Adapters must stop their own subprocesses on cancellation. The coordinator
+cannot interrupt synchronous JavaScript while it holds the event loop.
+
 ## Native usage measurements (ASEF-112)
 
 A trusted native adapter can report one measured invocation per task using the

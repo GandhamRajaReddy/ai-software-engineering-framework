@@ -7,6 +7,7 @@ const { FileLock } = require('../persistence/persistence-adapter');
 const { containsCredential } = require('./secret-policy');
 const { SOURCE_EXCLUSIONS } = require('./observations');
 const { meter } = require('./native-usage');
+const { performance } = require('node:perf_hooks');
 const active = new Set();
 const digest = data => createHash('sha256').update(data).digest('hex');
 const excluded = new Set(SOURCE_EXCLUSIONS.map(name => name.toLowerCase()));
@@ -49,6 +50,15 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
     const { tasks, contract, binding, read, approved } = snapshot();
     checkPaths(tasks);
     record.binding = binding;
+    // A synchronous adapter can monopolize the event loop until after the
+    // deadline. A resolved promise can then beat the overdue timer.
+    const expiresAt = performance.now() + timeoutMs;
+    function checkDeadline() {
+      if (controller.signal.aborted || performance.now() >= expiresAt) {
+        controller.abort();
+        throw new Error('Dispatch expired.');
+      }
+    }
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -61,6 +71,7 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
       const item = { id: task.id, skillBundle: task.skillBundle, skillReads: [], outcome: 'pending' };
       record.tasks.push(item);
       return async () => {
+        checkDeadline();
         const payload = structuredClone({ lease, binding, task, contract, files });
         const usage = meter(payload);
         let closed = false;
@@ -69,6 +80,7 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
           if (closed || controller.signal.aborted || typeof id !== 'string' || !approved.get(task.id).has(id)) {
             throw new Error('Skill unavailable for this task.');
           }
+          checkDeadline();
           const content = text(approved.get(task.id).get(id));
           const bytes = Buffer.byteLength(content);
           const sha256 = digest(content);
@@ -80,11 +92,13 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
           item.skillReads.push({ id, sha256, bytes });
           return content;
         };
-        item.startedAt = new Date().toISOString();
         try {
+          checkDeadline();
+          item.startedAt = new Date().toISOString();
           const result = await Promise.race([
             run(payload, controller.signal, usage.report, readSkill), deadline
           ]);
+          checkDeadline();
           if (result?.lease !== lease || result?.binding !== binding || result?.id !== task.id ||
               !result.files || Object.keys(result.files).length !== task.files.length ||
               task.files.some(name => !Object.hasOwn(result.files, name))) {
@@ -94,6 +108,7 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
           for (const [, value] of entries) outputBytes += Buffer.byteLength(value);
           if (outputBytes > 8 * limit) throw new Error('Oversized dispatch.');
           item.outputDigest = digest(JSON.stringify(entries));
+          checkDeadline();
           item.outcome = 'proposed';
           return entries;
         } catch {
@@ -117,13 +132,18 @@ async function dispatch(p, { client, run, timeoutMs = 300000 }, snapshot, finali
     }
     const entries = groups.flat();
     const proposal = { lease, binding, files: Object.fromEntries(entries), digest: digest(JSON.stringify(entries)) };
+    checkDeadline();
     finalize(binding);
+    checkDeadline();
     record.digest = proposal.digest;
     record.outcome = 'proposed';
     return proposal;
   } finally {
     clearTimeout(timer);
     try {
+      for (const item of record.tasks) {
+        if (item.outcome === 'pending') item.outcome = 'not-started';
+      }
       fs.writeFileSync(path.join(p.workflowDir, 'dispatch-' + lease + '.json'),
         JSON.stringify(record) + '\n', { mode: 0o600, flag: 'wx' });
     } finally { active.delete(p.projectDir); lock.release(); }

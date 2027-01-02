@@ -548,3 +548,33 @@ test('failed dispatch retains bounded read receipts and revokes the reader', asy
   const bytes = task.skillReads.reduce((sum, entry) => sum + entry.bytes, 0);
   assert.ok(bytes <= 1048576 && (task.skillReads.length === 64 || bytes + task.skillReads[0].bytes > 1048576));
 });
+
+for (const parallel of [false, true]) {
+  test('dispatch rejects synchronous overruns before another ' + (parallel ? 'parallel' : 'serial') + ' task starts', async t => {
+    const f = fixture(t);
+    f.plan.tasks[1].dependsOn = [];
+    f.advance(4);
+    let now = 100;
+    t.mock.method(require('node:perf_hooks').performance, 'now', () => now);
+    const calls = [];
+    await assert.rejects(f.api.dispatchEditorBatch(f.projectDir, {
+      client: { parallel, isolatedWorkspaces: true }, timeoutMs: 5000,
+      run({ lease, binding, task }, signal) {
+        calls.push(signal);
+        // Exhaust the budget without yielding to the timer queue.
+        now += 5000;
+        return { lease, binding, id: task.id, files: Object.fromEntries(task.files.map(name => [name, 'ok'])) };
+      }
+    }), /rejected|expired/);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].aborted, true);
+    const dir = path.join(f.projectDir, '.asef/editor');
+    const record = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(n => n.startsWith('dispatch-')))));
+    assert.equal(record.outcome, 'rejected');
+    assert.equal(record.tasks[0].outcome, 'rejected');
+    assert.equal(record.tasks[1].outcome, 'not-started');
+    assert.equal(record.tasks[1].usage, undefined);
+    assert.equal(record.digest, undefined);
+    assert.equal(f.api.getEditorContext(f.projectDir).readyBatch.length, 2);
+  });
+}
